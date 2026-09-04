@@ -5337,6 +5337,20 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
 
     auto pSession = new CEditSession(this, pContext, action, effectiveText);
 
+    // Capture the current composition at REQUEST time for End actions
+    // (fix 2026-09-04 for the "stray romaji leftover after commit-then-
+    // continue-typing" symptom). If TSF has to fall back to
+    // TF_ES_ASYNCDONTCARE, a StartAndUpdate can race in between our
+    // request and DoEnd's execution, at which point GetComposition()
+    // would hand us the wrong (new) composition and OnCompositionTerminated
+    // would fire on it with buffer=[k]/[s] converted=0. Pinning the
+    // target at request time makes DoEnd end exactly the composition
+    // this call meant.
+    if (action == EditAction::EndCommit || action == EditAction::EndCancel)
+    {
+        pSession->SetTargetComposition(m_pComposition);
+    }
+
     // When we're in Phase B AND the action is an Update of the live
     // composition, attach the current focused-bunsetsu offset so the edit
     // session can split the display attribute and highlight just that

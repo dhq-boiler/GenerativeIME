@@ -113,8 +113,17 @@ CEditSession::CEditSession(CTextService* pService, ITfContext* pContext, EditAct
 
 CEditSession::~CEditSession()
 {
+    if (m_pTargetComposition) m_pTargetComposition->Release();
     if (m_pContext) m_pContext->Release();
     InterlockedDecrement(&g_cRefDll);
+}
+
+void CEditSession::SetTargetComposition(ITfComposition* pComposition)
+{
+    if (m_pTargetComposition == pComposition) return;
+    if (m_pTargetComposition) m_pTargetComposition->Release();
+    m_pTargetComposition = pComposition;
+    if (m_pTargetComposition) m_pTargetComposition->AddRef();
 }
 
 STDMETHODIMP CEditSession::QueryInterface(REFIID riid, void** ppvObj)
@@ -472,8 +481,23 @@ STDMETHODIMP CGetBunsetsuRectSession::DoEditSession(TfEditCookie ec)
 
 HRESULT CEditSession::DoEnd(TfEditCookie ec, bool cancel)
 {
-    ITfComposition* pComposition = m_pService->GetComposition();
+    // Prefer the composition captured at request time (see
+    // SetTargetComposition comment in editsession.h). Without this, an
+    // async-scheduled DoEnd that runs AFTER a fresh StartAndUpdate would
+    // grab the new "s"-buffer composition via GetComposition() and end
+    // THAT — leaking a stray 'k'/'s' into the doc via the salvage path
+    // in OnCompositionTerminated. If the target is stale (already ended
+    // by another session, doesn't equal the live composition), the
+    // comparison against the current live pointer prevents us from
+    // clobbering unrelated in-flight state.
+    ITfComposition* pLive = m_pService->GetComposition();
+    ITfComposition* pComposition = m_pTargetComposition ? m_pTargetComposition : pLive;
     if (!pComposition) return S_OK;
+    // If we captured a target but the live composition is now something
+    // else (a StartAndUpdate ran between request and execution), still
+    // end the intended one — but DON'T reset m_pService->SetComposition
+    // at the end, or we'll orphan the live "s" composition's tracking.
+    const bool targetIsLive = (pComposition == pLive);
 
     ITfRange* pRange = nullptr;
     if (SUCCEEDED(pComposition->GetRange(&pRange)) && pRange)
@@ -548,7 +572,11 @@ HRESULT CEditSession::DoEnd(TfEditCookie ec, bool cancel)
         pComposition->EndComposition(ec);
     }
 
-    m_pService->SetComposition(nullptr);
+    // Only clear the service's composition pointer when the composition
+    // we ended IS the live one. If a StartAndUpdate raced in and made a
+    // newer composition after our request, that newer composition still
+    // owns m_pService->m_pComposition and we must not orphan it.
+    if (targetIsLive) m_pService->SetComposition(nullptr);
     return S_OK;
 }
 
