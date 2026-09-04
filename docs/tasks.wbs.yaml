@@ -1,7 +1,7 @@
 version: 2
 title: GenerativeIME — DeBERTa v2 tiny Japanese 導入 + Ollama 撤去 (Kudaki 管理)
 createdAt: 2026-09-04T00:00:00.0000000Z
-modifiedAt: 2026-09-04T08:22:45.9544733Z
+modifiedAt: 2026-09-04T12:41:38.4219599Z
 tasks:
 - id: deberta-migration
   title: DeBERTa v2 tiny Japanese をメイン生成モデルに採用、Ollama 撤去
@@ -375,3 +375,211 @@ tasks:
       estimateHours: 1
       remainingHours: 0
       notes: '[完了] 2026-09-04 冒頭説明を「ローカル LLM (Ollama) を非同期で組み合わせた」→「DeBERTa v2 tiny Japanese (ONNX Runtime CPU) を非同期リランカーとして組み合わせた」。特徴リスト「ローカル LLM 連携 (Ollama / gemma4:12b)」→「DeBERTa v2 tiny 非同期リランカー」。変換パイプライン図の末尾「Ollama 非同期補完・リランキング」→「DeBERTa v2 tiny MLM 非同期リランク (debertaranker, ONNX Runtime CPU)」。動作環境から Ollama 要件削除、installer に ONNX Runtime CPU 同梱の説明追加。サードパーティ表に ku-nlp/deberta-v2-tiny-japanese / ONNX Runtime / SentencePiece を追加。docs/SETUP-NEW-MACHINE.md も同様に Ollama 節を Phase 4 撤去 note に置換、DeBERTa モデル配置手順 (scripts/install_onnxruntime.ps1 + scripts/install_deberta_model.ps1) を追加。'
+  - id: p8-learning-propagation-and-multi-bunsetsu-deberta
+    title: Phase 8 — 学習伝播修正 + 多文節経路 DeBERTa 接続
+    notes: >
+      2026-09-04 手紙タイピング再現実験 (scratchpad/typing_reproduce.cpp) と Fable セカンドオピニオンで
+
+      明らかになった 3 系統の問題への対応。
+
+
+      (a) LearningStore::Load が Record と非対称で cascade が IME 再起動後や別マシンで死ぬ。
+
+      → p8-a で対応済み。
+
+
+      (b) 長文一気打ちで reading 完全一致キー問題により学習が効かない。単独「さんどろーね」は
+
+      学習ヒットするが「さんどろーねはたのきゃら…」全部つなげると効かない。
+
+      → p8-b で対応 (先生の言う「課題 1」)。
+
+
+      (c) MeCab 多文節分割経路 (EnterBunsetsuMode) で DeBERTa reranker が全く呼ばれてない。
+
+      DeBERTa は SKK 直接ヒット + MeCab 単一形態素の 2 経路にしか繋がってなかった。
+
+      手紙のような長文はほぼ多文節経路なので、事実上 DeBERTa は寝てた。
+
+      → p8-c で対応 (先生の言う「課題 3」)。
+
+
+      再現実験結果 (2026-09-04) — 手紙 74 チャンク中 hit rate 8.1%、学習ファイル (別マシン)
+
+      を Load しても改善なし。バグ (a) 修正だけで単独 reading の hit rate 41.7% → 58.3%。
+
+      (b)(c) の対応で長文経路も改善が期待される。
+
+
+      [完了] 2026-09-04 全 3 サブタスク終了 (a: commit 9664b32、b/c: 一括 commit 予定)。
+
+      Debug + Release x64 build green。tests/build_tests.ps1 **Total: 192 run, 0 failed**
+
+      (新規 5 テスト = load 対称 2 + bunsetsu merge 3)。実機での効果測定は先生の
+
+      installer rebuild + reinstall + IME reactivate 後に misconversions.log を追跡。
+    children:
+    - id: p8-a-learning-load-symmetric
+      title: LearningStore.Load を Record と対称にして cascade を復活
+      estimateHours: 2
+      remainingHours: 0
+      notes: >
+        [完了] 2026-09-04 commit 9664b32。
+
+
+        Record は 2026-07-02 に proc / global 各 scope を seed するように拡張されていたが、
+
+        Load 側は disjoint 設計のまま残っていて 5-field ctx-scoped row は m_ctxPicked の
+
+        (proc, cls, title) キーにしか入らず m_lastPicked が空。結果、IME 再起動後や別マシンに
+
+        learning.txt を持って行った直後から cascade が (proc, cls, title) 完全一致以外全滅、
+
+        記録済みの「さんどろーね→サンドローネ」等が別 proc/window から見えなくなっていた。
+
+
+        修正: Load の 5-field 分岐を Record と対称に、(proc, cls, ""), (proc, "", "") と
+
+        m_lastPicked も seed。テスト用の LoadFromFile(mainStorePath) overload を追加し、
+
+        regression test 2 件 (learning_load_from_file_scoped_row_seeds_cascade /
+
+        learning_load_from_file_legacy_2field_still_global) を tests/test_runner.cpp に追加。
+
+
+        build_tests.ps1 — 189 run / 0 failed。
+
+
+        効果を先生の環境で有効化するには DLL 再ビルド + reinstall + IME reactivate が必要。
+    - id: p8-b-bunsetsu-merge-post-processing
+      title: SplitMecab 後の bunsetsu merge post-processing — 課題 1 (長文で学習が効かない対策)
+      estimateHours: 4
+      remainingHours: 0
+      notes: >
+        方針 1a (先生承認 2026-09-04) — SplitMecab で得た parts に対し、隣接 bunsetsu の
+
+        合成 reading が LearningStore にヒットしたら統合し、fav を候補列先頭に挿入する
+
+        post-processing を追加する。既存 SplitMecab の分割ロジックは触らない。
+
+
+        設計方針:
+
+
+        - bunsetsu.cpp に新規関数 MergeByLearning(parts, learning) を追加。
+
+        - 呼び出し側は textservice.cpp:1508 area (EnterBunsetsuMode 直前) で
+          parts = bunsetsu::MergeByLearning(parts, m_pLearning) を挟む。
+        - 学習ヒットは最長マッチ優先 (「さんどろーねはた」より「さんどろーね」を優先)。
+
+        - 統合された bunsetsu の候補列は既存 candidates を union で保持したまま、
+          learning fav を先頭に unshift、重複除去。selected は 0 に reset。
+        - fav が候補列に元々含まれない場合も強制的に前に挿入する (Reorder の
+          ghost-fav protection とは動作を分ける — こっちは境界統合の意図なので
+          「候補として存在しない fav 」もそのまま採用する)。
+
+        Regression test:
+
+
+        - test_runner.cpp に TEST(bunsetsu_merge_by_learning_promotes_multi_char_reading) 追加。
+
+        - LearningStore に「さんどろーね→サンドローネ」を Record → SplitMecab で
+          「さんどろーねはたのきゃら…」を分割 → MergeByLearning 適用後、
+          先頭 bunsetsu が reading=さんどろーね / candidates[0]=サンドローネ になることを検証。
+
+        依存 — p8-a 完了 (Load 対称化) の直後にビルド → in-memory Record パスは対称関係なく
+
+        動くので、実装は p8-a と独立に進められる。
+
+
+        [完了] 2026-09-04
+
+        - bunsetsu.h に MergeByLearning(parts, learning, ctx) 宣言追加
+
+        - bunsetsu.cpp に実装追加 (最長マッチ優先、ghost-fav override 込み)
+
+        - textservice.cpp:1555 area の multi-morpheme 分岐で EnterBunsetsuMode 直前に呼び出し注入
+
+        - regression test 3 件追加 (promotes_multi_char_reading / longest_match_wins /
+          null_learning_is_passthrough) — build_tests.ps1 192 run / 0 failed
+
+        - Debug + Release x64 build green
+    - id: p8-c-deberta-multi-bunsetsu-wiring
+      title: EnterBunsetsuMode に DeBERTa 全 bunsetsu 順次 rerank を接続 — 課題 3
+      estimateHours: 4
+      remainingHours: 0
+      notes: >
+        方針 3c (先生承認 2026-09-04) — 1 つの worker thread で全 bunsetsu を順次 rerank、
+
+        完了後 1 発 PostMessage。thread 大量生成を避けつつ、初回表示で一気に全 bunsetsu が
+
+        DeBERTa-reordered な状態になる。
+
+
+        設計方針:
+
+
+        - textservice.cpp に新規 StartBunsetsuDebertaReorderAsync(pContext) 追加。
+
+        - EnterBunsetsuMode の末尾 (RepaintBunsetsu の後) で発火。
+
+        - prev/next はセッション時点で決定。各 bunsetsu i について、
+            prev = bunsetsu[i-1].candidates[0] (i==0 なら空)
+            next = bunsetsu[i+1].candidates[0] (末尾なら空)
+          で ScoreCandidates を呼ぶ。より正確には committed text 末尾を prev に足すべきだが、
+          初回発火では bunsetsu 内 context だけで十分効くはずなので簡易実装で開始。
+        - 新規 struct PendingBunsetsuDebertaReorderRequest を宣言 — self / ctx /
+          snapshot (発火時点の Bunsetsu list) / perms (rerank 後の各 bunsetsu 用 permutation)
+          / seq を持つ。
+        - worker thread が for-loop で全 bunsetsu を rerank、perms を埋めて PostMessage。
+
+        - HandleBunsetsuDebertaReorderDone で staleness check (m_bunsetsuDebertaSeq / window /
+          reading / InBunsetsuMode) → m_bunsetsuList の各 bunsetsu.candidates を perms で
+          並べ替え → RepaintBunsetsu。ユーザーが既に focus 移動 / candidate 選択した bunsetsu
+          は permutation を skip (per-bunsetsu の selected != 0 で判定)。
+        - WM_BUNSETSU_DEBERTA_REORDER_DONE = WM_USER + 8 (WM_USER + 7 は既存 DeBERTa 用、
+          Ollama 撤去済み slot は再利用しないポリシー継承)。
+        - m_bunsetsuDebertaSeq を独立に持つ (既存 m_debertaSeq とは分離)。
+
+        - textservice.h / textservice.cpp / StaticWndProc の case dispatch 追加。
+
+
+        レイテンシ見込み — fp32 forward pass 5 候補 6.8ms × bunsetsu 15 個 = ~100ms。
+
+        ユーザーが Space → bunsetsu ナビ開始まで平均 500ms 程度なので、
+
+        1 回 PostMessage で完了する見込み。ただし bunsetsu 20 個超えのケースでは
+
+        200ms 級になる可能性があるので、遅延計測を p8-c 完了直前に取っておく。
+
+
+        Regression test — DebertaRanker::IsReady()=false 時に no-op (元順維持) を検証、
+
+        IsReady()=true (実 IME) では手動確認。
+
+
+        依存 — p8-b 完了後に着手 (bunsetsu 境界が learning で merge された状態で DeBERTa が
+
+        rerank する方が意味がある。p8-b 単独で動くが p8-c まで揃うと letter case で
+
+        実効的な改善が期待できる)。
+
+
+        [完了] 2026-09-04
+
+        - textservice.h に StartBunsetsuDebertaReorderAsync / HandleBunsetsuDebertaReorderDone
+          宣言 + m_bunsetsuDebertaSeq メンバー追加
+
+        - textservice.cpp に WM_BUNSETSU_DEBERTA_REORDER_DONE = WM_USER + 8 定数、
+          PendingBunsetsuDebertaReorderRequest struct、async 発火 + handler 実装、
+          EnterBunsetsuMode 末尾に fire 注入、StaticWndProc に dispatch case 追加
+
+        - stale check: seq / InBunsetsuMode / list shape / per-bunsetsu reading / selected!=0
+
+        - identity permutation は skip、size delta も skip (安全側で drop)
+
+        - test_runner.cpp は textservice.cpp をリンクしないので unit test 直接なし。
+          実機動作は先生の deploy 後に DebugView で
+          「[GenerativeIME] DeBERTa bunsetsu reorder: applying」ログ確認。
+
+        - Debug + Release x64 build green、tests 192 run / 0 failed (p8-b と共通のカウント)

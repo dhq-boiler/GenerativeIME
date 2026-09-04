@@ -732,6 +732,104 @@ TEST(learning_load_from_file_scoped_row_seeds_cascade)
     DeleteFileW(tempPath.c_str());
 }
 
+// p8-b (2026-09-04): SplitMecab shreds an unknown loanword into single-
+// mora bunsetsu every time (「さんどろーね」→「さん / どろー / ね」),
+// so the per-bunsetsu Reorder in EnterBunsetsuMode never sees the
+// learned whole-reading pair as a single bunsetsu to promote against.
+// MergeByLearning rebuilds those boundaries from LearningStore hits.
+TEST(bunsetsu_merge_by_learning_promotes_multi_char_reading)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    if (!m || !m->IsReady() || !skk || !skk->IsLoaded()) { std::printf("  SKIP\n"); return; }
+
+    // Seed learning: user previously committed 「さんどろーね」→「サンドローネ」
+    // as a whole reading via Phase B once.
+    LearningStore ls;
+    ls.Record(L"さんどろーね", L"サンドローネ");
+
+    // Feed a long reading with 「さんどろーね」 as its head — mimics the
+    // real letter-writing pattern that reproduced the frustration.
+    auto parts = bunsetsu::SplitMecab(L"さんどろーねはたのきゃら", *m, skk);
+    // Sanity: MeCab actually shreds it — otherwise the guard doesn't
+    // exercise the merge path.
+    bool foundSandroneAsSingleBunsetsu = false;
+    for (const auto& b : parts)
+    {
+        if (b.reading == L"さんどろーね") { foundSandroneAsSingleBunsetsu = true; break; }
+    }
+    // If MeCab already produced a 「さんどろーね」 bunsetsu on its own,
+    // the pre-condition of the bug we're fixing doesn't hold — just skip
+    // rather than fake-pass (the merge would be a no-op which we can't
+    // distinguish from the fix succeeding).
+    if (foundSandroneAsSingleBunsetsu)
+    {
+        std::printf("  SKIP (MeCab already produced さんどろーね as a bunsetsu)\n");
+        return;
+    }
+
+    auto merged = bunsetsu::MergeByLearning(std::move(parts), &ls, AppContext{});
+
+    // After merge, some bunsetsu MUST have reading == 「さんどろーね」 and
+    // top candidate == 「サンドローネ」 (the fav).
+    bool ok = false;
+    for (const auto& b : merged)
+    {
+        if (b.reading == L"さんどろーね" && !b.candidates.empty()
+            && b.candidates[0] == L"サンドローネ")
+        {
+            ok = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(ok);
+}
+
+// Longest-match wins when a longer learned reading spans a shorter one.
+// This is the anti-regression for the "prefix hit stops the scan" bug —
+// without longest-first, 「さんどろーね」 (7 mora) would win over
+// 「さんどろーねはた」 (10 mora) even though the whole span was learned.
+TEST(bunsetsu_merge_by_learning_longest_match_wins)
+{
+    LearningStore ls;
+    // Both readings learned, longer one is the outer span.
+    ls.Record(L"あいうえ", L"AI-UE");
+    ls.Record(L"あいうえおか", L"AI-UE-OKA");
+
+    // Fake parts: each mora is its own single-char bunsetsu (mimics the
+    // MeCab-shreds-unknown-katakana pattern). Candidates default to reading.
+    std::vector<Bunsetsu> parts;
+    for (wchar_t c : std::wstring(L"あいうえおか"))
+    {
+        Bunsetsu b;
+        b.reading = std::wstring(1, c);
+        b.candidates = { b.reading };
+        parts.push_back(std::move(b));
+    }
+
+    auto merged = bunsetsu::MergeByLearning(std::move(parts), &ls, AppContext{});
+    // Expect a single merged bunsetsu covering the whole 「あいうえおか」
+    // with candidates[0] == the longer fav.
+    EXPECT_TRUE(merged.size() == 1);
+    if (merged.size() == 1)
+    {
+        EXPECT_EQ_W(merged[0].reading, L"あいうえおか");
+        EXPECT_EQ_W(merged[0].candidates[0], L"AI-UE-OKA");
+    }
+}
+
+// nullptr learning ⇒ MergeByLearning is a pass-through. Guards the
+// production drop-in contract (caller does `if (m_pLearning) ...`
+// around the call, but a defensive nullptr must not corrupt parts).
+TEST(bunsetsu_merge_by_learning_null_learning_is_passthrough)
+{
+    std::vector<Bunsetsu> parts;
+    parts.push_back({ L"あ", { L"あ" }, 0 });
+    parts.push_back({ L"い", { L"い" }, 0 });
+    auto out = bunsetsu::MergeByLearning(std::move(parts), nullptr, AppContext{});
+    EXPECT_TRUE(out.size() == 2);
+}
+
 // Legacy 2-field row: reading\tpicked, no ctx. Must still land in
 // m_lastPicked (Load previously handled this correctly; guard against
 // a future rework that misses the 2-field branch).

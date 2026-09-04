@@ -134,6 +134,17 @@ private:
                                   const std::wstring& next = L"");
     void HandleDebertaReorderDone(PendingDebertaReorderRequest* pending);
 
+    // p8-c (2026-09-04): DeBERTa rerank across all Phase B bunsetsu in one
+    // worker thread. Passes each bunsetsu's neighbors as prev/next context
+    // so 感想 vs 乾燥-style homophone disambiguation actually sees the
+    // surrounding text — the two whole-reading / single-morpheme DeBERTa
+    // call sites don't cover Phase B where the letter-writing frustration
+    // lives. One PostMessage back on completion with permutations for
+    // every bunsetsu the user hasn't yet touched.
+    void StartBunsetsuDebertaReorderAsync(ITfContext* pContext);
+    void HandleBunsetsuDebertaReorderDone(
+        struct PendingBunsetsuDebertaReorderRequest* pending);
+
     // Pre-load the ONNX Runtime session + SentencePiece model on Activate
     // so the first real user query doesn't pay the ~50-100ms cold-load
     // (model I/O + ORT session init) on the async worker thread and
@@ -282,6 +293,13 @@ private:
     // to drop results whose lookup has been superseded (user typed more,
     // committed, opened a new conversion).
     unsigned m_debertaSeq = 0;
+
+    // Independent staleness counter for the Phase B bunsetsu-wide DeBERTa
+    // rerank (StartBunsetsuDebertaReorderAsync). Kept separate from
+    // m_debertaSeq because the two call sites can be in flight concurrently
+    // during rapid mode transitions, and each handler must only drop its
+    // own path's stale replies.
+    unsigned m_bunsetsuDebertaSeq = 0;
 
     // Phase B state: when MeCab splits the input into 2+ bunsetsu, we let
     // the user step between them with Tab/Shift+Tab and cycle each one's

@@ -5,6 +5,8 @@
 
 class SkkDictionary;
 class MecabAnalyzer;
+class LearningStore;
+struct AppContext;
 
 // A single bunsetsu (文節) — the IME's analog of a "chunk" of the reading
 // that converts as a unit. We hold the source kana, the list of dictionary
@@ -133,4 +135,27 @@ namespace bunsetsu
     // ("えくすくらめーしょんまーく" → "エクスクラメーションマーク")
     // when the hiragana reading looks like MeCab is going to shred it.
     std::wstring ToKatakanaPublic(const std::wstring& s);
+
+    // Post-process `parts` (from SplitMecab) by merging adjacent bunsetsu
+    // whose concatenated reading has a LearningStore fav, and prepending
+    // that fav to the merged candidate list. Longest-match wins so the
+    // scan doesn't stop at a shorter learned reading when a longer one
+    // also matches.
+    //
+    // Motivation (2026-09-04): MeCab happily shreds an unknown loanword
+    // like「さんどろーね」into「さん / どろー / ね」 even though the
+    // user has already committed「サンドローネ」for the whole reading
+    // via Phase B once — LearningStore.Record stored the whole reading,
+    // but SplitMecab keeps making the same broken split, and the per-
+    // bunsetsu Reorder never sees「さんどろーね」as a single bunsetsu
+    // to promote against. This pass rebuilds those bunsetsu boundaries
+    // from the learned pairs so per-bunsetsu Reorder has something to
+    // work with, and — more importantly — the fav lands at index 0 of
+    // a single unified bunsetsu (which is what the user actually wants).
+    //
+    // `learning` nullptr → returns `parts` unchanged (production drop-in).
+    // Empty / single-element `parts` → returned as-is.
+    std::vector<Bunsetsu> MergeByLearning(std::vector<Bunsetsu> parts,
+                                          const LearningStore* learning,
+                                          const AppContext& ctx);
 }

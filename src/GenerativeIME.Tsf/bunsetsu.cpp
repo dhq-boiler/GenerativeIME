@@ -2,6 +2,7 @@
 #include "modernranking.h"
 #include "skkdictionary.h"
 #include "mecabanalyzer.h"
+#include "learningstore.h"
 
 #include <algorithm>
 
@@ -1073,5 +1074,75 @@ namespace bunsetsu
         }
 
         return b;
+    }
+
+    // Merge adjacent bunsetsu whose concatenated reading has a LearningStore
+    // fav. Longest-match wins at each anchor position; the merged bunsetsu's
+    // candidate list is (fav, ...original candidates from every merged piece,
+    // deduplicated). Preserves the ghost-fav override behavior: even if the
+    // fav wasn't in any child bunsetsu's candidates, we prepend it — the
+    // user's committed choice on the whole reading is authoritative.
+    std::vector<Bunsetsu> MergeByLearning(std::vector<Bunsetsu> parts,
+                                          const LearningStore* learning,
+                                          const AppContext& ctx)
+    {
+        if (!learning || parts.size() < 2) return parts;
+
+        std::vector<Bunsetsu> out;
+        out.reserve(parts.size());
+        size_t i = 0;
+        while (i < parts.size())
+        {
+            // Try the longest possible span first — a learned entry for a
+            // longer reading (「さんどろーねはた」) must beat a learned
+            // entry for a strict prefix (「さんどろーね」) when both exist,
+            // even though the prefix would also succeed on its own. Walking
+            // j from the end down finds the longest hit at this anchor.
+            size_t bestEnd = i; // exclusive end; bestEnd == i means "no merge"
+            std::wstring bestFav;
+            std::wstring bestReading;
+            for (size_t j = parts.size(); j > i + 1; --j)
+            {
+                std::wstring combined;
+                for (size_t k = i; k < j; ++k) combined += parts[k].reading;
+                if (combined.empty()) continue;
+                std::wstring fav = learning->GetFav(combined, ctx);
+                if (!fav.empty())
+                {
+                    bestEnd = j;
+                    bestFav = std::move(fav);
+                    bestReading = std::move(combined);
+                    break;
+                }
+            }
+
+            if (bestEnd > i)
+            {
+                Bunsetsu merged;
+                merged.reading = std::move(bestReading);
+                merged.candidates.push_back(bestFav);
+                for (size_t k = i; k < bestEnd; ++k)
+                {
+                    for (auto& c : parts[k].candidates)
+                    {
+                        if (std::find(merged.candidates.begin(),
+                                      merged.candidates.end(), c)
+                            == merged.candidates.end())
+                        {
+                            merged.candidates.push_back(std::move(c));
+                        }
+                    }
+                }
+                merged.selected = 0;
+                out.push_back(std::move(merged));
+                i = bestEnd;
+            }
+            else
+            {
+                out.push_back(std::move(parts[i]));
+                ++i;
+            }
+        }
+        return out;
     }
 } // namespace bunsetsu

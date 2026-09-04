@@ -23,6 +23,7 @@
 constexpr UINT WM_LANGBAR_MENU = WM_USER + 2;
 constexpr UINT WM_SET_IME_MODE = WM_USER + 3; // wParam = 1 to turn ON, 0 to turn OFF
 constexpr UINT WM_DEBERTA_REORDER_DONE = WM_USER + 7;
+constexpr UINT WM_BUNSETSU_DEBERTA_REORDER_DONE = WM_USER + 8;
 // WM_USER + 1, +4, +5, +6 were the Ollama request-done family. Removed in
 // Phase 4 (Ollama撤去). Slot ids are not renumbered so a message that
 // arrives from an old in-flight DLL after a live-update never gets
@@ -70,6 +71,43 @@ struct PendingDebertaReorderRequest
     }
 
     ~PendingDebertaReorderRequest()
+    {
+        if (tfContext) tfContext->Release();
+    }
+};
+
+// Phase B (multi-bunsetsu) DeBERTa rerank request. One worker thread
+// reranks every bunsetsu's candidates in place, passing each bunsetsu's
+// neighbors as prev/next context. The result is delivered as a single
+// PostMessage carrying per-bunsetsu permutations; the handler applies
+// them selectively (skipping bunsetsu the user has already touched).
+struct PendingBunsetsuDebertaReorderRequest
+{
+    CTextService* service;
+    ITfContext* tfContext;
+    // Snapshot of the reading of every bunsetsu at fire time. Used by the
+    // handler to guard against a mid-flight Shift+←/→ resize that would
+    // have shifted the target readings out from under us.
+    std::vector<std::wstring> readings;
+    // For each bunsetsu i, the neighbor context used at scoring time. Only
+    // kept for logging / audit; not consulted by the handler.
+    std::vector<std::wstring> prevs;
+    std::vector<std::wstring> nexts;
+    // Worker input: the exact candidate list scored for each bunsetsu.
+    std::vector<std::vector<std::wstring>> snapshotCands;
+    // Worker output: permuted candidate list per bunsetsu, in the same
+    // order as `readings`. An empty entry means the permutation was the
+    // identity (no swap needed) or the ranker was unready for that call.
+    std::vector<std::vector<std::wstring>> permutedCands;
+    unsigned seq;
+
+    PendingBunsetsuDebertaReorderRequest(CTextService* s, ITfContext* c, unsigned sequence)
+        : service(s), tfContext(c), seq(sequence)
+    {
+        if (tfContext) tfContext->AddRef();
+    }
+
+    ~PendingBunsetsuDebertaReorderRequest()
     {
         if (tfContext) tfContext->Release();
     }
@@ -1547,6 +1585,22 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     // supplement" path is gone with Phase 4 撤去; if MeCab
                     // gets the split wrong, the user recovers with
                     // Shift+←/→ resize on the focused bunsetsu.
+                    //
+                    // Learning-driven bunsetsu merge (p8-b, 2026-09-04):
+                    // rebuild bunsetsu boundaries where the user has
+                    // previously committed a longer reading as a single
+                    // pick — e.g. MeCab shreds「さんどろーね」into three
+                    // pieces every time, but if LearningStore has the
+                    // whole reading → 「サンドローネ」pair from a prior
+                    // Phase B commit, this pass re-unifies them and
+                    // pins the learned form at index 0. Purely additive:
+                    // no fav → parts unchanged.
+                    if (m_pLearning)
+                    {
+                        parts = bunsetsu::MergeByLearning(std::move(parts),
+                                                          m_pLearning,
+                                                          AppContext::Capture());
+                    }
                     std::wstring combined = bunsetsu::JoinSelected(parts);
                     swprintf_s(logbuf,
                                L"[GenerativeIME] MeCab split: %zu parts -> %s\n",
@@ -1728,6 +1782,141 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
     OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: applying\n");
     m_pCandWnd->SetCandidates(reordered);
     if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
+    delete pending;
+}
+
+// p8-c (2026-09-04): rerank every Phase B bunsetsu in one worker thread,
+// then post a single message back with the permuted candidate lists.
+// Prev/next context = the immediately-adjacent bunsetsu's current top
+// candidate (initial SKK/MeCab pick). Not the fully-committed context yet —
+// keeps this pass self-contained; a follow-up can stitch in
+// m_lastCommittedText for the very first bunsetsu.
+void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
+{
+    if (!m_hwndMsg) return;
+    if (m_bunsetsuList.size() < 1) return;
+    // A single-bunsetsu Phase B is degenerate — the SKK/MeCab single-morpheme
+    // path already covers that with StartDebertaReorderAsync. Skip.
+    if (m_bunsetsuList.size() < 2) return;
+
+    unsigned seq = ++m_bunsetsuDebertaSeq;
+    auto* req = new PendingBunsetsuDebertaReorderRequest(this, pContext, seq);
+
+    req->readings.reserve(m_bunsetsuList.size());
+    req->prevs.reserve(m_bunsetsuList.size());
+    req->nexts.reserve(m_bunsetsuList.size());
+    req->snapshotCands.reserve(m_bunsetsuList.size());
+    for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
+    {
+        const auto& b = m_bunsetsuList[i];
+        req->readings.push_back(b.reading);
+        std::wstring prev = (i > 0 && !m_bunsetsuList[i - 1].candidates.empty())
+                            ? m_bunsetsuList[i - 1].candidates.front() : std::wstring{};
+        std::wstring next = (i + 1 < m_bunsetsuList.size()
+                             && !m_bunsetsuList[i + 1].candidates.empty())
+                            ? m_bunsetsuList[i + 1].candidates.front() : std::wstring{};
+        req->prevs.push_back(std::move(prev));
+        req->nexts.push_back(std::move(next));
+        req->snapshotCands.push_back(b.candidates);
+    }
+    req->permutedCands.assign(m_bunsetsuList.size(), {});
+    HWND hwnd = m_hwndMsg;
+
+    OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: begin (async)\n");
+
+    std::thread([req, hwnd]()
+    {
+        auto* ranker = DebertaRanker::GetGlobal();
+        if (ranker && ranker->IsReady())
+        {
+            for (size_t i = 0; i < req->readings.size(); ++i)
+            {
+                auto& cands = req->snapshotCands[i];
+                if (cands.size() < 2) continue; // nothing to reorder
+                const auto scores = ranker->ScoreCandidates(req->prevs[i], cands, req->nexts[i]);
+                if (scores.size() != cands.size()) continue;
+
+                std::vector<size_t> perm(cands.size());
+                for (size_t k = 0; k < perm.size(); ++k) perm[k] = k;
+                std::stable_sort(perm.begin(), perm.end(),
+                                 [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
+
+                bool changed = false;
+                for (size_t k = 0; k < perm.size(); ++k)
+                {
+                    if (perm[k] != k) { changed = true; break; }
+                }
+                if (!changed) continue;
+
+                std::vector<std::wstring> permuted;
+                permuted.reserve(cands.size());
+                for (size_t k : perm) permuted.push_back(cands[k]);
+                req->permutedCands[i] = std::move(permuted);
+            }
+        }
+
+        if (!PostMessageW(hwnd, WM_BUNSETSU_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
+        {
+            delete req;
+        }
+    }).detach();
+}
+
+void CTextService::HandleBunsetsuDebertaReorderDone(
+    PendingBunsetsuDebertaReorderRequest* pending)
+{
+    if (!pending) return;
+
+    // Stale: another bunsetsu-wide fire raced ahead.
+    if (pending->seq != m_bunsetsuDebertaSeq)
+    {
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: stale (seq)\n");
+        delete pending;
+        return;
+    }
+
+    // Phase B ended (commit / cancel / mode change) between fire and reply.
+    if (!InBunsetsuMode())
+    {
+        delete pending;
+        return;
+    }
+
+    // Bunsetsu list changed shape mid-flight (Shift+←/→ resize). Refuse
+    // to apply a permutation that no longer maps to the visible bunsetsu.
+    if (pending->readings.size() != m_bunsetsuList.size())
+    {
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: stale (list shape)\n");
+        delete pending;
+        return;
+    }
+
+    bool anyApplied = false;
+    for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
+    {
+        auto& b = m_bunsetsuList[i];
+        // Reading of this bunsetsu was rewritten (resize) — skip it, the
+        // scored candidates no longer belong.
+        if (b.reading != pending->readings[i]) continue;
+        // User has already moved this bunsetsu off top — don't yank their
+        // pick. selected != 0 marks an explicit user choice.
+        if (b.selected != 0) continue;
+        // Nothing to swap in (identity permutation or ranker unready).
+        if (pending->permutedCands[i].empty()) continue;
+        // Guard against a candidate list edit mid-flight — refuse if the
+        // element count changed. Contents may differ (learning could have
+        // been merged) but a size delta signals shape drift we can't apply.
+        if (pending->permutedCands[i].size() != b.candidates.size()) continue;
+        b.candidates = std::move(pending->permutedCands[i]);
+        b.selected = 0;
+        anyApplied = true;
+    }
+
+    if (anyApplied)
+    {
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: applying\n");
+        if (pending->tfContext) RepaintBunsetsu(pending->tfContext);
+    }
     delete pending;
 }
 
@@ -2301,6 +2490,14 @@ void CTextService::EnterBunsetsuMode(std::vector<Bunsetsu> parts,
     m_bunsetsuList = std::move(parts);
     m_focusedBunsetsu = 0;
     RepaintBunsetsu(pContext);
+
+    // p8-c (2026-09-04): kick off DeBERTa rerank across all bunsetsu now
+    // that the initial candidate window is up. Each bunsetsu is scored
+    // with its neighbors as prev/next context so homophone disambiguation
+    // (感想 vs 乾燥, 虹彩 vs 交際, 肩 vs 硬) actually sees the surrounding
+    // words instead of scoring in a vacuum. Fires once per Phase B entry;
+    // stale replies get dropped by the seq check in the handler.
+    StartBunsetsuDebertaReorderAsync(pContext);
 }
 
 void CTextService::LeaveBunsetsuMode()
@@ -3435,6 +3632,12 @@ LRESULT CALLBACK CTextService::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         if (msg == WM_DEBERTA_REORDER_DONE)
         {
             self->HandleDebertaReorderDone(reinterpret_cast<PendingDebertaReorderRequest*>(lParam));
+            return 0;
+        }
+        if (msg == WM_BUNSETSU_DEBERTA_REORDER_DONE)
+        {
+            self->HandleBunsetsuDebertaReorderDone(
+                reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(lParam));
             return 0;
         }
         if (msg == WM_LANGBAR_MENU)
