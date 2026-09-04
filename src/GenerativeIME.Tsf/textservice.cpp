@@ -1857,6 +1857,14 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
             {
                 auto& cands = req->snapshotCands[i];
                 if (cands.size() < 2) continue; // nothing to reorder
+                // Short-reading skip (fix 2026-09-04): 1-2 mora bunsetsu are
+                // almost always particles / auxiliaries (て / た / に / を /
+                // まし …). MLM PLL rerank on those adds noise — the wrong
+                // katakana homophone (マシ / ヨ / …) sometimes wins the
+                // score and, before deviation-only Record landed, that top
+                // then got learned on Enter. Guard defensively: DeBERTa
+                // only touches bunsetsu of length ≥ 3 kana.
+                if (req->readings[i].size() < 3) continue;
                 const auto scores = ranker->ScoreCandidates(req->prevs[i], cands, req->nexts[i]);
                 if (scores.size() != cands.size()) continue;
 
@@ -2452,6 +2460,19 @@ bool CTextService::CommitConvertedIfAny(ITfContext* pContext)
             {
                 if (b.reading.empty() || b.candidates.empty()) continue;
                 if (b.selected >= b.candidates.size()) continue;
+                // Deviation-only Record (fix 2026-09-04): only learn a
+                // per-bunsetsu pick when the user has explicitly moved off
+                // the default (selected != 0). Passive acceptance of the
+                // top candidate — including a DeBERTa rerank result that
+                // arrived a moment ago and became the visible top without
+                // the user asking for it — must NOT create a learning
+                // entry, otherwise short-reading noise (まし→マシ, な→ナ,
+                // いた→板 …) gets pinned by the fav guard and can only be
+                // cleared by explicit Ctrl+Shift+F5 or manual edit. The
+                // joined-reading Record below still fires because a whole-
+                // sentence commit IS the user's choice regardless of how
+                // any individual clause was reached.
+                if (b.selected == 0) { joinedReading += b.reading; clauseReadings.push_back(b.reading); continue; }
                 m_pLearning->Record(b.reading, b.candidates[b.selected], ctx);
                 joinedReading += b.reading;
                 clauseReadings.push_back(b.reading);
@@ -4367,7 +4388,12 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             std::vector<std::wstring> clauseReadings;
             // Per-bunsetsu learning: each (reading, chosen kanji) pair gets
             // recorded independently so future SKK/MeCab lookups of that
-            // same reading promote what the user picked this time.
+            // same reading promote what the user picked this time. Since
+            // 2026-09-04 the record is deviation-only — b.selected == 0
+            // means the user passively accepted the default, which can be
+            // a DeBERTa rerank result the user never explicitly chose;
+            // recording those creates short-reading noise (まし→マシ etc.)
+            // that then gets pinned by the fav guard.
             if (m_pLearning)
             {
                 AppContext ctx = AppContext::Capture();
@@ -4375,6 +4401,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 {
                     if (b.reading.empty() || b.candidates.empty()) continue;
                     if (b.selected >= b.candidates.size()) continue;
+                    if (b.selected == 0) { joinedReading += b.reading; clauseReadings.push_back(b.reading); continue; }
                     m_pLearning->Record(b.reading, b.candidates[b.selected], ctx);
                     joinedReading += b.reading;
                     clauseReadings.push_back(b.reading);
@@ -5083,6 +5110,9 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                     {
                         if (b.reading.empty() || b.candidates.empty()) continue;
                         if (b.selected >= b.candidates.size()) continue;
+                        // Deviation-only Record (see the matching guard in
+                        // CommitConvertedIfAny's Phase B branch).
+                        if (b.selected == 0) { joinedReading += b.reading; clauseReadings.push_back(b.reading); continue; }
                         m_pLearning->Record(b.reading, b.candidates[b.selected], ctx);
                         joinedReading += b.reading;
                         clauseReadings.push_back(b.reading);
