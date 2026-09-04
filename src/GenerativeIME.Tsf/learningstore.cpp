@@ -158,16 +158,14 @@ namespace
     }
 }
 
-HRESULT LearningStore::Load()
+HRESULT LearningStore::LoadFromFile(const std::wstring& mainStorePath)
 {
     m_lastPicked.clear();
     m_ctxPicked.clear();
-    m_blacklist.clear();
 
-    std::wstring path = StorePath();
-    if (!path.empty())
+    if (!mainStorePath.empty())
     {
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(mainStorePath, std::ios::binary);
         if (f.is_open())
         {
             std::string line;
@@ -216,17 +214,38 @@ HRESULT LearningStore::Load()
                     }
                     else
                     {
-                        // Scoped record — does NOT touch the global map.
-                        // Cross-context leakage was the whole reason for
-                        // this rework; keeping the two maps disjoint is
-                        // what makes GetFav's cascade correct.
+                        // Scoped record. Mirror Record's cascade seeding:
+                        // Record populates (proc, cls, title), (proc, cls),
+                        // (proc), and m_lastPicked in one call so the
+                        // GetFav cascade has something to hit at every
+                        // level. Load MUST do the same, or the cascade
+                        // dies after an IME restart or when learning.txt
+                        // is carried to another machine — the in-memory
+                        // seeding is lost and cross-ctx lookups fall
+                        // through to a never-populated m_lastPicked.
+                        // (Prior "disjoint on Load" design was the
+                        // asymmetric half of the 2026-07-02 Record rework.)
                         m_ctxPicked[MakeCtxKey(proc, cls, title, reading)] = picked;
+                        m_ctxPicked[MakeCtxKey(proc, cls, L"", reading)] = picked;
+                        m_ctxPicked[MakeCtxKey(proc, L"", L"", reading)] = picked;
+                        m_lastPicked[reading] = picked;
                     }
                 }
             }
         }
     }
+    return S_OK;
+}
 
+HRESULT LearningStore::Load()
+{
+    // Split for testability: LoadFromFile handles the main store (which
+    // tests can point at a temp file) and Load layers on the two blacklist
+    // files, whose paths stay fixed to %APPDATA%.
+    HRESULT hr = LoadFromFile(StorePath());
+    if (FAILED(hr)) return hr;
+
+    m_blacklist.clear();
     // Blacklist is loaded independently of the main store; missing /
     // unreadable blacklist file is fine (first run / never opted out).
     std::wstring blPath = BlacklistPath();

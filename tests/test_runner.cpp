@@ -669,6 +669,96 @@ TEST(learning_ctx_legacy_overloads_still_work)
     EXPECT_EQ_W(ls.GetFav(L"legacy_test", ctx), L"legacy_pick");
 }
 
+// Load-side cascade regression (found 2026-09-04 via typing_reproduce):
+// Prior to the fix, Load() populated only m_ctxPicked for 5-field rows
+// and left m_lastPicked untouched. Record() had been fixed on 2026-07-02
+// to seed proc-only + global scopes for the cascade, but Load() was
+// still the old disjoint code, so a learning.txt carried between
+// machines (or re-loaded after an IME restart) lost the cascade — the
+// user's learned「さんどろーね→サンドローネ」 committed in Zed became
+// invisible to any query that didn't hit the exact same (proc, class,
+// title) triple. This test seeds a temp learning.txt with a scoped row
+// and asserts that after LoadFromFile, GetFav under a completely
+// different ctx still hits via m_lastPicked cascade — the exact fix
+// symmetric to Record.
+TEST(learning_load_from_file_scoped_row_seeds_cascade)
+{
+    // Build a tiny temp learning file in the module dir so we don't
+    // touch %APPDATA%\GenerativeIME\learning.txt (which the real IME
+    // uses). LoadFromFile takes an arbitrary path for exactly this.
+    wchar_t exe[MAX_PATH] = {0};
+    if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0) { std::printf("  SKIP (module path)\n"); return; }
+    std::wstring dir = exe;
+    auto slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) dir.resize(slash);
+    std::wstring tempPath = dir + L"\\_test_learning_load.txt";
+
+    // 5-field row: reading\tpicked\tproc\tclass\ttitle. Zed-scoped
+    // record, mimicking what learning.txt carries from another machine.
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, tempPath.c_str(), L"wb") != 0 || !f) { std::printf("  SKIP (write)\n"); return; }
+    const char* row = "\xE3\x81\x95\xE3\x82\x93\xE3\x81\xA9\xE3\x82\x8D\xE3\x83\xBC\xE3\x81\xAD\t" // さんどろーね
+                      "\xE3\x82\xB5\xE3\x83\xB3\xE3\x83\x89\xE3\x83\xAD\xE3\x83\xBC\xE3\x83\x8D\t" // サンドローネ
+                      "Zed.exe\tZed::Window\tSomeDoc.md\n";
+    std::fwrite(row, 1, strlen(row), f);
+    std::fclose(f);
+
+    LearningStore ls;
+    HRESULT hr = ls.LoadFromFile(tempPath);
+    EXPECT_TRUE(hr == S_OK);
+
+    // Exact scope hit — the (proc, class, title) triple wins directly.
+    AppContext exact; exact.procName = L"Zed.exe"; exact.windowClass = L"Zed::Window"; exact.titleNorm = L"SomeDoc.md";
+    EXPECT_EQ_W(ls.GetFav(L"さんどろーね", exact), L"サンドローネ");
+
+    // Different title, same proc/class → cascade to (proc, class, "").
+    AppContext sameProcClass; sameProcClass.procName = L"Zed.exe"; sameProcClass.windowClass = L"Zed::Window"; sameProcClass.titleNorm = L"OtherDoc.md";
+    EXPECT_EQ_W(ls.GetFav(L"さんどろーね", sameProcClass), L"サンドローネ");
+
+    // Different class, same proc → cascade to (proc, "", "").
+    AppContext sameProc; sameProc.procName = L"Zed.exe"; sameProc.windowClass = L"OtherClass"; sameProc.titleNorm = L"OtherDoc.md";
+    EXPECT_EQ_W(ls.GetFav(L"さんどろーね", sameProc), L"サンドローネ");
+
+    // Completely different proc — the pre-fix behavior returned empty
+    // here. With the symmetric-with-Record fix, m_lastPicked is seeded
+    // so the global cascade fallback returns the pick. This is the
+    // failure mode the letter-writing session hit on the other machine.
+    AppContext otherProc; otherProc.procName = L"Chrome.exe"; otherProc.windowClass = L"Chrome_WidgetWin_1"; otherProc.titleNorm = L"Gmail";
+    EXPECT_EQ_W(ls.GetFav(L"さんどろーね", otherProc), L"サンドローネ");
+
+    // Empty ctx — same global fallback path.
+    EXPECT_EQ_W(ls.GetFav(L"さんどろーね", AppContext{}), L"サンドローネ");
+
+    DeleteFileW(tempPath.c_str());
+}
+
+// Legacy 2-field row: reading\tpicked, no ctx. Must still land in
+// m_lastPicked (Load previously handled this correctly; guard against
+// a future rework that misses the 2-field branch).
+TEST(learning_load_from_file_legacy_2field_still_global)
+{
+    wchar_t exe[MAX_PATH] = {0};
+    if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0) { std::printf("  SKIP\n"); return; }
+    std::wstring dir = exe;
+    auto slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) dir.resize(slash);
+    std::wstring tempPath = dir + L"\\_test_learning_load_legacy.txt";
+
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, tempPath.c_str(), L"wb") != 0 || !f) { std::printf("  SKIP\n"); return; }
+    const char* row = "legacy_reading\tlegacy_pick\n"; // 2-field, no tabs beyond
+    std::fwrite(row, 1, strlen(row), f);
+    std::fclose(f);
+
+    LearningStore ls;
+    EXPECT_TRUE(ls.LoadFromFile(tempPath) == S_OK);
+    EXPECT_EQ_W(ls.GetFav(L"legacy_reading"), L"legacy_pick");
+    AppContext anywhere; anywhere.procName = L"whatever.exe";
+    EXPECT_EQ_W(ls.GetFav(L"legacy_reading", anywhere), L"legacy_pick");
+
+    DeleteFileW(tempPath.c_str());
+}
+
 // ---------------------------------------------------------------------
 // SkkDictionary — depends on SKK-JISYO.L.utf8 being staged next to the
 // test EXE (build_tests.ps1 routes output there for this reason).

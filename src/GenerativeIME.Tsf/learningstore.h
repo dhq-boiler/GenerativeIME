@@ -44,6 +44,14 @@ public:
     // refresh from disk (useful if another process / instance edited it).
     HRESULT Load();
 
+    // Test seam: load from an arbitrary UTF-8 learning.txt path (same
+    // format as the production file) instead of %APPDATA%. Used by unit
+    // tests to verify the Load-side cascade seeding without touching the
+    // user's real learning.txt. The blacklist / boundary-blacklist files
+    // still point at their production paths; tests that need those
+    // together with a custom main file should skip this overload.
+    HRESULT LoadFromFile(const std::wstring& mainStorePath);
+
     // Records (reading -> picked) scoped to `ctx` and appends to disk
     // immediately so a crash before the next entry doesn't lose the
     // choice. Passing an empty ctx records as global (equivalent to the
