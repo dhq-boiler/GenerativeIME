@@ -11,10 +11,7 @@ enum class EditAction;
 class CLangBarItemButton;
 class CCandidateWindow;
 class LearningStore;
-struct PendingOllamaRequest;
-struct PendingOllamaReorderRequest;
-struct PendingOllamaFallbackRequest;
-struct PendingAcronymRequest;
+struct PendingDebertaReorderRequest;
 
 // Active "input mode" inside the IME. Off means IME is bypassing input entirely;
 // the other four shape how m_romajiBuffer renders in the composition.
@@ -101,7 +98,47 @@ private:
     void SyncImeStateFromCompartments();
     void SetImeOpenClose(BOOL on);
     bool ShouldEat(WPARAM wParam) const;
-    void TryOllamaConvertAsync(ITfContext* pContext);
+    // Main "convert current composition" entry point (Space key, 変換 key,
+    // reconvert). Runs the SKK / MeCab / mask / acronym / Phase B pipeline
+    // synchronously, then fires the async DeBERTa reranker to refine the
+    // candidate order once the model returns.
+    void TryConvertAsync(ITfContext* pContext);
+
+    // DeBERTa v2 tiny (masked LM) rerank hook. If the ranker singleton is
+    // ready and `cands` has >=2 entries, computes a pseudo-log-likelihood
+    // score for each candidate under `prev` / `next` context and stable-
+    // sorts `cands` descending by score. No-op otherwise (missing model,
+    // singleton not initialized, empty batch). Called synchronously —
+    // typical latency is ~10ms on tiny + CPU for 5 candidates. Kept as an
+    // internal helper; the two live call sites use the async wrapper
+    // below to avoid stalling the message pump on the occasional cold
+    // ONNX Runtime latency spike.
+    void DebertaReorder(const std::wstring& reading,
+                        std::vector<std::wstring>& cands,
+                        const std::wstring& prev = L"",
+                        const std::wstring& next = L"");
+
+    // Async version of DebertaReorder. Caller has already populated the
+    // candidate window with `displayed`; the reranker only permutes
+    // `displayed[0..reorderableCount)` and preserves the tail
+    // `displayed[reorderableCount..)` verbatim (masks / spelled-letter
+    // escape hatches stay at the bottom). On completion the msg-pump
+    // handler swaps the candidate window to (permuted-prefix + tail)
+    // provided the reading and window state still match. `prev` / `next`
+    // reserved for Phase B wiring; currently empty.
+    void StartDebertaReorderAsync(ITfContext* pContext,
+                                  const std::wstring& reading,
+                                  const std::vector<std::wstring>& displayed,
+                                  size_t reorderableCount,
+                                  const std::wstring& prev = L"",
+                                  const std::wstring& next = L"");
+    void HandleDebertaReorderDone(PendingDebertaReorderRequest* pending);
+
+    // Pre-load the ONNX Runtime session + SentencePiece model on Activate
+    // so the first real user query doesn't pay the ~50-100ms cold-load
+    // (model I/O + ORT session init) on the async worker thread and
+    // needlessly race past the 50ms guard.
+    void StartDebertaWarmupAsync();
     // Split a leading single-mora particle (は/を/へ/が/の/に/で/と/も) off the
     // front of the composition when the tail is a recognized loanword or
     // dictionary compound. Returns true when the split fired: the particle
@@ -112,7 +149,6 @@ private:
     // particle prefix, tail not a word, or the whole reading is a compound
     // with its own SKK direct entry — にほんじん stays as 日本人).
     bool TrySplitLeadingParticle(ITfContext* pContext, std::wstring& reading);
-    void HandleOllamaDone(PendingOllamaRequest* pending);
     HRESULT InitMessageWindow();
     void UninitMessageWindow();
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -137,7 +173,7 @@ private:
     // Ctrl+F5 handler. Appends the current attempt state to
     // %APPDATA%\GenerativeIME\misconversions.log as a UTF-8 block —
     // timestamp, buffer, reading, last displayed candidates, last
-    // committed text, recent LLM context. Silently no-ops on I/O
+    // committed text, recent surrounding context. Silently no-ops on I/O
     // failure (a full-disk or permission problem should never break
     // typing). Intended for the developer / power user grepping the
     // file later to spot patterns that need dictionary or ranking
@@ -170,13 +206,13 @@ private:
     ITfComposition* m_pComposition;
     CLangBarItemButton* m_pLangBarItem;
     BOOL m_isImeOn;
-    BOOL m_compositionConverted; // true once Ollama replaced the romaji-derived text
+    BOOL m_compositionConverted; // true once a candidate has replaced the romaji-derived text
     ITfCompartment* m_pCompOpenClose;
     ITfCompartment* m_pCompConvMode;
     DWORD m_dwCookieOpenClose;
     DWORD m_dwCookieConvMode;
     HWND m_hwndMsg; // hidden HWND_MESSAGE window for worker-to-IME PostMessage
-    CCandidateWindow* m_pCandWnd; // popup listing Ollama candidates; null until Create succeeds
+    CCandidateWindow* m_pCandWnd; // popup listing conversion candidates; null until Create succeeds
     LearningStore* m_pLearning; // persisted reading-to-favorite map
     std::wstring m_lastReading; // reading that produced the current candidate list, for Record() on commit
     // F6-F10 conversions overwrite the composition range with a fixed form
@@ -188,8 +224,9 @@ private:
     ImeMode m_imeMode; // shaping mode applied to composition display
 
     // Rolling buffer of recently committed text, for feeding context to the
-    // LLM. ~kRecentContextMax chars; older chars drop off the front so we
-    // never grow unbounded across a long editing session.
+    // DeBERTa reranker (and for the misconversion log). ~kRecentContextMax
+    // chars; older chars drop off the front so we never grow unbounded
+    // across a long editing session.
     static constexpr size_t kRecentContextMax = 60;
     std::wstring m_recentContext;
     // watchable=true (the default) arms the post-commit backspace watch: if the
@@ -240,46 +277,11 @@ private:
     // and the wrong split resurfaces the next time.
     std::vector<std::wstring> m_lastCommittedClauseReadings;
 
-    // Monotonically increasing counter bumped whenever we start a SKK
-    // lookup. The reorder worker stamps the active counter into its request;
-    // by the time it returns, if the counter has moved (the user typed more,
-    // committed, switched apps, etc.) we drop the stale result.
-    unsigned m_reorderSeq = 0;
-    // Fire-and-forget reorder of the just-shown candidate list against
-    // m_recentContext. Caller has already updated the candidate window with
-    // `candidates` in their default (SKK) order.
-    void StartReorderAsync(ITfContext* pContext,
-                           const std::wstring& reading,
-                           const std::vector<std::wstring>& candidates);
-    void HandleOllamaReorderDone(PendingOllamaReorderRequest* pending);
-
-    // Fire-and-forget supplementary Ollama lookup when MeCab's split looks
-    // dubious (see bunsetsu::LooksSuspect). Caller has already shown the
-    // MeCab result; when Ollama returns, its candidates get prepended to the
-    // candidate window so the user sees the saner LLM suggestion above the
-    // literal UniDic answer. Same staleness check as the reorder path —
-    // shares m_reorderSeq.
-    void StartMecabSupplementAsync(ITfContext* pContext,
-                                   const std::wstring& reading,
-                                   const std::wstring& mecabTop);
-    void HandleOllamaFallbackDone(PendingOllamaFallbackRequest* pending);
-
-    // Fire-and-forget LLM acronym expansion. When an all-uppercase alnum
-    // composition ("ＩＭＦ") has no built-in AcronymExpansions entry, we ask
-    // Ollama for the meaning and append its answers to the width/case
-    // candidate list already on screen. Shares m_reorderSeq for staleness.
-    // `base` is the candidate list currently shown, so the done handler can
-    // append behind it without racing to re-derive it.
-    void StartAcronymExpandAsync(ITfContext* pContext,
-                                 const std::wstring& acronym,
-                                 const std::wstring& display,
-                                 const std::vector<std::wstring>& base);
-    void HandleAcronymDone(PendingAcronymRequest* pending);
-
-    // Pre-load the Ollama model on Activate so the first real user query
-    // doesn't pay a 90-second cold-load. Fire-and-forget — we discard the
-    // result; only the side effect of leaving the model resident matters.
-    void StartOllamaWarmupAsync();
+    // Staleness counter for async DeBERTa reranks. Bumped by
+    // StartDebertaReorderAsync each fire; checked by HandleDebertaReorderDone
+    // to drop results whose lookup has been superseded (user typed more,
+    // committed, opened a new conversion).
+    unsigned m_debertaSeq = 0;
 
     // Phase B state: when MeCab splits the input into 2+ bunsetsu, we let
     // the user step between them with Tab/Shift+Tab and cycle each one's
@@ -293,7 +295,7 @@ private:
     // candidate window is showing the focused bunsetsu's candidates).
     bool InBunsetsuMode() const { return !m_bunsetsuList.empty(); }
     // Hand off the MeCab split to Phase B state and start showing the
-    // first bunsetsu's candidates. Called from TryOllamaConvertAsync.
+    // first bunsetsu's candidates. Called from TryConvertAsync.
     void EnterBunsetsuMode(std::vector<Bunsetsu> parts,
                            ITfContext* pContext);
     // Clear Phase B state and the candidate window. Composition is left
@@ -305,7 +307,7 @@ private:
     void RepaintBunsetsu(ITfContext* pContext);
     // Mirror the candidate window's selection index into the focused
     // bunsetsu, clamped to that bunsetsu's own candidate count. The window
-    // can be showing a longer list than the bunsetsu owns (async Ollama
+    // can be showing a longer list than the bunsetsu owns (async DeBERTa
     // results landing mid-Phase-B), and an unclamped index would send
     // JoinSelected reading past the candidates vector into raw heap.
     void SyncFocusedBunsetsuSelection();
@@ -351,12 +353,12 @@ private:
     void ScanDocumentVocab(ITfContext* pContext);
     // Caret-window document slice captured by ScanDocumentVocab, with an
     // 〔入力位置〕 marker where the conversion result will land. Feeds the
-    // Ollama reorder / fallback prompts so the model sees the actual
-    // discourse instead of only the last 60 committed chars.
+    // DeBERTa reranker's prev/next context slots (once wired) so the model
+    // sees the actual discourse instead of only the last 60 committed chars.
     std::wstring m_docContext;
-    // Context string for Ollama prompts: the document slice when available,
-    // else the rolling m_recentContext commit buffer (some hosts return an
-    // empty TF_ES_READ slice).
+    // Context string for the DeBERTa reranker: the document slice when
+    // available, else the rolling m_recentContext commit buffer (some hosts
+    // return an empty TF_ES_READ slice).
     std::wstring BuildLlmContext() const;
 
     // 変換 key when no composition is live and the host has a selection:

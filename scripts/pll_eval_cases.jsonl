@@ -1,0 +1,5 @@
+{"reading": "だい", "prev": "第二次世界", "next": "戦は1945年に終結した。", "candidates": ["大", "第", "代", "台", "題"], "expected": "大"}
+{"reading": "し", "prev": "東京", "next": "の人口は約1400万人である。", "candidates": ["死", "市", "師", "詩", "士"], "expected": "市"}
+{"reading": "けん", "prev": "神奈川", "next": "の県庁所在地は横浜市である。", "candidates": ["件", "県", "軒", "権", "研"], "expected": "県"}
+{"reading": "しゃ", "prev": "その論文の著", "next": "は有名な研究者だ。", "candidates": ["車", "者", "社", "写", "射"], "expected": "者"}
+{"reading": "かい", "prev": "第10", "next": "オリンピック競技大会が開催された。", "candidates": ["会", "回", "解", "階", "海"], "expected": "回"}

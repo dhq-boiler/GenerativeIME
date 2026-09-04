@@ -37,6 +37,12 @@ $skkConj    = Join-Path $root 'third_party\skk\SKK-JISYO.conjugations.utf8'
 $skkPropn   = Join-Path $root 'third_party\skk\SKK-JISYO.propernouns.utf8'
 $skkGeo     = Join-Path $root 'third_party\skk\SKK-JISYO.geography.utf8'
 $unidicSrc  = Join-Path $root 'third_party\mecab\unidic-lite'
+# DeBERTa v2 tiny (MLM rerank) — onnxruntime + model + spm tokenizer.
+# Bundled with the installer so the ranker singleton at first-use finds
+# model.onnx / spm.model next to the TSF DLL (see debertaranker.cpp
+# ResolveModelDir → <dll_dir>\models\deberta-v2-tiny-ja).
+$ortDll     = Join-Path $root 'third_party\onnxruntime\onnxruntime-win-x64-1.29.0\lib\onnxruntime.dll'
+$debertaDir = Join-Path $root 'third_party\models\deberta-v2-tiny-ja'
 $dmProj     = Join-Path $root 'src\GenerativeIME.DictManager\GenerativeIME.DictManager.csproj'
 $dmPublish  = Join-Path $buildDir 'dictmgr'
 $installerProj = Join-Path $root 'src\GenerativeIME.Installer\GenerativeIME.Installer.csproj'
@@ -58,6 +64,10 @@ New-Item -ItemType Directory -Force -Path $payloadDir  | Out-Null
 New-Item -ItemType Directory -Force -Path $embeddedDir | Out-Null
 
 # --- Build TSF DLL (Release x64) ---
+# OutDir defaults to $(SolutionDir)build\... which, with no .sln, resolves
+# to the project directory — matching the $tsfDll path above. OnnxRuntimeRoot
+# is anchored on $(MSBuildThisFileDirectory) in the vcxproj so it survives
+# the same fallback (see vcxproj comment).
 if (-not $SkipRebuild) {
     Write-Host '[build] TSF DLL' -ForegroundColor Cyan
     & $msbuild $tsfProj /p:Configuration=Release /p:Platform=x64 /nologo /v:minimal /m 2>&1 | Select-Object -Last 3
@@ -87,12 +97,46 @@ Copy-Item (Join-Path $vcpkgBin 'mecab.dll')          $payloadDir -Force
 Copy-Item (Join-Path $vcpkgBin 'msvcp140.dll')       $payloadDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $vcpkgBin 'vcruntime140.dll')   $payloadDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $vcpkgBin 'vcruntime140_1.dll') $payloadDir -Force -ErrorAction SilentlyContinue
+# DeBERTa runtime deps. onnxruntime.dll ships with the prebuilt bundle;
+# abseil_dll.dll + libprotobuf.dll come from vcpkg (sentencepiece pulled
+# them in) — the release variants live next to mecab.dll in $vcpkgBin.
+if (-not (Test-Path $ortDll)) {
+    throw "onnxruntime.dll missing: $ortDll (run scripts/install_onnxruntime.ps1)"
+}
+Copy-Item $ortDll                                    $payloadDir -Force
+Copy-Item (Join-Path $vcpkgBin 'abseil_dll.dll')     $payloadDir -Force
+Copy-Item (Join-Path $vcpkgBin 'libprotobuf.dll')    $payloadDir -Force
 Get-ChildItem $dmPublish -File |
     Where-Object { $_.Extension -in '.exe', '.dll', '.json' } |
     ForEach-Object { Copy-Item $_.FullName $payloadDir -Force }
 $unidicDst = Join-Path $payloadDir 'unidic-lite'
 New-Item -ItemType Directory -Force -Path $unidicDst | Out-Null
 Copy-Item -Recurse -Force (Join-Path $unidicSrc '*') $unidicDst
+# DeBERTa v2 tiny model + spm tokenizer. Layout matches ResolveModelDir()
+# in debertaranker.cpp: <dll_dir>\models\deberta-v2-tiny-ja\{model.onnx,spm.model}.
+# The trailing metadata JSONs (config.json, tokenizer_config.json, etc.)
+# are HF/Python provenance artifacts the C++ ranker doesn't read — we
+# still ship them (small, ~4MB total) so a curious operator can inspect
+# what got installed without pulling the source repo.
+if (-not (Test-Path (Join-Path $debertaDir 'model.onnx'))) {
+    throw "DeBERTa model.onnx missing under $debertaDir (run scripts/install_deberta_model.ps1)"
+}
+if (-not (Test-Path (Join-Path $debertaDir 'spm.model'))) {
+    throw "DeBERTa spm.model missing under $debertaDir (run scripts/install_deberta_model.ps1)"
+}
+$debertaDst = Join-Path $payloadDir 'models\deberta-v2-tiny-ja'
+New-Item -ItemType Directory -Force -Path $debertaDst | Out-Null
+# Explicit allow-list — no int8 variant (not adopted yet, see p3 notes),
+# no ONNX external-data shards (this build fits in a single model.onnx).
+$debertaFiles = @(
+    'model.onnx', 'spm.model',
+    'config.json', 'special_tokens_map.json',
+    'tokenizer.json', 'tokenizer_config.json', 'conversion_meta.json'
+)
+foreach ($f in $debertaFiles) {
+    $src = Join-Path $debertaDir $f
+    if (Test-Path $src) { Copy-Item $src $debertaDst -Force }
+}
 
 $payloadSize = (Get-ChildItem $payloadDir -Recurse -File | Measure-Object Length -Sum).Sum
 Write-Host ('  payload total: {0:N0} bytes ({1:N0} MB)' -f $payloadSize, ($payloadSize / 1MB))

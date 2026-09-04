@@ -56,22 +56,27 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Cache vcpkg (mecab)
+      - name: Cache vcpkg (mecab + sentencepiece)
         uses: actions/cache@v4
         with:
           path: |
             C:\vcpkg\installed
             C:\vcpkg\packages
-          key: vcpkg-mecab-x64-windows-v1
+          # Bump on any vcpkg surface change (added sentencepiece for DeBERTa
+          # tokenizer in Phase 2). Old v1 key was mecab-only.
+          key: vcpkg-mecab-sentencepiece-x64-windows-v2
 
-      - name: Install MeCab via vcpkg
+      - name: Install MeCab + SentencePiece via vcpkg
         shell: pwsh
         run: |
-          if (-not (Test-Path 'C:\vcpkg\installed\x64-windows\lib\mecab.lib')) {
-            vcpkg install mecab:x64-windows
-            if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
+          $need = @()
+          if (-not (Test-Path 'C:\vcpkg\installed\x64-windows\lib\mecab.lib'))         { $need += 'mecab:x64-windows' }
+          if (-not (Test-Path 'C:\vcpkg\installed\x64-windows\lib\sentencepiece.lib')) { $need += 'sentencepiece:x64-windows' }
+          if ($need.Count -eq 0) {
+            Write-Host 'mecab + sentencepiece already in cache'
           } else {
-            Write-Host 'mecab already in cache'
+            vcpkg install @need
+            if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
           }
 
       - uses: actions/setup-python@v5
@@ -83,6 +88,32 @@ jobs:
         run: |
           python -m pip install --quiet unidic-lite
           ./scripts/setup-mecab-dict.ps1
+
+      - name: Cache ONNX Runtime prebuilt
+        uses: actions/cache@v4
+        with:
+          path: third_party/onnxruntime
+          # Version-pinned by the install script (1.29.0). Bump the key when
+          # scripts/install_onnxruntime.ps1's -Version default changes.
+          key: onnxruntime-win-x64-1.29.0
+
+      - name: Install ONNX Runtime prebuilt
+        shell: pwsh
+        run: ./scripts/install_onnxruntime.ps1
+
+      - name: Cache DeBERTa venv + model
+        uses: actions/cache@v4
+        with:
+          path: |
+            .venv-onnx
+            third_party/models/deberta-v2-tiny-ja
+          # Invalidate when the Python deps or the converter change; hitting
+          # HF + torch + optimum on every push is ~10 min otherwise.
+          key: deberta-model-${{ hashFiles('scripts/requirements-onnx.txt', 'scripts/convert_deberta_to_onnx.py', 'scripts/install_deberta_model.ps1') }}
+
+      - name: Install DeBERTa model (HF → ONNX)
+        shell: pwsh
+        run: ./scripts/install_deberta_model.ps1
 
       - name: Build installer
         shell: pwsh

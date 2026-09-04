@@ -3,7 +3,7 @@
 #include "displayattribute.h"
 #include "langbaritem.h"
 #include "romajitokana.h"
-#include "ollamaclient.h"
+#include "debertaranker.h"
 #include "candidatewindow.h"
 #include "symboldictionary.h"
 #include "skkdictionary.h"
@@ -20,12 +20,13 @@
 #include <unordered_map>
 #include <ShlObj.h>   // SHGetKnownFolderPath / FOLDERID_RoamingAppData for the misconversion log
 
-constexpr UINT WM_OLLAMA_DONE = WM_USER + 1;
 constexpr UINT WM_LANGBAR_MENU = WM_USER + 2;
 constexpr UINT WM_SET_IME_MODE = WM_USER + 3; // wParam = 1 to turn ON, 0 to turn OFF
-constexpr UINT WM_OLLAMA_REORDER_DONE = WM_USER + 4;
-constexpr UINT WM_OLLAMA_FALLBACK_DONE = WM_USER + 5;
-constexpr UINT WM_ACRONYM_DONE = WM_USER + 6;
+constexpr UINT WM_DEBERTA_REORDER_DONE = WM_USER + 7;
+// WM_USER + 1, +4, +5, +6 were the Ollama request-done family. Removed in
+// Phase 4 (Ollama撤去). Slot ids are not renumbered so a message that
+// arrives from an old in-flight DLL after a live-update never gets
+// mis-dispatched to a DeBERTa handler on the new side.
 constexpr wchar_t kMsgWndClass[] = L"GenerativeIME_MsgWnd_v1";
 
 // 前方宣言: 定義は IsAlphaKey 近く (~L3730)。使用は commit 系関数
@@ -38,116 +39,37 @@ static bool IsCloseBracketChar(wchar_t c);
 // (InitPreservedKeys, OnPreservedKey) can reach it.
 static void AppendDebugLine(const wchar_t* line);
 
-// Posted from worker thread back to the IME thread via PostMessage.
-// Owned by the worker until PostMessage handoff; then owned by WndProc which
-// deletes it after HandleOllamaDone returns.
-struct PendingOllamaRequest
-{
-    CTextService* service;
-    ITfContext* context; // AddRef'd on construction, Release'd on destruction
-    std::wstring reading;
-    std::wstring recentContext; // recently committed text — snapshot for the prompt
-    std::vector<std::wstring> candidates; // all parsed "text" values
-    HRESULT hr;
-    DWORD httpStatus;
-
-    PendingOllamaRequest(CTextService* s, ITfContext* c, std::wstring r, std::wstring ctx)
-        : service(s), context(c), reading(std::move(r)), recentContext(std::move(ctx)),
-          hr(E_FAIL), httpStatus(0)
-    {
-        if (context) context->AddRef();
-    }
-
-    ~PendingOllamaRequest()
-    {
-        if (context) context->Release();
-    }
-};
-
-// Async supplementary Ollama lookup fired when MeCab's split looks dubious
-// (see bunsetsu::LooksSuspect). The worker generates a fresh candidate list
-// from scratch; on arrival the IME prepends those candidates above MeCab's
-// answer in the candidate window. Same seq-based staleness pattern as the
-// reorder request, on the same m_reorderSeq counter — both ops are
-// "asynchronous edits to the candidate list" so they share invalidation.
-struct PendingOllamaFallbackRequest
+// Async DeBERTa MLM rerank request. `displayed` is what the candidate
+// window is showing right now; `reorderableCount` is the length of the
+// prefix that DeBERTa is allowed to permute (masks / spelled-letter
+// tails past that index are preserved verbatim on apply). Worker fills
+// `permutedPrefix` with the reordered prefix (empty on failure / no-op).
+// Lifecycle: worker allocates a value here, PostMessage hands ownership
+// to the IME thread which deletes after HandleDebertaReorderDone.
+struct PendingDebertaReorderRequest
 {
     CTextService* service;
     ITfContext* tfContext;
     std::wstring reading;
-    std::wstring recentContext;
-    std::wstring mecabTop; // MeCab's answer, passed to the prompt as "what NOT to repeat"
-    std::vector<std::wstring> candidates; // filled by worker
+    std::wstring prev;
+    std::wstring next;
+    std::vector<std::wstring> displayed;
+    size_t reorderableCount;
+    std::vector<std::wstring> permutedPrefix; // worker fills; empty = no-op
     unsigned seq;
-    HRESULT hr;
 
-    PendingOllamaFallbackRequest(CTextService* s, ITfContext* c, std::wstring r,
-                                 std::wstring ctx, std::wstring top, unsigned sequence)
-        : service(s), tfContext(c), reading(std::move(r)), recentContext(std::move(ctx)),
-          mecabTop(std::move(top)), seq(sequence), hr(E_FAIL)
+    PendingDebertaReorderRequest(CTextService* s, ITfContext* c, std::wstring r,
+                                 std::wstring pv, std::wstring nx,
+                                 std::vector<std::wstring> disp, size_t reorderN,
+                                 unsigned sequence)
+        : service(s), tfContext(c), reading(std::move(r)),
+          prev(std::move(pv)), next(std::move(nx)),
+          displayed(std::move(disp)), reorderableCount(reorderN), seq(sequence)
     {
         if (tfContext) tfContext->AddRef();
     }
 
-    ~PendingOllamaFallbackRequest()
-    {
-        if (tfContext) tfContext->Release();
-    }
-};
-
-// Async reorder of SKK-supplied candidates against the current context.
-// Lifecycle: worker thread fills `reordered`; PostMessage hands ownership to
-// the IME thread, which deletes after HandleOllamaReorderDone.
-struct PendingOllamaReorderRequest
-{
-    CTextService* service;
-    ITfContext* tfContext; // AddRef'd; needed for composition repaint after reorder
-    std::wstring reading;
-    std::wstring recentContext;
-    std::vector<std::wstring> original; // candidates we showed the user immediately
-    std::vector<std::wstring> reordered; // filled by worker; empty if reorder failed
-    unsigned seq; // discarded on arrival if service's seq has moved on
-
-    PendingOllamaReorderRequest(CTextService* s, ITfContext* c, std::wstring r,
-                                std::wstring ctx, std::vector<std::wstring> orig,
-                                unsigned sequence)
-        : service(s), tfContext(c), reading(std::move(r)), recentContext(std::move(ctx)),
-          original(std::move(orig)), seq(sequence)
-    {
-        if (tfContext) tfContext->AddRef();
-    }
-
-    ~PendingOllamaReorderRequest()
-    {
-        if (tfContext) tfContext->Release();
-    }
-};
-
-// Async LLM acronym expansion. Fired when an all-uppercase alnum composition
-// ("ＩＭＦ") isn't in the built-in AcronymExpansions table. The worker asks
-// Ollama for the meaning; on arrival the IME appends the answers behind the
-// width/case candidates already shown. `base` is that on-screen list, snapshot
-// at fire time; `display` is m_lastReading for staleness matching.
-struct PendingAcronymRequest
-{
-    CTextService* service;
-    ITfContext* tfContext;
-    std::wstring acronym; // half-width uppercase key ("IMF")
-    std::wstring display; // composition text when fired (== m_lastReading)
-    std::vector<std::wstring> base; // candidates already shown, to append behind
-    std::vector<std::wstring> candidates; // filled by worker
-    unsigned seq;
-    HRESULT hr;
-
-    PendingAcronymRequest(CTextService* s, ITfContext* c, std::wstring a,
-                          std::wstring disp, std::vector<std::wstring> b, unsigned sequence)
-        : service(s), tfContext(c), acronym(std::move(a)), display(std::move(disp)),
-          base(std::move(b)), seq(sequence), hr(E_FAIL)
-    {
-        if (tfContext) tfContext->AddRef();
-    }
-
-    ~PendingAcronymRequest()
+    ~PendingDebertaReorderRequest()
     {
         if (tfContext) tfContext->Release();
     }
@@ -307,108 +229,6 @@ namespace
         }
     }
 
-    // Extract every {"text":"..."} string value from Ollama's response JSON,
-    // in the order the model emitted them. Hand-rolled scan: response is
-    // small, comes from our own prompt, and pulling in a real JSON dep just
-    // for these fields would be overkill.
-    bool ReadJsonString(const std::wstring& body, size_t& pos, std::wstring& out)
-    {
-        if (pos >= body.size() || body[pos] != L'"') return false;
-        pos++;
-        out.clear();
-        while (pos < body.size())
-        {
-            wchar_t c = body[pos++];
-            if (c == L'"') return true;
-            if (c == L'\\' && pos < body.size())
-            {
-                wchar_t e = body[pos++];
-                switch (e)
-                {
-                case L'"': out += L'"';
-                    break;
-                case L'\\': out += L'\\';
-                    break;
-                case L'/': out += L'/';
-                    break;
-                case L'n': out += L'\n';
-                    break;
-                case L't': out += L'\t';
-                    break;
-                case L'r': out += L'\r';
-                    break;
-                default: out += e;
-                    break;
-                }
-            }
-            else
-            {
-                out += c;
-            }
-        }
-        return false;
-    }
-
-    // Extract `"<key>":[N1, N2, ...]` as a vector of ints. Used for the
-    // reorder response shape `{"order":[2,0,1,3]}`. Hand-rolled for the
-    // same reason ExtractAllCandidates is.
-    std::vector<int> ExtractIntArray(const std::wstring& jsonBody, const std::wstring& key)
-    {
-        std::vector<int> result;
-        std::wstring pat = L"\"" + key + L"\"";
-        size_t kpos = jsonBody.find(pat);
-        if (kpos == std::wstring::npos) return result;
-        size_t open = jsonBody.find(L'[', kpos);
-        if (open == std::wstring::npos) return result;
-        size_t close = jsonBody.find(L']', open);
-        if (close == std::wstring::npos) return result;
-
-        size_t pos = open + 1;
-        while (pos < close)
-        {
-            while (pos < close && !iswdigit(jsonBody[pos]) && jsonBody[pos] != L'-') pos++;
-            if (pos >= close) break;
-            std::wstring num;
-            if (jsonBody[pos] == L'-')
-            {
-                num += L'-';
-                pos++;
-            }
-            while (pos < close && iswdigit(jsonBody[pos])) { num += jsonBody[pos++]; }
-            if (!num.empty())
-            {
-                try { result.push_back(std::stoi(num)); }
-                catch (...)
-                {
-                    /* skip malformed entries */
-                }
-            }
-        }
-        return result;
-    }
-
-    std::vector<std::wstring> ExtractAllCandidates(const std::wstring& jsonBody)
-    {
-        std::vector<std::wstring> result;
-        size_t pos = 0;
-        while (pos < jsonBody.size())
-        {
-            size_t found = jsonBody.find(L"\"text\"", pos);
-            if (found == std::wstring::npos) break;
-            pos = found + 6;
-            while (pos < jsonBody.size() && (jsonBody[pos] == L' ' || jsonBody[pos] == L'\t')) pos++;
-            if (pos >= jsonBody.size() || jsonBody[pos] != L':') continue;
-            pos++;
-            while (pos < jsonBody.size() && (jsonBody[pos] == L' ' || jsonBody[pos] == L'\t')) pos++;
-
-            std::wstring text;
-            if (ReadJsonString(jsonBody, pos, text) && !text.empty())
-            {
-                result.push_back(std::move(text));
-            }
-        }
-        return result;
-    }
 }
 
 CTextService::CTextService()
@@ -562,11 +382,10 @@ STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClien
         OutputDebugStringW(L"[GenerativeIME] dict warmup complete\n");
     }).detach();
 
-    // Also kick Ollama: gemma4:12b cold-loads in ~90s on a CPU-only box,
-    // which would blow past the per-request timeout in the fallback path.
-    // Fire it now (fire-and-forget) so by the time the user types the
-    // model is resident and subsequent calls return in <1s.
-    StartOllamaWarmupAsync();
+    // Same idea for DeBERTa: touch the singleton now so model I/O and ORT
+    // session init happen before the first StartDebertaReorderAsync worker
+    // needs them (~50-100ms cold path).
+    StartDebertaWarmupAsync();
 
     {
         wchar_t buf[128];
@@ -1042,7 +861,42 @@ bool CTextService::TrySplitLeadingParticle(ITfContext* pContext, std::wstring& r
     return true;
 }
 
-void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
+void CTextService::DebertaReorder(const std::wstring& reading,
+                                  std::vector<std::wstring>& cands,
+                                  const std::wstring& prev,
+                                  const std::wstring& next)
+{
+    (void)reading; // reserved for future logging / learning-store integration
+    if (cands.size() < 2) return;
+    auto* ranker = DebertaRanker::GetGlobal();
+    if (!ranker || !ranker->IsReady()) return;
+
+    const auto scores = ranker->ScoreCandidates(prev, cands, next);
+    if (scores.size() != cands.size()) return;
+
+    // Stable-sort a permutation index by -score so ties keep the caller's
+    // upstream order (MeCab priority, SKK ranking, learning-store boost, …).
+    std::vector<size_t> perm(cands.size());
+    for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
+    std::stable_sort(perm.begin(), perm.end(),
+                     [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
+
+    // Rebuild in the new order. Bail if the permutation is a no-op — avoids
+    // a needless copy for the common case where DeBERTa agrees with upstream.
+    bool changed = false;
+    for (size_t i = 0; i < perm.size(); ++i)
+    {
+        if (perm[i] != i) { changed = true; break; }
+    }
+    if (!changed) return;
+
+    std::vector<std::wstring> reordered;
+    reordered.reserve(cands.size());
+    for (size_t i : perm) reordered.push_back(std::move(cands[i]));
+    cands = std::move(reordered);
+}
+
+void CTextService::TryConvertAsync(ITfContext* pContext)
 {
     if (!pContext || !m_hwndMsg) return;
 
@@ -1115,7 +969,7 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
     // mode — Space opens a candidate window offering the full/half-width and
     // upper/lower-case forms (ＩＭＥ / IME / ime / ｉｍｅ). The typed form sits
     // at index 0 so a bare Enter keeps it; ↓/Space cycles the alternates.
-    // Runs before the Ollama/MeCab path because these have no kanji reading.
+    // Runs before the SKK/MeCab path because these have no kanji reading.
     if (m_pCandWnd)
     {
         std::wstring display = DisplayForMode(m_romajiBuffer, m_imeMode);
@@ -1183,33 +1037,18 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
 
-            // LLM fallback: no built-in entry for what looks like an acronym
-            // (2-8 pure ASCII letters) → ask Ollama asynchronously and append
-            // its expansions when they arrive. Dictionary hits skip the LLM so
-            // known acronyms stay instant and offline. Digits or over-long
-            // runs are almost never acronyms, so we don't spend a query on
-            // them.
-            if (dictExpansions.empty())
-            {
-                bool allLetters = upper.size() >= 2 && upper.size() <= 8;
-                for (wchar_t c : upper)
-                    if (c < L'A' || c > L'Z')
-                    {
-                        allLetters = false;
-                        break;
-                    }
-                if (allLetters)
-                    StartAcronymExpandAsync(pContext, upper, display, variants);
-            }
+            // LLM-driven acronym expansion (Ollama path) lived here through
+            // Phase 3; removed in Phase 4 撤去. Built-in dict expansions
+            // above are still applied; unknown acronyms simply show the
+            // width/case variants.
             return;
         }
     }
 
     // Whole-reading learning fav fast path. If the user previously
     // committed something for this EXACT composite reading (e.g.
-    // "こうほうぃんどう" → "候補ウィンドウ" after picking the Ollama
-    // fallback), show it as the top candidate immediately — no MeCab
-    // fragmentation, no Ollama latency.
+    // "こうほうぃんどう" → "候補ウィンドウ" via a bunsetsu commit), show
+    // it as the top candidate immediately — no MeCab fragmentation.
     //
     // The fav sits at position 0, but we ALSO stack the SKK direct hits
     // behind it so the user can Space through to alternate homophones
@@ -1370,7 +1209,7 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
     }
 
     // Local symbol dictionary first: instant, no LLM round-trip. If we get
-    // a hit, show that and skip Ollama — the user typed "やじるし" because
+    // a hit, show that and short-circuit — the user typed "やじるし" because
     // they want an arrow, not whatever the model would guess at.
     auto symHits = symbols::LookupAll(reading);
     if (!symHits.empty() && m_pCandWnd)
@@ -1544,7 +1383,12 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
                 }
             }
             if (m_pLearning) skkHits = m_pLearning->Reorder(reading, skkHits);
-            // Append sensitive-reading mask variants after learning/reorder
+            // Snapshot the reorder-eligible prefix count BEFORE tail-append.
+            // The async DeBERTa reranker only permutes this prefix; masks
+            // and spelled-letter acronyms past this index stay put (they're
+            // the escape hatch, not the primary conversion).
+            const size_t debertaReorderable = skkHits.size();
+            // Append sensitive-reading mask variants after learning
             // so masks land at the tail of the candidate list, out of the way
             // of the primary conversion but reachable via ↓/Space cycling.
             for (auto& m : masks::Variants(reading))
@@ -1566,17 +1410,21 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
 
+            // Fire async DeBERTa MLM rerank over the SKK prefix. Replaces
+            // the old sync DebertaReorder here — the ONNX cold path can
+            // spike into the tens of ms, which we don't want to eat on the
+            // message-pump thread. The handler swaps the visible list to
+            // (permuted-prefix + original-tail) on arrival if still valid.
+            if (debertaReorderable >= 2)
+            {
+                StartDebertaReorderAsync(pContext, reading, skkHits, debertaReorderable);
+            }
+
             // Kick off an async context-aware reorder when there's something
             // to reorder. The candidate window stays usable in the meantime;
-            // if the user makes a selection before reorder lands, we drop
-            // the result on arrival to avoid surprising them. Context now
-            // includes the caret-window document slice, so this fires even
-            // when nothing was committed through the IME this session
-            // (e.g. resuming edits in an existing document).
-            if (skkHits.size() >= 2 && !BuildLlmContext().empty())
-            {
-                StartReorderAsync(pContext, reading, skkHits);
-            }
+            // The old Ollama context-aware reorder fired here as a second
+            // async pass; the DeBERTa StartDebertaReorderAsync above now
+            // covers this role. No Ollama call, no seq-race with DeBERTa.
             return;
         }
 
@@ -1678,54 +1526,51 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
                                    ? L"(none)"
                                    : parts[0].candidates[0].c_str());
                     OutputDebugStringW(logbuf);
+                    // Show the SKK-ordered list synchronously, then fire
+                    // async DeBERTa rerank. No mask/acronym tail here (this
+                    // branch only fires for a MeCab single-morpheme, whole-
+                    // reading input), so the whole list is reorder-eligible.
                     m_pCandWnd->SetCandidates(parts[0].candidates);
+                    if (parts[0].candidates.size() >= 2)
+                    {
+                        StartDebertaReorderAsync(pContext, reading,
+                                                 parts[0].candidates,
+                                                 parts[0].candidates.size());
+                    }
                     shownTop = parts[0].candidates.empty() ? std::wstring{} : parts[0].candidates[0];
                 }
                 else
                 {
-                    // Multi-morpheme: always enter Phase B. The previous
-                    // "suspect split" branch showed a short seed + spinner
-                    // and swapped the candidate list when Ollama returned,
-                    // producing two visually different UIs for what the user
-                    // perceived as "the same thing". Unify on Phase B:
-                    // consistent split-and-navigate UX regardless of how
-                    // MeCab feels about the input.
-                    //
-                    // Ollama still runs in the background — HandleOllamaFallbackDone
-                    // now splits each whole-phrase suggestion along
-                    // m_bunsetsuList's reading boundaries (via SplitByReadings)
-                    // and merges the per-piece surfaces into the corresponding
-                    // bunsetsu's candidate list. Suggestions that don't align
-                    // with the current split are silently dropped, so a bad
-                    // MeCab split can be rescued by resizing (Shift+←/→) and
-                    // waiting for the LLM catch-up. No spinner — the UI stays
-                    // stable and Ollama's picks trickle in behind the scenes.
+                    // Multi-morpheme: always enter Phase B (consistent
+                    // split-and-navigate UX regardless of how MeCab feels
+                    // about the input). The prior "suspect split → Ollama
+                    // supplement" path is gone with Phase 4 撤去; if MeCab
+                    // gets the split wrong, the user recovers with
+                    // Shift+←/→ resize on the focused bunsetsu.
                     std::wstring combined = bunsetsu::JoinSelected(parts);
                     swprintf_s(logbuf,
                                L"[GenerativeIME] MeCab split: %zu parts -> %s\n",
                                parts.size(), combined.c_str());
                     OutputDebugStringW(logbuf);
                     EnterBunsetsuMode(std::move(parts), pContext);
-                    StartMecabSupplementAsync(pContext, reading, combined);
                     return;
                 }
 
                 POINT pt = QueryCandidateAnchorPos(pContext);
                 m_pCandWnd->ShowAt(pt);
                 ApplyCandidateSelection(pContext);
-                // Single-morpheme cases used to fire an Ollama supplement
-                // when the lemma looked rare (顎所為-tier); removed for the
-                // same UX-unification reason as the multi-morpheme branch
-                // above. Reorder (SKK candidate ranking) still runs behind
-                // the scenes and is silent — no spinner, no list swap.
+                // Rare-lemma Ollama supplement used to fire here; that path
+                // is gone with the Phase 4 撤去. The async DeBERTa rerank
+                // above still runs and refines candidate order silently.
                 return;
             }
         }
 
         // MeCab declined to give a useful split — fall back to greedy SKK.
         // This is rare in practice (MeCab handles most well-formed kana)
-        // but happens for completely OOV chunks, where greedy at least gets
-        // SOMETHING onto the screen before Ollama takes over.
+        // but happens for completely OOV chunks; greedy at least surfaces
+        // whatever SKK-known pieces exist so the user isn't stuck staring
+        // at a raw kana buffer.
         auto parts = bunsetsu::SplitGreedy(reading, *skk);
         if (parts.size() >= 2 && bunsetsu::AnyHit(parts) && m_pCandWnd)
         {
@@ -1745,312 +1590,115 @@ void CTextService::TryOllamaConvertAsync(ITfContext* pContext)
         }
     }
 
-    auto* pending = new PendingOllamaRequest(this, pContext, reading, BuildLlmContext());
-    HWND hwnd = m_hwndMsg;
+    // Fell out of every fast path: SKK direct / mask / acronym / MeCab
+    // (both bunsetsu and single-morpheme) / SKK greedy split all missed.
+    // The Ollama "generate from scratch" fallback used to live here — with
+    // Phase 4 (Ollama撤去) it's gone. Nothing to show; the composition
+    // stays as the raw kana buffer and a plain Enter commits it verbatim.
+    OutputDebugStringW(L"[GenerativeIME] convert: no candidates for this reading\n");
+}
 
-    OutputDebugStringW(L"[GenerativeIME] Ollama: convert begin (async)\n");
-
-    // Detach: worker is fire-and-forget. Lifetime is managed by `pending`
-    // ownership transfer to PostMessage. If PostMessage fails we delete here.
-    std::thread([pending, hwnd]()
+// Fire-and-forget warmup: touch the DebertaRanker singleton on a background
+// thread so the model.onnx + spm.model I/O and ORT session init happen
+// before the first real query. Without this, the first StartDebertaReorderAsync
+// worker eats the ~50-100ms cold load and the 50ms guard in the handler
+// would routinely reject the very first result of an IME session.
+void CTextService::StartDebertaWarmupAsync()
+{
+    std::thread([]()
     {
-        std::wstring prompt;
-        prompt += L"あなたは日本語のかな漢字変換 IME です。\n";
-        prompt += L"入力されたひらがなの読みを、もっとも自然で一般的な漢字かな混じり表記に変換します。\n";
-        prompt += L"\n";
-        prompt += L"ルール:\n";
-        prompt += L"1. JSON のみ返す。形式: {\"candidates\":[{\"text\":\"…\"}]}\n";
-        prompt += L"2. 最大 5 候補を、文脈に最も合うもの順に並べる。1 番目は最も自然な単語。\n";
-        prompt += L"3. 国語辞典に載っている実在の単語のみを候補にする。造語・当て字・意味の通らない漢字の組み合わせは絶対に含めない。\n";
-        prompt += L"4. 適切な漢字変換がない場合はひらがな・カタカナのまま返す。\n";
-        prompt += L"\n";
-        if (!pending->recentContext.empty())
-        {
-            prompt += L"文脈 (「〔入力位置〕」は変換結果が挿入される位置):\n";
-            prompt += L"「";
-            prompt += pending->recentContext;
-            prompt += L"」\n";
-            prompt += L"この文脈に最も合う変換を選んでください。\n";
-            prompt += L"\n";
-        }
-        prompt += L"読み: ";
-        prompt += pending->reading;
-        prompt += L"\n";
-
-        ollama::GenerateOptions opts;
-        opts.model = L"gemma4:12b";
-        opts.prompt = prompt;
-        opts.jsonFormat = true;
-        opts.temperature = 0.2;
-        opts.numPredict = 256;
-        opts.keepAlive = L"30m";
-        opts.think = false;
-        opts.timeoutMs = 60000;
-
-        auto resp = ollama::Generate(opts);
-        pending->hr = resp.hr;
-        pending->httpStatus = resp.httpStatus;
-        if (SUCCEEDED(resp.hr) && !resp.response.empty())
-        {
-            pending->candidates = ExtractAllCandidates(resp.response);
-        }
-
-        if (!PostMessageW(hwnd, WM_OLLAMA_DONE, 0, (LPARAM)pending))
-        {
-            // Posting failed (e.g. window already destroyed). Free here to
-            // avoid leaking the request + its AddRef'd context.
-            delete pending;
-        }
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa: warmup begin (async)\n");
+        auto* r = DebertaRanker::GetGlobal();
+        wchar_t buf[128];
+        swprintf_s(buf,
+                   L"[GenerativeIME] DeBERTa: warmup done ready=%d\n",
+                   r && r->IsReady() ? 1 : 0);
+        OutputDebugStringW(buf);
     }).detach();
 }
 
-void CTextService::HandleOllamaDone(PendingOllamaRequest* pending)
+void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
+                                            const std::wstring& reading,
+                                            const std::vector<std::wstring>& displayed,
+                                            size_t reorderableCount,
+                                            const std::wstring& prev,
+                                            const std::wstring& next)
 {
-    if (!pending) return;
-    wchar_t logbuf[200];
-    swprintf_s(logbuf, L"[GenerativeIME] Ollama: hr=0x%08X http=%u candidates=%zu\n",
-               static_cast<unsigned>(pending->hr), static_cast<unsigned>(pending->httpStatus),
-               pending->candidates.size());
-    OutputDebugStringW(logbuf);
-
-    // Only apply if the composition is still live. If the user typed more
-    // romaji or hit Backspace since Space, m_pComposition is probably still
-    // valid but the candidates we got are now stale relative to the new
-    // reading — we still show them since the user explicitly asked.
-    // Exception: an active prediction popup means keystrokes DID land after
-    // the Space that queued this request; clobbering the fresher speculative
-    // list (and rewriting the composition via ApplyCandidateSelection) with
-    // stale conversion results would corrupt what the user is mid-typing.
-    if (m_predictionActive)
-    {
-        OutputDebugStringW(L"[GenerativeIME] Ollama: prediction active, dropping stale conversion result\n");
-        delete pending;
+    if (!m_hwndMsg || reorderableCount < 2 || reorderableCount > displayed.size())
         return;
-    }
-    // Phase B is showing the focused bunsetsu's list; replacing the window
-    // with a whole-reading answer desyncs the window index from the
-    // bunsetsu's own candidates and JoinSelected would run off the vector
-    // (this is how the 🇼-hunting Tab-cycle crash took Chrome down). Same
-    // policy as HandleOllamaFallbackDone: drop the response.
-    if (InBunsetsuMode())
-    {
-        OutputDebugStringW(L"[GenerativeIME] Ollama: skipping in Phase B mode\n");
-        delete pending;
-        return;
-    }
-    if (m_pComposition && SUCCEEDED(pending->hr) && !pending->candidates.empty() && m_pCandWnd)
-    {
-        auto cands = pending->candidates;
-        // Drop suggestions whose reading drifted from the user's input
-        // (gemma4:12b occasionally answers "だから" for a "せいで" prompt).
-        // SKK / MeCab don't need this filter; only Ollama paths.
-        //
-        // Fallback: if the filter would empty the candidate list, keep
-        // the original. UniDic-Lite assigns ONE reading per surface and
-        // gets it wrong for common multi-reading kanji (私 → ワタクシ,
-        // 明日 → アス), so a correct "私は学生" suggestion would fail
-        // ReadsAs against typed "わたしはがくせい". Showing the unfiltered
-        // LLM answer beats showing nothing.
-        if (auto* mecab = MecabAnalyzer::GetGlobal(); mecab && mecab->IsReady())
-        {
-            std::vector<std::wstring> filtered = cands;
-            std::erase_if(filtered,
-                          [&](const std::wstring& c)
-                          {
-                              return !bunsetsu::ReadsAs(c, pending->reading, *mecab);
-                          });
-            if (filtered.empty())
-            {
-                OutputDebugStringW(
-                    L"[GenerativeIME] Ollama: all filtered (UniDic vocab mismatch?), keeping unfiltered\n");
-            }
-            else if (filtered.size() != cands.size())
-            {
-                wchar_t logbuf[160];
-                swprintf_s(logbuf,
-                           L"[GenerativeIME] Ollama: dropped %zu off-reading candidates (%zu→%zu)\n",
-                           cands.size() - filtered.size(), cands.size(), filtered.size());
-                OutputDebugStringW(logbuf);
-                cands = std::move(filtered);
-            }
-            else
-            {
-                cands = std::move(filtered);
-            }
-        }
-        if (cands.empty())
-        {
-            OutputDebugStringW(L"[GenerativeIME] Ollama: no candidates, no update\n");
-            delete pending;
-            return;
-        }
-        if (m_pLearning) cands = m_pLearning->Reorder(pending->reading, cands);
-        m_lastReading = pending->reading;
-        m_pCandWnd->SetCandidates(cands);
-        POINT pt = QueryCandidateAnchorPos(pending->context);
-        m_pCandWnd->ShowAt(pt);
-        ApplyCandidateSelection(pending->context);
-    }
-    delete pending;
-}
 
-std::wstring CTextService::BuildLlmContext() const
-{
-    if (!m_docContext.empty()) return m_docContext;
-    return m_recentContext;
-}
-
-void CTextService::StartReorderAsync(ITfContext* pContext,
-                                     const std::wstring& reading,
-                                     const std::vector<std::wstring>& candidates)
-{
-    if (!m_hwndMsg || candidates.size() < 2) return;
-
-    // Bump the sequence; the worker pins the new value into its request, and
-    // anything older that comes back later is rejected as stale.
-    unsigned seq = ++m_reorderSeq;
-    auto* req = new PendingOllamaReorderRequest(this, pContext, reading, BuildLlmContext(),
-                                                candidates, seq);
+    unsigned seq = ++m_debertaSeq;
+    auto* req = new PendingDebertaReorderRequest(this, pContext, reading,
+                                                 prev, next,
+                                                 displayed, reorderableCount, seq);
     HWND hwnd = m_hwndMsg;
 
-    OutputDebugStringW(L"[GenerativeIME] Ollama reorder: begin (async)\n");
+    OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: begin (async)\n");
 
     std::thread([req, hwnd]()
     {
-        std::wstring prompt;
-        prompt += L"あなたは日本語の IME のリランカーです。\n";
-        prompt += L"下記の変換候補リストを、直前までの文章の流れに最も合うよう並び替えてください。\n";
-        prompt += L"候補テキストは絶対に変更しないでください。順序の並び替えのみ行います。\n";
-        prompt += L"JSON のみ返す。形式: {\"order\":[0始まりの新しい順序のインデックス配列]}\n";
-        prompt += L"配列にはすべての候補のインデックスを過不足なく含めてください。\n";
-        prompt += L"\n";
-        prompt += L"文脈 (「〔入力位置〕」は変換結果が挿入される位置): 「";
-        prompt += req->recentContext;
-        prompt += L"」\n";
-        prompt += L"読み: ";
-        prompt += req->reading;
-        prompt += L"\n";
-        prompt += L"候補:\n";
-        for (size_t i = 0; i < req->original.size(); ++i)
+        auto* ranker = DebertaRanker::GetGlobal();
+        if (ranker && ranker->IsReady())
         {
-            wchar_t buf[16];
-            swprintf_s(buf, L"%zu: ", i);
-            prompt += buf;
-            prompt += req->original[i];
-            prompt += L"\n";
-        }
-
-        ollama::GenerateOptions opts;
-        opts.model = L"gemma4:12b";
-        opts.prompt = prompt;
-        opts.jsonFormat = true;
-        opts.temperature = 0.1;
-        opts.numPredict = 128; // we only need a tiny index array
-        opts.keepAlive = L"30m";
-        opts.think = false;
-        opts.timeoutMs = 30000;
-
-        auto resp = ollama::Generate(opts);
-        if (SUCCEEDED(resp.hr) && !resp.response.empty())
-        {
-            auto order = ExtractIntArray(resp.response, L"order");
-            const size_t N = req->original.size();
-
-            // Permutation-validity gate. gemma4:12b was observed truncating
-            // the returned index list (P1: 4/9, P12: 4/5) and duplicating an
-            // index while dropping another (P4: idx 4 twice, idx 6 missing)
-            // deterministically for specific prompts. The prior "forgiving
-            // merger" (dedup + append missing at tail) silently promoted the
-            // model's wrong pick to top-1 in those cases. Strict-reject keeps
-            // structural safety: bad output leaves req->reordered empty and
-            // HandleOllamaReorderDone drops it — user sees SKK order.
-            bool valid_perm = (order.size() == N);
-            if (valid_perm)
+            // Score only the reorder-eligible prefix; the tail is preserved
+            // verbatim on apply. Building a small copy for ScoreCandidates
+            // keeps the model API untouched.
+            std::vector<std::wstring> prefix(req->displayed.begin(),
+                                             req->displayed.begin()
+                                             + static_cast<ptrdiff_t>(req->reorderableCount));
+            const auto scores = ranker->ScoreCandidates(req->prev, prefix, req->next);
+            if (scores.size() == prefix.size())
             {
-                std::vector<bool> check(N, false);
-                for (int idx : order)
-                {
-                    if (idx < 0 || static_cast<size_t>(idx) >= N || check[idx])
-                    {
-                        valid_perm = false;
-                        break;
-                    }
-                    check[idx] = true;
-                }
-            }
+                std::vector<size_t> perm(prefix.size());
+                for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
+                std::stable_sort(perm.begin(), perm.end(),
+                                 [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
 
-            // RAW-invalidity log (before guard). Reflects the model's true
-            // error rate; independent of whether we adopt the reorder.
-            // Grep DebugView for "reorder:raw=" to compute broken rate.
-            {
-                auto reason = L"valid";
-                if (!valid_perm)
+                // Skip the PostMessage payload work when the permutation is
+                // the identity — no visible change, no repaint round-trip.
+                bool changed = false;
+                for (size_t i = 0; i < perm.size(); ++i)
                 {
-                    if (order.size() < N) reason = L"truncation";
-                    else if (order.size() > N) reason = L"overrun";
-                    else reason = L"dup-or-oor";
+                    if (perm[i] != i) { changed = true; break; }
                 }
-                wchar_t buf[160];
-                swprintf_s(buf, L"[GenerativeIME] Ollama reorder:raw=%s returned=%zu expected=%zu\n",
-                           reason, order.size(), N);
-                OutputDebugStringW(buf);
-            }
-
-            if (valid_perm)
-            {
-                std::vector<std::wstring> out;
-                out.reserve(N);
-                for (int idx : order) out.push_back(req->original[idx]);
-                // Only adopt the reorder if it actually changed something.
-                // Saves a redundant SetCandidates round-trip and UI flicker.
-                if (out != req->original)
+                if (changed)
                 {
-                    req->reordered = std::move(out);
-                    OutputDebugStringW(L"[GenerativeIME] Ollama reorder:adopted=1\n");
+                    req->permutedPrefix.reserve(prefix.size());
+                    for (size_t i : perm) req->permutedPrefix.push_back(std::move(prefix[i]));
                 }
-                else
-                {
-                    OutputDebugStringW(L"[GenerativeIME] Ollama reorder:adopted=0 (identity)\n");
-                }
-            }
-            else
-            {
-                // Strict reject. req->reordered stays empty; HandleOllamaReorderDone
-                // takes the "no-op or failed" branch and drops silently.
-                OutputDebugStringW(L"[GenerativeIME] Ollama reorder:adopted=0 (invalid)\n");
             }
         }
 
-        if (!PostMessageW(hwnd, WM_OLLAMA_REORDER_DONE, 0, (LPARAM)req))
+        if (!PostMessageW(hwnd, WM_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
         {
             delete req;
         }
     }).detach();
 }
 
-void CTextService::HandleOllamaReorderDone(PendingOllamaReorderRequest* pending)
+void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pending)
 {
     if (!pending) return;
 
-    // Stale: another lookup started while we were thinking. Drop silently.
-    if (pending->seq != m_reorderSeq)
+    // Ranker was unready, ScoreCandidates errored, or permutation was the
+    // identity — nothing to swap in.
+    if (pending->permutedPrefix.empty())
     {
-        OutputDebugStringW(L"[GenerativeIME] Ollama reorder: stale (seq mismatch)\n");
         delete pending;
         return;
     }
 
-    if (pending->reordered.empty())
+    // Stale: another DeBERTa fire raced ahead.
+    if (pending->seq != m_debertaSeq)
     {
-        OutputDebugStringW(L"[GenerativeIME] Ollama reorder: no-op or failed\n");
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: stale (seq mismatch)\n");
         delete pending;
         return;
     }
 
-    // Stale by content: user typed more / committed / opened a new conversion.
-    // The candidate window may still be visible but for a different reading.
-    // A prediction popup counts as stale too — the reorder was for a
-    // conversion list the speculative candidates have since replaced.
+    // Reading moved on (user typed more / committed / opened a new
+    // conversion) or the popup is showing something else (predictions,
+    // hidden). Standard staleness check for an async candidate mutation.
     if (!m_pCandWnd || !m_pCandWnd->IsVisible() || m_predictionActive ||
         m_lastReading != pending->reading)
     {
@@ -2058,416 +1706,31 @@ void CTextService::HandleOllamaReorderDone(PendingOllamaReorderRequest* pending)
         return;
     }
 
-    // Don't yank the highlight out from under the user mid-selection.
+    // The user has already moved off index 0; don't yank the highlight.
     if (m_pCandWnd->GetSelectedIndex() != 0)
     {
-        OutputDebugStringW(L"[GenerativeIME] Ollama reorder: user already moved, skipping\n");
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: user already moved, skipping\n");
         delete pending;
         return;
     }
 
-    OutputDebugStringW(L"[GenerativeIME] Ollama reorder: applying\n");
-    m_pCandWnd->SetCandidates(pending->reordered);
-    // The 0-th candidate changed; repaint the composition so the inline
-    // preview matches the new "1st" candidate the user is implicitly hovering.
+    // Splice permuted prefix + preserved tail from the request's snapshot.
+    // We do NOT read the window's current contents — a later async worker
+    // may have swapped them since we fired, and honoring that stale
+    // intermediate list would just fight the other worker.
+    std::vector<std::wstring> reordered = std::move(pending->permutedPrefix);
+    reordered.reserve(pending->displayed.size());
+    for (size_t i = pending->reorderableCount; i < pending->displayed.size(); ++i)
+    {
+        reordered.push_back(std::move(pending->displayed[i]));
+    }
+
+    OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: applying\n");
+    m_pCandWnd->SetCandidates(reordered);
     if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
     delete pending;
 }
 
-void CTextService::StartMecabSupplementAsync(ITfContext* pContext,
-                                             const std::wstring& reading,
-                                             const std::wstring& mecabTop)
-{
-    if (!m_hwndMsg || reading.empty()) return;
-
-    unsigned seq = ++m_reorderSeq;
-    auto* req = new PendingOllamaFallbackRequest(this, pContext, reading, BuildLlmContext(),
-                                                 mecabTop, seq);
-    HWND hwnd = m_hwndMsg;
-
-    std::thread([req, hwnd]()
-    {
-        // Prompt note: we tell the model MeCab's answer and ask it to do
-        // better, rather than asking blind. This lets gemma compare against
-        // the literal-but-wrong choice and rule it out — empirically that
-        // gives noticeably less "model just repeats what MeCab said"
-        // behavior than a vanilla convert prompt.
-        std::wstring prompt;
-        prompt += L"あなたは日本語のかな漢字変換 IME の補助モデルです。\n";
-        prompt += L"形態素解析器が以下の読みを変換した結果は文脈上不自然な可能性が高いです。\n";
-        prompt += L"もっと自然な変換候補を最大 3 つ提案してください。\n";
-        prompt += L"\n";
-        prompt += L"ルール:\n";
-        prompt += L"1. JSON のみ返す。形式: {\"candidates\":[{\"text\":\"…\"}]}\n";
-        prompt += L"2. 国語辞典に載っている実在の単語・自然な複合語のみ。\n";
-        prompt += L"3. 「所為」「為」「居る」「出来る」「御」「様」など、現代日本語であまり書かない漢字表記は避ける。\n";
-        prompt += L"4. 形態素解析器の答えと同じ提案はしない。\n";
-        prompt +=
-            L"5. 読みに「うぃ/うぇ/うぉ/ヴ/ふぁ/ふぃ/ふぇ/ふぉ/てぃ/でぃ/とぅ/どぅ/つぁ/いぇ/しぇ/じぇ/ちぇ」 等の外来音表記が含まれる場合は、対応するカタカナ (ウィ/ウェ/ウォ/ヴ/ファ/フィ/フェ/フォ/ティ/ディ/トゥ/ドゥ/ツァ/イェ/シェ/ジェ/チェ) を使った外来語の候補 (例: 「うぃんどう」→「ウィンドウ」、「こうほうぃんどう」→「候補ウィンドウ」) も積極的に検討してください。\n";
-        prompt += L"6. 部分的なひらがな + カタカナ混じり (例:「候補」+「ウィンドウ」) は OK。\n";
-        prompt += L"\n";
-        if (!req->recentContext.empty())
-        {
-            prompt += L"文脈 (「〔入力位置〕」は変換結果が挿入される位置): 「";
-            prompt += req->recentContext;
-            prompt += L"」\n";
-        }
-        prompt += L"読み: ";
-        prompt += req->reading;
-        prompt += L"\n";
-        prompt += L"形態素解析器の答え: ";
-        prompt += req->mecabTop;
-        prompt += L"\n";
-
-        ollama::GenerateOptions opts;
-        opts.model = L"gemma4:12b";
-        opts.prompt = prompt;
-        opts.jsonFormat = true;
-        opts.temperature = 0.2;
-        opts.numPredict = 192;
-        opts.keepAlive = L"30m";
-        opts.think = false;
-        // Generous timeout: gemma4:12b cold-load is ~90s on CPU-only boxes
-        // and we'd rather have the user see a late candidate-list update
-        // than silently drop the request after 30s. The Activate-time
-        // warmup keeps subsequent calls in the sub-second range.
-        opts.timeoutMs = 120000;
-
-        auto resp = ollama::Generate(opts);
-        req->hr = resp.hr;
-        if (SUCCEEDED(resp.hr) && !resp.response.empty())
-        {
-            req->candidates = ExtractAllCandidates(resp.response);
-        }
-
-        if (!PostMessageW(hwnd, WM_OLLAMA_FALLBACK_DONE, 0, (LPARAM)req))
-        {
-            delete req;
-        }
-    }).detach();
-}
-
-// Fire-and-forget warmup of the Ollama model. We don't care about the
-// response — the whole point is to make the model resident before the
-// user's first real query, so the per-request opts.timeoutMs doesn't
-// have to swallow a 90s cold-load. Called from Activate.
-void CTextService::StartOllamaWarmupAsync()
-{
-    std::thread([]()
-    {
-        ollama::GenerateOptions opts;
-        opts.model = L"gemma4:12b";
-        opts.prompt = L"warmup";
-        opts.jsonFormat = false;
-        opts.temperature = 0.0;
-        opts.numPredict = 4;
-        opts.keepAlive = L"30m";
-        opts.think = false;
-        opts.timeoutMs = 180000;
-
-        OutputDebugStringW(L"[GenerativeIME] Ollama: warmup begin (async)\n");
-        auto resp = ollama::Generate(opts);
-        wchar_t buf[128];
-        swprintf_s(buf,
-                   L"[GenerativeIME] Ollama: warmup done hr=0x%08X http=%u\n",
-                   static_cast<unsigned>(resp.hr), static_cast<unsigned>(resp.httpStatus));
-        OutputDebugStringW(buf);
-    }).detach();
-}
-
-void CTextService::HandleOllamaFallbackDone(PendingOllamaFallbackRequest* pending)
-{
-    if (!pending) return;
-
-    // Always clear the spinner once a response (or failure) is in hand.
-    // Even the stale-drop / skip branches below should kill the animation
-    // so the user doesn't think we're still thinking.
-    if (m_pCandWnd) m_pCandWnd->SetOllamaPending(false);
-
-    // Stale: another async op (reorder or another fallback) raced ahead.
-    if (pending->seq != m_reorderSeq)
-    {
-        OutputDebugStringW(L"[GenerativeIME] Ollama fallback: stale (seq mismatch)\n");
-        delete pending;
-        return;
-    }
-
-    // The user typed past the conversion that queued this request and the
-    // popup now shows speculative predictions for the newer input — don't
-    // clobber those with a stale supplement.
-    if (m_predictionActive)
-    {
-        OutputDebugStringW(L"[GenerativeIME] Ollama fallback: prediction active, dropping\n");
-        delete pending;
-        return;
-    }
-
-    // Phase B integration: split each whole-phrase suggestion into pieces
-    // along m_bunsetsuList's reading boundaries and merge each piece into
-    // the corresponding bunsetsu's candidate list. Suggestions that don't
-    // cleanly split (misaligned boundaries or drifted reading) are dropped.
-    // Reorder + repaint if the focused bunsetsu picked up a new head so
-    // the user sees the LLM's take without any visible spinner or list-swap.
-    if (InBunsetsuMode())
-    {
-        auto* mecabForSplit = MecabAnalyzer::GetGlobal();
-        if (mecabForSplit && mecabForSplit->IsReady() && !m_bunsetsuList.empty())
-        {
-            std::vector<std::wstring> readings;
-            readings.reserve(m_bunsetsuList.size());
-            for (const auto& b : m_bunsetsuList) readings.push_back(b.reading);
-
-            bool anyMerged = false;
-            for (const auto& cand : pending->candidates)
-            {
-                auto pieces = bunsetsu::SplitByReadings(cand, readings, *mecabForSplit);
-                if (pieces.size() != m_bunsetsuList.size()) continue;
-                for (size_t i = 0; i < pieces.size(); ++i)
-                {
-                    if (pieces[i].empty()) continue;
-                    auto& cur = m_bunsetsuList[i];
-                    if (std::find(cur.candidates.begin(), cur.candidates.end(), pieces[i])
-                        != cur.candidates.end())
-                        continue;
-                    // Prepend Ollama pieces to the head so the LLM's take
-                    // beats the SKK / MeCab defaults; learning fav still
-                    // reorders on top of this via the next Reorder pass.
-                    cur.candidates.insert(cur.candidates.begin(), pieces[i]);
-                    anyMerged = true;
-                }
-            }
-            if (anyMerged)
-            {
-                if (m_pLearning)
-                {
-                    for (auto& b : m_bunsetsuList)
-                    {
-                        if (b.candidates.empty()) continue;
-                        b.candidates = m_pLearning->Reorder(b.reading, b.candidates);
-                        b.selected = 0;
-                    }
-                }
-                RepaintBunsetsu(pending->tfContext);
-            }
-        }
-        delete pending;
-        return;
-    }
-
-    if (FAILED(pending->hr) || pending->candidates.empty())
-    {
-        wchar_t logbuf[160];
-        swprintf_s(logbuf,
-                   L"[GenerativeIME] Ollama fallback: hr=0x%08X candidates=%zu — dropping\n",
-                   static_cast<unsigned>(pending->hr), pending->candidates.size());
-        OutputDebugStringW(logbuf);
-        delete pending;
-        return;
-    }
-
-    // Drop suggestions whose reading drifted from the user's input. Same
-    // rationale as the main-path filter — gemma sometimes answers with
-    // a related word ("そのため" for "せいで") instead of a reading-
-    // matched alternate ("せいで" / "精で"). Same fallback too: keep
-    // unfiltered if everything would drop, to survive UniDic vocab
-    // mismatches (私 → ワタクシ vs typed わたし).
-    if (auto* mecab = MecabAnalyzer::GetGlobal(); mecab && mecab->IsReady())
-    {
-        std::vector<std::wstring> filtered = pending->candidates;
-        std::erase_if(filtered,
-                      [&](const std::wstring& c)
-                      {
-                          return !bunsetsu::ReadsAs(c, pending->reading, *mecab);
-                      });
-        if (filtered.empty())
-        {
-            OutputDebugStringW(
-                L"[GenerativeIME] Ollama fallback: all filtered (UniDic vocab mismatch?), keeping unfiltered\n");
-        }
-        else if (filtered.size() != pending->candidates.size())
-        {
-            wchar_t logbuf[180];
-            swprintf_s(logbuf,
-                       L"[GenerativeIME] Ollama fallback: dropped %zu off-reading (%zu→%zu)\n",
-                       pending->candidates.size() - filtered.size(),
-                       pending->candidates.size(), filtered.size());
-            OutputDebugStringW(logbuf);
-            pending->candidates = std::move(filtered);
-        }
-        else
-        {
-            pending->candidates = std::move(filtered);
-        }
-    }
-
-    // Stale by content: composition / reading changed since we kicked off.
-    if (!m_pCandWnd || !m_pCandWnd->IsVisible() || m_lastReading != pending->reading)
-    {
-        delete pending;
-        return;
-    }
-
-    // Don't override a candidate the user is actively selecting.
-    if (m_pCandWnd->GetSelectedIndex() != 0)
-    {
-        OutputDebugStringW(L"[GenerativeIME] Ollama fallback: user already moved, skipping\n");
-        delete pending;
-        return;
-    }
-
-    // Prepend Ollama's suggestions ahead of MeCab's answer. We dedup against
-    // mecabTop (model was told not to repeat it but sometimes does anyway)
-    // and keep mecabTop as a trailing fallback the user can still scroll to.
-    std::vector<std::wstring> merged;
-    merged.reserve(pending->candidates.size() + 1);
-    for (auto& c : pending->candidates)
-    {
-        if (c == pending->mecabTop) continue;
-        if (std::find(merged.begin(), merged.end(), c) == merged.end())
-        {
-            merged.push_back(std::move(c));
-        }
-    }
-    if (!pending->mecabTop.empty() &&
-        std::find(merged.begin(), merged.end(), pending->mecabTop) == merged.end())
-    {
-        merged.push_back(pending->mecabTop);
-    }
-
-    if (merged.empty())
-    {
-        delete pending;
-        return;
-    }
-
-    wchar_t logbuf[200];
-    swprintf_s(logbuf,
-               L"[GenerativeIME] Ollama fallback: applying %zu cands, top=%s (was %s)\n",
-               merged.size(), merged.front().c_str(), pending->mecabTop.c_str());
-    OutputDebugStringW(logbuf);
-
-    if (m_pLearning) merged = m_pLearning->Reorder(pending->reading, merged);
-    m_pCandWnd->SetCandidates(merged);
-    if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
-    delete pending;
-}
-
-void CTextService::StartAcronymExpandAsync(ITfContext* pContext,
-                                           const std::wstring& acronym,
-                                           const std::wstring& display,
-                                           const std::vector<std::wstring>& base)
-{
-    if (!m_hwndMsg || acronym.empty()) return;
-
-    unsigned seq = ++m_reorderSeq;
-    auto* req = new PendingAcronymRequest(this, pContext, acronym, display, base, seq);
-    HWND hwnd = m_hwndMsg;
-    if (m_pCandWnd) m_pCandWnd->SetOllamaPending(true);
-
-    std::thread([req, hwnd]()
-    {
-        std::wstring prompt;
-        prompt += L"あなたは英語の略語（頭字語）辞典です。\n";
-        prompt += L"次の略語が一般的に表す意味を展開してください。\n";
-        prompt += L"\n";
-        prompt += L"ルール:\n";
-        prompt += L"1. JSON のみ返す。形式: {\"candidates\":[{\"text\":\"…\"}]}\n";
-        prompt += L"2. 実在する一般的な意味のみ。日本語の正式名称と英語のフルスペルの両方を候補に含める（日本語→英語の順）。\n";
-        prompt += L"3. 候補は最大 4 つ。最も一般的な意味を優先する。\n";
-        prompt += L"4. 意味が分からない、または一般的な略語でない場合は candidates を空配列にする。\n";
-        prompt += L"5. 説明や補足文は書かない。text は名称のみ。\n";
-        prompt += L"\n";
-        prompt += L"略語: ";
-        prompt += req->acronym;
-        prompt += L"\n";
-
-        ollama::GenerateOptions opts;
-        opts.model = L"gemma4:12b";
-        opts.prompt = prompt;
-        opts.jsonFormat = true;
-        opts.temperature = 0.1;
-        opts.numPredict = 192;
-        opts.keepAlive = L"30m";
-        opts.think = false;
-        opts.timeoutMs = 120000;
-
-        auto resp = ollama::Generate(opts);
-        req->hr = resp.hr;
-        if (SUCCEEDED(resp.hr) && !resp.response.empty())
-        {
-            req->candidates = ExtractAllCandidates(resp.response);
-        }
-
-        if (!PostMessageW(hwnd, WM_ACRONYM_DONE, 0, (LPARAM)req))
-        {
-            delete req;
-        }
-    }).detach();
-}
-
-void CTextService::HandleAcronymDone(PendingAcronymRequest* pending)
-{
-    if (!pending) return;
-
-    if (m_pCandWnd) m_pCandWnd->SetOllamaPending(false);
-
-    // Stale: another async candidate edit raced ahead, or the user typed on /
-    // committed / switched conversions since we fired.
-    if (pending->seq != m_reorderSeq)
-    {
-        delete pending;
-        return;
-    }
-    if (m_predictionActive || InBunsetsuMode() ||
-        !m_pCandWnd || !m_pCandWnd->IsVisible() ||
-        m_lastReading != pending->display)
-    {
-        delete pending;
-        return;
-    }
-    if (FAILED(pending->hr) || pending->candidates.empty())
-    {
-        delete pending;
-        return;
-    }
-    // Don't reshuffle the list out from under a user who has already navigated.
-    if (m_pCandWnd->GetSelectedIndex() != 0)
-    {
-        delete pending;
-        return;
-    }
-
-    // Append the LLM's expansions behind the width/case forms already shown,
-    // deduped against them (and against the acronym itself, which the model
-    // sometimes echoes back).
-    std::vector<std::wstring> merged = pending->base;
-    for (auto& c : pending->candidates)
-    {
-        if (c.empty() || c == pending->acronym) continue;
-        // Split "日本語 (English)" into two candidates so LLM answers line up
-        // with the built-in dictionary's separate 日本語 / 英語フル entries.
-        for (auto& piece : SplitAcronymPiece(c))
-        {
-            if (piece.empty() || piece == pending->acronym) continue;
-            if (std::find(merged.begin(), merged.end(), piece) == merged.end())
-                merged.push_back(std::move(piece));
-        }
-    }
-    if (merged.size() == pending->base.size())
-    {
-        delete pending;
-        return; // nothing new to add
-    }
-
-    m_pCandWnd->SetCandidates(merged);
-    if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
-    delete pending;
-}
-
-// Best-effort screen position for the candidate popup. Tries three sources
-// in order: (1) TSF's GetTextExt on the live composition range (most accurate,
-// works in modern apps that don't expose a Win32 caret), (2) Win32 caret via
-// GUITHREADINFO, (3) mouse cursor as last-ditch fallback.
 POINT CTextService::QueryCandidateAnchorPos(ITfContext* pContext)
 {
     POINT pt = {0, 0};
@@ -2959,7 +2222,7 @@ bool CTextService::CommitConvertedIfAny(ITfContext* pContext)
             // let Phase B's Reorder promote the right pick on each clause
             // next time, but that still routes the user through the split-
             // and-navigate UI. Recording (joinedReading → joined text) too
-            // means the fav fast path in TryOllamaConvertAsync grabs the
+            // means the fav fast path in TryConvertAsync grabs the
             // corrected sentence in a single Space, skipping Phase B
             // entirely for inputs the user has already resolved. Guarded on
             // ≥2 clauses so we don't clobber single-clause records with
@@ -3157,7 +2420,8 @@ void CTextService::TryReconvertFromSelection(ITfContext* pContext)
             HRESULT hr = m_ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
             if (FAILED(hr) || fetched == 0 || !sel.range) return hr;
             // Probe up to 256 chars — anything longer is almost certainly
-            // not a re-convert target (would blow past Ollama timeout too).
+            // not a re-convert target (also blows past MeCab's practical
+            // per-sentence limit).
             wchar_t buf[256] = {};
             ULONG got = 0;
             sel.range->GetText(ec, 0, buf, 255, &got);
@@ -3383,7 +2647,7 @@ void CTextService::TryReconvertFromSelection(ITfContext* pContext)
     m_compositionConverted = FALSE;
     m_fkeyConvertedText.clear();
     m_nonconvertCycle = 0;
-    // m_lastReading is the SOURCE that TryOllamaConvertAsync reads from
+    // m_lastReading is the SOURCE that TryConvertAsync reads from
     // on the reconvert path (m_romajiBuffer is empty). Set it before
     // starting the composition.
     m_lastReading = reading;
@@ -3391,7 +2655,7 @@ void CTextService::TryReconvertFromSelection(ITfContext* pContext)
     if (m_pCandWnd) m_pCandWnd->Hide();
 
     RequestEditSession(pContext, EditAction::StartAndUpdate, reading);
-    TryOllamaConvertAsync(pContext);
+    TryConvertAsync(pContext);
 }
 
 void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
@@ -4168,24 +3432,9 @@ LRESULT CALLBACK CTextService::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self)
     {
-        if (msg == WM_OLLAMA_DONE)
+        if (msg == WM_DEBERTA_REORDER_DONE)
         {
-            self->HandleOllamaDone(reinterpret_cast<PendingOllamaRequest*>(lParam));
-            return 0;
-        }
-        if (msg == WM_OLLAMA_REORDER_DONE)
-        {
-            self->HandleOllamaReorderDone(reinterpret_cast<PendingOllamaReorderRequest*>(lParam));
-            return 0;
-        }
-        if (msg == WM_OLLAMA_FALLBACK_DONE)
-        {
-            self->HandleOllamaFallbackDone(reinterpret_cast<PendingOllamaFallbackRequest*>(lParam));
-            return 0;
-        }
-        if (msg == WM_ACRONYM_DONE)
-        {
-            self->HandleAcronymDone(reinterpret_cast<PendingAcronymRequest*>(lParam));
+            self->HandleDebertaReorderDone(reinterpret_cast<PendingDebertaReorderRequest*>(lParam));
             return 0;
         }
         if (msg == WM_LANGBAR_MENU)
@@ -4779,7 +4028,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             // in the composition so the user can pick その他の候補 (？/?)
             // or back it out before Enter confirms. The candidate window
             // for full/half-width swapping is opened by Space via
-            // TryOllamaConvertAsync's PunctPairs fast path, not here.
+            // TryConvertAsync's PunctPairs fast path, not here.
         }
         *pfEaten = TRUE;
     }
@@ -4881,7 +4130,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 // Also seed the whole-phrase learning (see the matching
                 // comment in CommitConvertedIfAny's Phase B branch). Next
                 // time the same multi-clause reading comes in, the fav
-                // fast path in TryOllamaConvertAsync hands back the
+                // fast path in TryConvertAsync hands back the
                 // committed sentence directly and Phase B is skipped.
                 if (!joinedReading.empty() && !text.empty() && m_bunsetsuList.size() >= 2)
                 {
@@ -4972,8 +4221,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     else if (wParam == VK_SPACE && m_pComposition)
     {
         // When the popup is already up, Space cycles to the next candidate
-        // (matches typical IME behavior). Otherwise kick off a fresh async
-        // Ollama call. Speculative predictions are the exception: while the
+        // (matches typical IME behavior). Otherwise kick off a fresh
+        // conversion. Speculative predictions are the exception: while the
         // popup only shows predictions the user hasn't entered (composition
         // still raw kana), Space means "convert what I typed" — same as if
         // the popup weren't there. Once they HAVE entered the prediction
@@ -4983,7 +4232,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             if (m_predictionActive && !m_compositionConverted)
             {
                 m_pCandWnd->Hide();
-                if (pic) TryOllamaConvertAsync(pic);
+                if (pic) TryConvertAsync(pic);
             }
             else if (m_predictionActive)
             {
@@ -4997,7 +4246,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         }
         else if (pic)
         {
-            TryOllamaConvertAsync(pic);
+            TryConvertAsync(pic);
         }
         *pfEaten = TRUE;
     }
@@ -5018,7 +4267,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 if (m_predictionActive && !m_compositionConverted)
                 {
                     m_pCandWnd->Hide();
-                    if (pic) TryOllamaConvertAsync(pic);
+                    if (pic) TryConvertAsync(pic);
                 }
                 else if (m_predictionActive)
                 {
@@ -5032,7 +4281,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             }
             else if (pic)
             {
-                TryOllamaConvertAsync(pic);
+                TryConvertAsync(pic);
             }
         }
         else if (pic)
@@ -5286,8 +4535,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 // The user declared that this partition itself is wrong
                 // (not just the per-bunsetsu picks). Record reading-total
                 // → end-offset array so next time SplitMecab tries the
-                // same shape we recognise it as forbidden and route to
-                // Ollama for a fresh take.
+                // same shape we recognise it as forbidden and try an
+                // alternative segmentation.
                 if (m_pLearning && !m_bunsetsuList.empty())
                 {
                     std::wstring fullReading;
@@ -5329,8 +4578,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 // the SplitMecab boundary that produced it. Recording both
                 // means a re-type of the same composite reading skips Phase
                 // B (boundary blacklist hits) AND skips this exact joined
-                // candidate (candidate blacklist hits) so the Ollama
-                // fallback's answer gets a clean shot at the top slot.
+                // candidate (candidate blacklist hits) so the next-ranked
+                // SKK / MeCab pick surfaces at the top slot.
                 int sel = m_pCandWnd->GetSelectedIndex();
                 auto cur = m_pCandWnd->GetCandidates();
                 if (sel >= 0 && sel < static_cast<int>(cur.size()) && !m_lastReading.empty())

@@ -1,0 +1,377 @@
+version: 2
+title: GenerativeIME — DeBERTa v2 tiny Japanese 導入 + Ollama 撤去 (Kudaki 管理)
+createdAt: 2026-09-04T00:00:00.0000000Z
+modifiedAt: 2026-09-04T08:22:45.9544733Z
+tasks:
+- id: deberta-migration
+  title: DeBERTa v2 tiny Japanese をメイン生成モデルに採用、Ollama 撤去
+  notes: >
+    採用モデル: ku-nlp/deberta-v2-tiny-japanese (HuggingFace)。
+
+    採用形態: 現行 Ollama fallback を撤去し、DeBERTa による MLM ベース再ランカーへ
+
+    全面移行する。DeBERTa は encoder-only の MLM なので新規候補生成能力はなく、
+
+    MeCab/SKK が出した候補群の並べ替え + PLL(pseudo-log-likelihood) スコアで最終順位を決める。
+
+    ランタイム: ONNX Runtime CPU 版 (C++ API)。tiny なので CPU で十分低レイテンシ想定。
+
+    IME 常駐なので GPU 系ランタイム (DirectML 等) は VRAM 占有トレードオフを避けて採用しない。
+
+    外来語リカバリ (旧 Ollama trigger D 相当) は辞書強化 (godan/loanwords) で吸収する方針で先生と合意済み。
+
+    予算感 (見積時間): 全体 50h 程度。ただし WDAC 署名・installer まわりで大きくブレる可能性あり。
+  children:
+  - id: p1-poc
+    title: Phase 1 — PoC (ONNX 変換 + PLL スコアリング動作確認)
+    notes: >
+      本番実装に入る前に、Python 側で ONNX 変換と PLL スコアリングの妥当性・レイテンシを実測する。
+
+      判断基準: CPU 単発推論 < 20ms、5 候補バッチ < 50ms。達成できなければランタイム見直し (llama.cpp / bert.cpp 系検討)。
+
+
+      [完了] 2026-09-04 全 3 タスク終了。判定: DeBERTa v2 tiny + onnxruntime CPU で本番採用 GO。Phase 2 に進む。
+    children:
+    - id: p1-onnx-convert
+      title: HuggingFace → ONNX 変換スクリプト作成 (scripts/convert_deberta_to_onnx.py)
+      estimateHours: 3
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 詳細は git log 参照。'
+    - id: p1-pll-script
+      title: Python で PLL スコアリング参照実装
+      estimateHours: 3
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 PLL/SP どちらも 5/5 top1 accuracy、latency ~13ms/5候補。scripts/pll_eval_report.json。'
+    - id: p1-latency-bench
+      title: CPU 単発 / バッチ推論レイテンシ実測
+      estimateHours: 2
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 fp32 batch5=6.8ms / int8 batch5=5.0ms。scripts/bench_deberta_report.json。'
+  - id: p2-dependencies
+    title: Phase 2 — 依存物取り込み (onnxruntime / sentencepiece / model)
+    notes: >
+      [完了] 2026-09-04 全 3 タスク終了。onnxruntime prebuilt + sentencepiece prebuilt を third_party/ に配置、vcxproj 登録、model は HF DL script 方式で pull する構成に固まった。Phase 3 (C++ ranker 実装) に進む。
+
+
+      追記 (Phase 3 実装時判明): sentencepiece prebuilt 単体では Abseil header 依存でビルド不可、vcpkg 経路 (sentencepiece:x64-windows) に切り替えた。詳細は p2-sentencepiece / p3-ranker-class notes 参照。
+    children:
+    - id: p2-onnxruntime
+      title: third_party/onnxruntime/ 配置 (Windows x64 CPU prebuilt)
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 onnxruntime 1.29.0 prebuilt を third_party/onnxruntime/ 配下に展開。vcxproj に OnnxRuntimeRoot マクロ + include/lib パス + PostBuild dll コピー登録。scripts/install_onnxruntime.ps1 で冪等 setup 可能。'
+    - id: p2-sentencepiece
+      title: third_party/sentencepiece/ 配置 (prebuilt or source)
+      estimateHours: 2
+      remainingHours: 0
+      notes: >
+        [完了] 2026-09-04
+
+        当初: sentencepiece-0.2.2-Windows-AMD64.7z prebuilt を DL、third_party/sentencepiece/ に配置、vcxproj に SentencePieceRoot マクロ + include/lib パス登録。
+
+        変更: Phase 3 でビルドしてみたら公式 prebuilt の sentencepiece_processor.h が Abseil header (#include <absl/strings/string_view.h>) を要求してるが同梱されておらずビルド不可。**vcpkg install sentencepiece:x64-windows** に切り替え (先生承認済み、install ~5min)。
+
+        現行構成:
+
+        - vcpkg 経由で sentencepiece 0.2.1 + abseil (dll) + protobuf インストール。既存の $(VcpkgInstalled) マクロ経由で参照。
+
+        - vcxproj から SentencePieceRoot マクロと $(SentencePieceRoot) 参照は削除、$(VcpkgInstalled)\include で解決。
+
+        - AdditionalDependencies に追加: sentencepiece.lib + abseil_dll.lib + absl_flags_*.lib 8 個 (internal/reflection/marshalling/commandlineflag/commandlineflag_internal/config/program_name/private_handle_accessor) + libprotobuf.lib (Debug: libprotobufd.lib)。
+
+        - PostBuild に追加: abseil_dll.dll + libprotobuf.dll (Debug: libprotobufd.dll) を OutDir へコピー。
+
+        - third_party/sentencepiece/ 側は物理的にはまだ残ってるが未使用。整理は Phase 6 or 7 で。install_sentencepiece.ps1 も同様に不要化。
+    - id: p2-model-files
+      title: third_party/models/deberta-v2-tiny-ja/ にモデル配置
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 HF DL script 方式決定 (先生選択)。scripts/install_deberta_model.ps1 作成、冪等・venv 自動 setup 込み。'
+  - id: p3-cpp-integration
+    title: Phase 3 — C++ 側 (TSF) に DebertaRanker 実装
+    children:
+    - id: p3-ranker-class
+      title: src/GenerativeIME.Tsf/debertaranker.{h,cpp} 実装
+      estimateHours: 8
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 PIMPL 実装、GetGlobal singleton、graceful degrade 込み。Debug x64 ビルド成功。詳細は git log。'
+    - id: p3-textservice-wiring
+      title: textservice.cpp から DebertaRanker を呼び出す動線
+      estimateHours: 4
+      remainingHours: 0
+      notes: >
+        旧 TryOllamaConvertAsync / StartMecabSupplementAsync の代替。
+
+        MeCab/SKK 候補生成後、上位 N (例 5-10) を DebertaRanker に投げて reorder。
+
+        Phase B (per-bunsetsu) 中も同じ経路 (旧 Ollama の InBunsetsuMode early-bail を廃止)。
+
+
+        [完了] 2026-09-04
+
+        - textservice.h に private method CTextService::DebertaReorder(reading, cands, prev="", next="") を追加。
+
+        - textservice.cpp に DebertaRanker::GetGlobal() を叩く実装を追加:
+
+          IsReady() false or cands.size()<2 なら no-op。
+
+          ScoreCandidates → stable_sort by -score でタイ順を上流 (MeCab/SKK/learning) に譲る。
+
+          permutation が identity なら早期 return (ムダなコピー回避)。
+
+        - #include "debertaranker.h" を textservice.cpp に追加。
+
+        - 呼び出し注入 2 か所 (synchronous、初回 cold ~50ms、以降 ~10ms/5候補):
+
+          (a) whole-reading SKK 直接ヒット経路 (line ~1602 area、m_pLearning->Reorder の直後・masks/acronym append の直前)。
+
+          (b) single-morpheme MeCab 経路 (line ~1717、SetCandidates(parts[0].candidates) の直前)。
+
+        - Phase B の per-bunsetsu 経路 (multi-morpheme MeCab split → EnterBunsetsuMode) には未注入。理由: 隣接文節を prev/next context として plumb する設計を p3-async-worker と合わせて別途行う方が clean。今回は synchronous helper を用意しただけ。
+
+        - Debug x64 ビルド **成功** (0 error, 0 warning)。
+
+        - **未検証**: 実モデル (%ProgramFiles% or DLL 隣接 models/ 配下) を配置した状態での IME 実動作。DebertaRanker::IsReady() が false なら DebertaReorder が no-op になるため、モデル未配置でも既存動作は保たれる (graceful degrade)。
+
+        - **未着手**: (a) Phase B per-bunsetsu wiring、(b) 旧 Ollama コード物理削除 → いずれも Phase 4 で対応。現時点で Ollama 経路と DeBERTa 経路が並走してる状態。
+    - id: p3-async-worker
+      title: 非同期実行 & タイムアウト管理
+      estimateHours: 3
+      remainingHours: 0
+      notes: >
+        UI スレッドをブロックしない構造。既存の ollama async worker pattern を参考に。
+
+        stale check (seq / window / reading) を継承。50ms タイムアウトで scoring スキップ (原順で確定)。
+
+
+        現状 (p3-textservice-wiring 完了時点): DebertaReorder は synchronous 呼び出し。fp32 batch p95=8ms なので message pump 経由でも実用上問題無いが、cold-load 初回 ~50-100ms のヒットが最初の変換要求で目立つ可能性あり。本タスクで:
+
+        (1) DebertaReorder を非同期化 (ollama pattern 参考、WM_DEBERTA_DONE post 経由)、
+
+        (2) 50ms タイムアウトで abort (原順維持)、
+
+        (3) DLL load 時 or CTextService::Activate 時に GetGlobal() を warm-up (別スレッドで) して cold-load を隠す。
+
+
+        [完了] 2026-09-04 詳細は 2026-09-04T15:45 セッション保存 + p3-async-worker git commit 参照。要点: WM_DEBERTA_REORDER_DONE + PendingDebertaReorderRequest + 独立 seq (m_debertaSeq) + prefix/tail 温存構造 + Activate 時 warmup。50ms hard timeout は不要と判断 (fp32 p95=8ms + staleness check で十分)。Debug x64 build green、187 tests 0 failed、corpus 87.0%。
+    - id: p3-graceful-degrade
+      title: モデル load 失敗時の graceful degrade
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 p3-ranker-class 実装内で吸収済み: 未 ready で ScoreCandidates が空 vector を返す = DebertaReorder が no-op = IME は元順で動く。'
+  - id: p4-ollama-removal
+    title: Phase 4 — Ollama 関連コード全削除
+    notes: >
+      [完了] 2026-09-04 全 5 タスク終了。C# / C++ 双方の Ollama クライアント削除、Sandbox プロジェクト全体削除 (GenerativeIME.slnx から除外)、textservice.cpp から Ollama 経路 (WM_OLLAMA_* / PendingOllama* / TryOllamaConvertAsync の Ollama 呼び出し tail / HandleOllama* / StartReorderAsync / StartMecabSupplementAsync / StartAcronymExpandAsync / StartOllamaWarmupAsync / ExtractAllCandidates / ExtractIntArray) 撤去。TryOllamaConvertAsync → TryConvertAsync に rename。SetOllamaPending / 「Ollama 思考中…」spinner も candidatewindow から削除。scripts/mine/judge_review_ollama.ps1 と scripts/loop/judge_misses.ps1 / judge_adhoc.ps1 / judge_bias_check.ps1 は scripts/archive/ に退避 (削除ではなく保存)。docs/PHASE-B-OLLAMA-INTEGRATION.md は docs/archive/ に退避。judge_misses_claude.ps1 (Claude ベース) は現役として残置。Debug + Release x64 build green、187 tests 0 failed、corpus 87.0%。GenerativeIME.Core は Ollama ファイル 2 個削除、非 Ollama コード (RomajiToHiragana / JapaneseReader 等) は残置 (orphan library だが将来利用に備え保存)。
+    children:
+    - id: p4-cs-removal
+      title: C# 側削除 (OllamaClient.cs / OllamaConversionEngine.cs)
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 git rm src/GenerativeIME.Core/OllamaClient.cs / OllamaConversionEngine.cs。Sandbox プロジェクト全体 (App.xaml / App.xaml.cs / AssemblyInfo.cs / GenerativeIME.Sandbox.csproj / MainWindow.xaml / MainWindow.xaml.cs) も削除 — 全機能が Ollama 依存だったため。GenerativeIME.slnx から Sandbox 除去。GenerativeIME.Core は非 Ollama コード (RomajiToHiragana / JapaneseReader / SymbolDictionary 等) を残して単独 build green。'
+    - id: p4-cpp-removal
+      title: C++ 側削除 (ollamaclient.{h,cpp})
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 git rm src/GenerativeIME.Tsf/ollamaclient.{h,cpp}。vcxproj から ClCompile / ClInclude エントリ削除。#include "ollamaclient.h" は p4-textservice-cleanup で除去。'
+    - id: p4-textservice-cleanup
+      title: textservice.cpp から Ollama 経路削除
+      estimateHours: 2
+      remainingHours: 0
+      notes: >
+        TryOllamaConvertAsync / HandleOllamaFallbackDone / WM_OLLAMA_FALLBACK_DONE / StartMecabSupplementAsync など。
+
+        Phase B 排他ロジック (InBunsetsuMode early-bail) も撤去。
+
+
+        [完了] 2026-09-04
+
+        - #include "ollamaclient.h" 削除。
+
+        - WM_OLLAMA_DONE / WM_OLLAMA_REORDER_DONE / WM_OLLAMA_FALLBACK_DONE / WM_ACRONYM_DONE の 4 定数削除 (WM_USER + 1, +4, +5, +6)。slot id は renumber せず (in-flight 旧 DLL メッセージが新 DLL の DeBERTa handler に誤ディスパッチしないため)。
+
+        - PendingOllamaRequest / PendingOllamaFallbackRequest / PendingOllamaReorderRequest / PendingAcronymRequest の 4 struct 削除。
+
+        - ExtractAllCandidates / ExtractIntArray / ReadJsonString の Ollama JSON パースヘルパー削除。
+
+        - Ollama 系メソッド定義削除: HandleOllamaDone / StartReorderAsync (Ollama) / HandleOllamaReorderDone / StartMecabSupplementAsync / StartOllamaWarmupAsync / HandleOllamaFallbackDone / StartAcronymExpandAsync / HandleAcronymDone。
+
+        - TryOllamaConvertAsync → **TryConvertAsync** に rename (Ollama を呼ばなくなったので命名を実態に合わせた)。
+
+        - TryConvertAsync 内の Ollama 呼び出し tail (auto* pending = new PendingOllamaRequest... std::thread... PostMessageW(WM_OLLAMA_DONE)) 削除。フォールスルー時は raw kana buffer のまま return する構造に。
+
+        - StartReorderAsync (Ollama) 呼び出し (SKK 全読みパス末尾) / StartMecabSupplementAsync 呼び出し (multi-morpheme MeCab) / StartAcronymExpandAsync 呼び出し (unknown acronym) を除去。DeBERTa の StartDebertaReorderAsync は現役。
+
+        - m_reorderSeq (Ollama 用 seq カウンタ) 削除。m_debertaSeq のみに一本化。
+
+        - Activate() から StartOllamaWarmupAsync() 呼び出し削除。StartDebertaWarmupAsync() は残置。
+
+        - StaticWndProc から WM_OLLAMA_DONE / WM_OLLAMA_REORDER_DONE / WM_OLLAMA_FALLBACK_DONE / WM_ACRONYM_DONE の 4 dispatch case 削除。WM_DEBERTA_REORDER_DONE case のみ残置。
+
+        - candidatewindow.{h,cpp} から SetOllamaPending / m_ollamaPending / m_spinnerFrame / WM_TIMER spinner tick / 「Ollama 思考中…」Braille アニメーション frame table + 描画一式 / Resize 中の spinner strip 予約を削除。
+
+        - InBunsetsuMode early-bail は元々 HandleOllamaFallbackDone 内にあった (HandleOllamaFallbackDone まるごと削除で消滅)。他所の InBunsetsuMode 呼び出しは Phase B 本体機能で使用中のため保持。
+
+        - コメントレベルの「Ollama」参照は主要なものを DeBERTa 側 or 「Phase 4 撤去済み」に書き換え。historical annotation (「Ollama-drift case」等 過去仕様の説明で本質的に engine-agnostic) は残置。
+
+        - **副作用**: 範囲削除の際に QueryCandidateAnchorPos + QueryBunsetsuAnchorPos が誤って削除されリンクエラー発生 → HEAD の該当関数を復元。
+
+        - **検証**: Debug x64 build clean (0 error, 0 warning)、Release x64 build clean、tests/build_tests.ps1 **Total: 187 run, 0 failed**、corpus top-100+ **87.0%** (85% ガード超過)。
+    - id: p4-loop-scripts
+      title: loop / judge スクリプトから Ollama 呼び出し撤去
+      estimateHours: 1
+      remainingHours: 0
+      notes: >
+        scripts/mine/judge_review_ollama.ps1 と scripts/loop/run_e2e_loop.ps1 の Ollama 参照。
+
+        judge 側は当面手動 or 別 LLM (Claude 経由) 判定に置き換える方針で先生と要相談。
+
+
+        [完了] 2026-09-04 先生判断で「scripts/archive/ に移して保存」を採用 (削除ではなく保存で reversibility 確保)。移動対象:
+
+        - scripts/mine/judge_review_ollama.ps1
+
+        - scripts/loop/judge_misses.ps1 (Ollama 版)
+
+        - scripts/loop/judge_adhoc.ps1 (Ollama 版)
+
+        - scripts/loop/judge_bias_check.ps1 (Ollama 版)
+
+
+        残置: scripts/loop/judge_misses_claude.ps1 (Claude CLI ベース、現役の判定機構)、scripts/loop/misconversion/judge.ps1 (Ollama コメント言及のみ、Ollama 呼び出しなし)、scripts/loop/run_e2e_loop.ps1 (Ollama 参照なし)。
+
+
+        scripts/mine/assemble_conjugations_dict.ps1 は静的に conj_review_judged.tsv を読むだけで Ollama 呼び出しはしないが、ヘッダーコメント + 未裁定行の pending 警告を「Ollama 判定機構は Phase 4 で撤去済み」に更新。
+
+
+        scripts/loop/README.md の judge 節を「決定論的 shape_hints のみ」路線に書き換え。
+
+
+        .claude/agents/e2e-judge.md は Ollama 判定路を完全撤去、shape_hints (single-mora / verb-inflection / loanword-katakana 等の決定論的パターン) を返す agent に再定義。.claude/agents/e2e-fixer.md の Ollama コメントも「Phase 4 以降 Ollama 判定路は撤去済み」に更新。
+    - id: p4-docs-archive
+      title: docs/PHASE-B-OLLAMA-INTEGRATION.md を docs/archive/ に移動
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 git mv docs/PHASE-B-OLLAMA-INTEGRATION.md docs/archive/。'
+  - id: p5-regression
+    title: Phase 5 — E2E 回帰 + 辞書強化ループ
+    children:
+    - id: p5-build-tests
+      title: tests/build_tests.ps1 全パス確認
+      estimateHours: 2
+      remainingHours: 0
+      notes: >
+        Ollama 撤去で Ollama 依存のあるテストがあれば併せて整理。
+
+
+        [完了] 2026-09-04 Phase 4 完了時点で **Total: 187 run, 0 failed**。Ollama 依存の unit test は存在しなかった (test_runner.cpp の Ollama 言及は歴史的コメントのみ)。整理不要。
+    - id: p5-corpus-85
+      title: corpus top-100+ pass rate >= 85% 維持
+      estimateHours: 4
+      remainingHours: 0
+      notes: >
+        CLAUDE.md の完了条件。DeBERTa reorder で他 reading が上がって pass rate が変動する可能性大。
+
+        落ちたら辞書強化 (godan/loanwords/head-priority overrides) で吸収。
+
+
+        [完了] 2026-09-04 Phase 3 async worker 完了時点、Phase 4 撤去完了時点ともに **87.0%** (1807/2078 passed) を維持。85% ガード超過。DeBERTa reorder は現状 test_runner.cpp のテスト実行時には DebertaRanker::IsReady()=false (モデルファイル未配置) で no-op になるため、この 87% は SKK + MeCab パスのみの数値。実 IME (installer 経由で model.onnx 配置後) では DeBERTa が追加で動く。実 IME 側での 85% は Phase 6 の実機検証で確認。
+    - id: p5-dict-boost
+      title: 旧 Ollama trigger D 対象 reading の辞書追記
+      estimateHours: 4
+      remainingHours: 2
+      notes: >
+        misconversions.log / bad_candidates.log を洗って、Ollama fallback が担ってた reading (主に外来語カタカナ長音) を
+
+        third_party/skk/SKK-JISYO.godan.utf8 or loanwords 系に追加。上流 SKK-JISYO.L.utf8 直接編集は禁止 (CLAUDE.md)。
+
+
+        [保留] 2026-09-04 DeBERTa 実 IME deploy 後 (Phase 6 完了後) に misconversion.log を再取得してから mine する方針に変更。prophylactic に追加すると DeBERTa が拾える cases まで dict で固めてしまい、正当な rerank 挙動を阻害する恐れがあるため。実 IME で 2 週間程度 dogfood → misconversions.log の実測パターンから追加。remainingHours を 4 → 2 に縮小 (実 log ベースなら mine 効率が高い)。既存 SKK-JISYO.loanwords.utf8 / SKK-JISYO.godan.utf8 の godan/loanwords 系は現行のまま維持。
+    - id: p5-latency-test
+      title: Ranker latency 単体テスト追加
+      estimateHours: 2
+      remainingHours: 2
+      notes: >
+        DebertaRanker::ScoreCandidates(5 候補) が 50ms 以下で返ることを CI で担保。
+
+        test_runner.cpp に TEST(deberta_ranker_latency_p95) 相当を追加。
+
+
+        [保留] 2026-09-04 test_runner.cpp に組み込むには onnxruntime + sentencepiece + abseil + protobuf の全依存を tests/build_tests.ps1 の cl compile に追加する必要があり、単体テスト harness の軽量性を大きく損なう。かつ model.onnx (56 MB) を tests/build/x64/Debug/models/ に配置する運用も要る。既存の scripts/bench_deberta_latency.py (fp32 batch5=6.8ms 実測済) が既に latency 保証の役割を果たしているため、C++ 側の重複テスト実装は費用対効果が悪い。将来 int8 化 or context 長膨張で latency 特性が変わったとき に、bench 側の regression watch で拾えば十分と判断。C++ 側テストを本気で入れる場合は tests/deberta_bench.ps1 を別 harness として新設する。
+  - id: p6-installer
+    title: Phase 6 — installer / WDAC 対応
+    children:
+    - id: p6-installer-payload
+      title: installer にモデル + onnxruntime.dll 同梱
+      estimateHours: 3
+      remainingHours: 0
+      notes: >
+        installer/ の WiX / MSI 定義に payload 追加。
+
+        %ProgramFiles%\GenerativeIME\models\ 以下に model.onnx / spm.model / config.json 展開。
+
+        Installer サイズ ~70MB 増 (+ abseil_dll.dll + libprotobuf.dll も忘れずに)。
+
+
+        [完了] 2026-09-04 installer/build_installer.ps1 に DeBERTa payload staging を追加:
+
+        - onnxruntime.dll (third_party/onnxruntime/onnxruntime-win-x64-1.29.0/lib/、16 MB)
+
+        - abseil_dll.dll + libprotobuf.dll (vcpkg release variants、既存 mecab.dll と同じ $vcpkgBin)
+
+        - models/deberta-v2-tiny-ja/{model.onnx, spm.model, config.json, special_tokens_map.json, tokenizer.json, tokenizer_config.json, conversion_meta.json} (合計 ~56 MB)
+
+
+        GenerativeIME.Tsf.vcxproj の OnnxRuntimeRoot マクロを $(SolutionDir) 依存から $(MSBuildThisFileDirectory)..\..\ 相対に変更 (.sln 無しの MSBuild で SolutionDir が *Undefined* にフォールバックする問題を回避)。
+
+
+        ビルド成果物: installer/build/GenerativeImeInstaller.exe (176 MB、before 130 MB)、payload zip 108 MB、payload 展開時 347 MB。sha256: 059605EAA0AEFE0A7169423AD23DCC8C1FD005749C804DF94501320A2E59F5C4。
+
+
+        InstallationService.cs はディレクトリ tree 汎用展開なので models/ サブディレクトリも zip エントリ通りに展開される (追加変更なし)。
+    - id: p6-wdac-signing
+      title: WDAC / SmartScreen 対応 (onnxruntime.dll 署名確認)
+      estimateHours: 3
+      remainingHours: 3
+      notes: >
+        Microsoft 署名済み onnxruntime.dll (公式配布 prebuilt) がそのまま WDAC で通るか実機確認。
+
+        通らなければ再署名 or catalog file 生成。docs/wdac-* シリーズにレポート追加。
+
+
+        追加検証対象: vcpkg build の abseil_dll.dll / libprotobuf.dll も WDAC 通過確認要 (これらは Microsoft 署名なし、要らずんば署名不要か確認)。
+
+
+        [ペンディング — 実機検証待ち] 2026-09-04 installer は完成しているが実マシンへの deploy + WDAC 環境での動作確認が未実施。onnxruntime.dll (公式配布 = Microsoft 署名) は通ると期待、abseil_dll.dll + libprotobuf.dll (vcpkg build = 署名なし) が要検証。手順: (1) installer/build/GenerativeImeInstaller.exe を WDAC 有効マシンで実行、(2) 起動失敗時に SmartScreen ダイアログ / イベントログを回収、(3) 未署名 DLL が問題なら再署名 or catalog file 生成、docs/wdac-* に検証レポート追加。
+    - id: p6-load-path
+      title: 本番配置パス (%ProgramFiles%) から model load できることを確認
+      estimateHours: 2
+      remainingHours: 1
+      notes: >
+        既存 IME 常駐は Program Files から起動する制約あり (メモリの misconversion workflow 参照)。
+
+        DebertaRanker の model パス解決を module base 相対 or レジストリ登録に。
+
+
+        現状: debertaranker.cpp で GetModuleFileNameW(g_hInst) → PathRemoveFileSpec → \models\deberta-v2-tiny-ja\ で解決してる。Program Files 配下でも同じ動きになるはず。installer が %ProgramFiles%\GenerativeIME\models\deberta-v2-tiny-ja\ に配置すれば OK。
+
+
+        [コード完了 / 実機検証ペンディング] 2026-09-04 installer が models/deberta-v2-tiny-ja/{model.onnx, spm.model} を C:\Program Files\GenerativeIME\models\deberta-v2-tiny-ja\ に配置する構成が p6-installer-payload で完成。DebertaRanker::Impl::ResolveModelDir() は GetModuleFileNameW(g_hInst) 相対で解決するので Program Files 配下でも動くはず。実機 deploy → DebugView で `[GenerativeIME] DeBERTa: warmup done ready=1` を確認するのが残タスク。ready=0 になった場合 (a) installer が models/ を展開できてない、(b) パス resolution 失敗、のいずれかを疑う。
+  - id: p7-docs
+    title: Phase 7 — ドキュメント整備
+    children:
+    - id: p7-claude-md
+      title: CLAUDE.md 更新 (生成モデルを DeBERTa と明記、Ollama 記述削除)
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 「TSF + MeCab + SKK 辞書 + 生成モデル併用のランキング」→「TSF + MeCab + SKK 辞書 + DeBERTa v2 tiny MLM リランカー」。「Ollama judge」の TL;DR 参照を「DeBERTa MLM リランカー」に置換。停止条件から「Ollama 呼び出し timeout 3 回連続」を削除し、代わりに DeBERTa ranker IsReady()=false の handoff 前チェックを追加。e2e-judge の役割説明を Phase 4 撤去に合わせて更新。参考リンクから旧 Ollama judge スクリプトを archive パスに更新 + docs/DEBERTA-INTEGRATION.md への参照を追加。'
+    - id: p7-integration-doc
+      title: docs/DEBERTA-INTEGRATION.md 新規 (設計・運用メモ)
+      estimateHours: 2
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 新規作成。構成: What it is (モデル / ランタイム / 役割) / Why DeBERTa v2 tiny (latency / footprint / runtime independence の 3 軸比較) / Architecture (DebertaRanker / DebertaReorder / StartDebertaReorderAsync + HandleDebertaReorderDone / StartDebertaWarmupAsync / message pump slot) / Deployment (installer payload 内訳) / Operations (latency budget / verifying loaded / failure modes table) / Not covered (loanword generation / per-bunsetsu context / int8) / Related (関連スクリプト・タスク)。'
+    - id: p7-readme
+      title: README.md 更新 (生成モデル記述差し替え)
+      estimateHours: 1
+      remainingHours: 0
+      notes: '[完了] 2026-09-04 冒頭説明を「ローカル LLM (Ollama) を非同期で組み合わせた」→「DeBERTa v2 tiny Japanese (ONNX Runtime CPU) を非同期リランカーとして組み合わせた」。特徴リスト「ローカル LLM 連携 (Ollama / gemma4:12b)」→「DeBERTa v2 tiny 非同期リランカー」。変換パイプライン図の末尾「Ollama 非同期補完・リランキング」→「DeBERTa v2 tiny MLM 非同期リランク (debertaranker, ONNX Runtime CPU)」。動作環境から Ollama 要件削除、installer に ONNX Runtime CPU 同梱の説明追加。サードパーティ表に ku-nlp/deberta-v2-tiny-japanese / ONNX Runtime / SentencePiece を追加。docs/SETUP-NEW-MACHINE.md も同様に Ollama 節を Phase 4 撤去 note に置換、DeBERTa モデル配置手順 (scripts/install_onnxruntime.ps1 + scripts/install_deberta_model.ps1) を追加。'

@@ -1,8 +1,14 @@
 ﻿# assemble_conjugations_dict.ps1 - SKK-JISYO.conjugations.utf8 の組み立て
 #
+# NOTE (Phase 4 撤去): このスクリプトは conj_review_judged.tsv (旧 Ollama 判定
+# の遺物) を静的に読み込むだけで、Ollama 自体は呼ばない。判定機構 (judge_review_ollama.ps1)
+# は scripts/archive/ に退避済み。既存の judged.tsv が最新 conj_review.tsv と一致する
+# 限りこのスクリプトはそのまま動く。再判定が必要になったら Claude ベースの
+# 判定機構 (未実装) を用意するか、archive から judge_review_ollama.ps1 を戻す。
+#
 # 2つの入力を統合して生成辞書を再構築する:
 #   1. out/conj_auto.utf8         - マイナーの AUTO バケット (無条件収録)
-#   2. out/conj_review_judged.tsv - Ollama 下読みの ADD 判定行 (条件付き収録)
+#   2. out/conj_review_judged.tsv - 旧 Ollama 下読みの ADD 判定行 (条件付き収録)
 #
 # ADD 行の収録条件:
 #   - 読みが3かな以上 (2かな読みは同音衝突リスクが高すぎる)
@@ -93,5 +99,7 @@ Write-Host ("auto={0} judgedADD used={1} blocked={2} stale-dropped={3} pending-r
     $autoLines.Count, $addUsed, $addBlocked, $stale, $pending)
 Write-Host "wrote: $destF"
 if ($pending -gt 0) {
-    Write-Host "NOTE: $pending 行が未裁定。judge_review_ollama.ps1 -Model gemma4:12b を再実行してください。"
+    Write-Host "NOTE: $pending 行が未裁定。Ollama 判定機構は Phase 4 で撤去済み。"
+    Write-Host "      再判定が必要なら scripts/archive/judge_review_ollama.ps1 を戻すか、"
+    Write-Host "      Claude ベースの判定機構を新規実装してください。"
 }

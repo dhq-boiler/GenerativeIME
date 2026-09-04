@@ -1,0 +1,56 @@
+{
+  "fp32": {
+    "label": "fp32",
+    "single_bs1_seq16": {
+      "iters": 100,
+      "mean_ms": 2.598,
+      "p50_ms": 2.564,
+      "p95_ms": 3.324,
+      "min_ms": 1.77,
+      "max_ms": 3.534
+    },
+    "sequential_x5": {
+      "mean_ms": 11.081,
+      "p50_ms": 10.78,
+      "p95_ms": 12.991,
+      "min_ms": 9.113,
+      "max_ms": 14.52
+    },
+    "batch_bs5_seq16": {
+      "iters": 100,
+      "mean_ms": 6.838,
+      "p50_ms": 6.877,
+      "p95_ms": 7.698,
+      "min_ms": 5.738,
+      "max_ms": 8.38
+    },
+    "file_size_mib": 53.27
+  },
+  "int8": {
+    "label": "int8 (dyn)",
+    "single_bs1_seq16": {
+      "iters": 100,
+      "mean_ms": 1.662,
+      "p50_ms": 1.636,
+      "p95_ms": 1.913,
+      "min_ms": 1.33,
+      "max_ms": 2.642
+    },
+    "sequential_x5": {
+      "mean_ms": 8.896,
+      "p50_ms": 8.586,
+      "p95_ms": 11.268,
+      "min_ms": 6.971,
+      "max_ms": 13.183
+    },
+    "batch_bs5_seq16": {
+      "iters": 100,
+      "mean_ms": 5.027,
+      "p50_ms": 4.84,
+      "p95_ms": 6.757,
+      "min_ms": 3.999,
+      "max_ms": 7.722
+    },
+    "file_size_mib": 14.85
+  }
+}

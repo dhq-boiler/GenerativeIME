@@ -66,8 +66,8 @@ public:
     // Direct fav lookup — returns the most-recently-picked text for
     // `reading` under `ctx`, or empty if none. Cascade: full ctx match
     // > (proc, class) > proc > global. Lets callers short-circuit the
-    // whole SKK/MeCab/Ollama pipeline when the user has already taught
-    // us what they want for this exact reading in this exact context.
+    // whole SKK / MeCab / DeBERTa pipeline when the user has already
+    // taught us what they want for this exact reading in this exact context.
     std::wstring GetFav(const std::wstring& reading, const AppContext& ctx) const;
     // Legacy overload — global (empty ctx) lookup.
     std::wstring GetFav(const std::wstring& reading) const
@@ -95,9 +95,9 @@ public:
     // bunsetsu partition (Shift+Delete in Phase B), the offending
     // boundary array — END character indices of every bunsetsu except
     // the last — is recorded as forbidden for that composite reading.
-    // Next time TryOllamaConvertAsync sees SplitMecab produce the same
-    // boundaries, it skips Phase B entirely and lets Ollama propose a
-    // saner split.
+    // Next time TryConvertAsync sees SplitMecab produce the same
+    // boundaries, it skips Phase B entirely so the SKK / MeCab pipeline
+    // gets a chance to try an alternative segmentation.
     HRESULT BlacklistBoundary(const std::wstring& reading,
                               const std::vector<size_t>& endOffsets);
     bool IsBoundaryBlacklisted(const std::wstring& reading,

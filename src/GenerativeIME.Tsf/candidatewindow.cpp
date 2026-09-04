@@ -288,12 +288,6 @@ void CCandidateWindow::Resize()
     int rows = static_cast<int>((std::min)((size_t)kMaxRows, m_candidates.size()));
     if (rows < 1) rows = 1;
     int height = rows * m_rowHeight + kPaddingY * 2;
-    // Reserve a slim strip below the candidate list for the Ollama
-    // spinner. The strip stays in the layout whether or not a request
-    // is pending so the window doesn't jitter when SetOllamaPending
-    // flips — keeping the height stable matters because Win11's drop
-    // shadow re-snaps every resize.
-    if (m_ollamaPending) height += m_rowHeight / 2 + 4;
     SetWindowPos(m_hwnd, nullptr, 0, 0, m_width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     ApplyRoundedRegion();
     if (m_pRT) m_pRT->Resize(D2D1::SizeU(m_width, height));
@@ -425,34 +419,8 @@ LRESULT CCandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 1; // handled in WM_PAINT
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE; // never take focus
-    case WM_TIMER:
-        if (wParam == 1 && m_ollamaPending)
-        {
-            ++m_spinnerFrame;
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void CCandidateWindow::SetOllamaPending(bool pending)
-{
-    if (m_ollamaPending == pending) return;
-    m_ollamaPending = pending;
-    if (!m_hwnd) return;
-    if (pending)
-    {
-        // ~110 ms tick = smooth Braille-spinner cycle without burning
-        // power. Timer ID 1 is reserved for this.
-        SetTimer(m_hwnd, 1, 110, nullptr);
-    }
-    else
-    {
-        KillTimer(m_hwnd, 1);
-    }
-    Resize();
-    if (IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void CCandidateWindow::DrawLine(const std::wstring& text, const D2D1_RECT_F& rect, COLORREF color)
@@ -543,26 +511,6 @@ void CCandidateWindow::Paint()
         }
 
         y += m_rowHeight;
-    }
-
-    // Ollama-pending spinner along the bottom edge. Cycles through a set
-    // of unicode wave-style glyphs so the user can see the LLM hasn't
-    // forgotten about them while a fallback request is in flight.
-    if (m_ollamaPending)
-    {
-        static const wchar_t* kFrames[] = {
-            L"⠋ Ollama 思考中…", L"⠙ Ollama 思考中…", L"⠹ Ollama 思考中…",
-            L"⠸ Ollama 思考中…", L"⠼ Ollama 思考中…", L"⠴ Ollama 思考中…",
-            L"⠦ Ollama 思考中…", L"⠧ Ollama 思考中…", L"⠇ Ollama 思考中…",
-            L"⠏ Ollama 思考中…",
-        };
-        constexpr int kFrameCount = sizeof(kFrames) / sizeof(kFrames[0]);
-        const wchar_t* frame = kFrames[static_cast<unsigned>(m_spinnerFrame) % kFrameCount];
-
-        DrawLine(frame,
-                 D2D1::RectF(static_cast<float>(kPaddingX), static_cast<float>(y + 2),
-                             rc.right - kPaddingX, rc.bottom - 2.0f),
-                 kIndexColor);
     }
 
     HRESULT hr = m_pRT->EndDraw();

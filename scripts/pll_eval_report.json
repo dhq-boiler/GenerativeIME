@@ -1,0 +1,176 @@
+{
+  "cases": [
+    {
+      "reading": "だい",
+      "expected": "大",
+      "candidates": [
+        "大",
+        "第",
+        "代",
+        "台",
+        "題"
+      ],
+      "pll_scores": [
+        -6.618,
+        -10.249,
+        -11.75,
+        -11.065,
+        -9.347
+      ],
+      "sp_scores": [
+        -0.008,
+        -0.081,
+        -0.255,
+        -1.124,
+        -0.746
+      ],
+      "pll_top1": "大",
+      "sp_top1": "大",
+      "pll_expected_rank": 1,
+      "sp_expected_rank": 1,
+      "pll_hit_top1": true,
+      "sp_hit_top1": true,
+      "pll_time_ms": 16.94,
+      "sp_time_ms": 12.83,
+      "pll_forward_passes": 5
+    },
+    {
+      "reading": "し",
+      "expected": "市",
+      "candidates": [
+        "死",
+        "市",
+        "師",
+        "詩",
+        "士"
+      ],
+      "pll_scores": [
+        -13.727,
+        -4.383,
+        -12.798,
+        -15.761,
+        -13.604
+      ],
+      "sp_scores": [
+        -2.142,
+        -0.008,
+        -0.492,
+        -3.794,
+        -0.769
+      ],
+      "pll_top1": "市",
+      "sp_top1": "市",
+      "pll_expected_rank": 1,
+      "sp_expected_rank": 1,
+      "pll_hit_top1": true,
+      "sp_hit_top1": true,
+      "pll_time_ms": 15.39,
+      "sp_time_ms": 15.2,
+      "pll_forward_passes": 5
+    },
+    {
+      "reading": "けん",
+      "expected": "県",
+      "candidates": [
+        "件",
+        "県",
+        "軒",
+        "権",
+        "研"
+      ],
+      "pll_scores": [
+        -17.628,
+        -0.013,
+        -16.583,
+        -17.486,
+        -21.947
+      ],
+      "sp_scores": [
+        -5.237,
+        -0.0,
+        -2.577,
+        -2.097,
+        -12.525
+      ],
+      "pll_top1": "県",
+      "sp_top1": "県",
+      "pll_expected_rank": 1,
+      "sp_expected_rank": 1,
+      "pll_hit_top1": true,
+      "sp_hit_top1": true,
+      "pll_time_ms": 12.56,
+      "sp_time_ms": 11.72,
+      "pll_forward_passes": 5
+    },
+    {
+      "reading": "しゃ",
+      "expected": "者",
+      "candidates": [
+        "車",
+        "者",
+        "社",
+        "写",
+        "射"
+      ],
+      "pll_scores": [
+        -12.159,
+        -2.655,
+        -8.124,
+        -12.671,
+        -14.266
+      ],
+      "sp_scores": [
+        -0.755,
+        -0.0,
+        -0.058,
+        -4.108,
+        -4.371
+      ],
+      "pll_top1": "者",
+      "sp_top1": "者",
+      "pll_expected_rank": 1,
+      "sp_expected_rank": 1,
+      "pll_hit_top1": true,
+      "sp_hit_top1": true,
+      "pll_time_ms": 10.7,
+      "sp_time_ms": 10.83,
+      "pll_forward_passes": 5
+    },
+    {
+      "reading": "かい",
+      "expected": "回",
+      "candidates": [
+        "会",
+        "回",
+        "解",
+        "階",
+        "海"
+      ],
+      "pll_scores": [
+        -14.691,
+        -0.025,
+        -19.697,
+        -10.499,
+        -12.548
+      ],
+      "sp_scores": [
+        -1.13,
+        -0.0,
+        -8.485,
+        -0.078,
+        -0.063
+      ],
+      "pll_top1": "回",
+      "sp_top1": "回",
+      "pll_expected_rank": 1,
+      "sp_expected_rank": 1,
+      "pll_hit_top1": true,
+      "sp_hit_top1": true,
+      "pll_time_ms": 11.14,
+      "sp_time_ms": 11.12,
+      "pll_forward_passes": 5
+    }
+  ],
+  "pll_top1_accuracy": 1.0,
+  "sp_top1_accuracy": 1.0
+}

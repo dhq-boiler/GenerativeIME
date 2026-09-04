@@ -6,10 +6,10 @@
 #include <string>
 #include <vector>
 
-// Top-level popup that lists Ollama-returned conversion candidates and tracks
-// a selection cursor. Owned by CTextService; created once per Activate and
-// destroyed on Deactivate. The window never takes focus (WS_EX_NOACTIVATE),
-// so the host app and IME composition behave as if it isn't there.
+// Top-level popup that lists conversion candidates and tracks a selection
+// cursor. Owned by CTextService; created once per Activate and destroyed
+// on Deactivate. The window never takes focus (WS_EX_NOACTIVATE), so the
+// host app and IME composition behave as if it isn't there.
 //
 // Rendering is Direct2D + DirectWrite (not GDI) so emoji candidates from
 // SKK-JISYO.emoji draw in color — GDI's DrawText can only produce the
@@ -43,13 +43,6 @@ public:
     std::wstring GetSelected() const;
     const std::vector<std::wstring>& GetCandidates() const { return m_candidates; }
 
-    // Render a small spinner ("⠋⠙⠹…" / dot wave) along the bottom edge
-    // while we're waiting for an Ollama fallback response. Caller flips
-    // this to true when an async LLM request starts and back to false
-    // when the response lands (or times out). A WM_TIMER drives the
-    // animation; we leave it stopped when nothing is pending.
-    void SetOllamaPending(bool pending);
-
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -82,8 +75,6 @@ private:
     std::vector<std::wstring> m_candidates;
     int m_selected;
     int m_pageStart; // index of first candidate currently rendered
-    bool m_ollamaPending = false;
-    int m_spinnerFrame = 0; // bumped on every WM_TIMER tick
 
     // Device-independent (live for the window's whole life).
     ID2D1Factory* m_pD2DFactory = nullptr;

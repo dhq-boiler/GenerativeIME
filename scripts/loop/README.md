@@ -42,20 +42,21 @@ Qiita 記事「ループエンジニアリング」を GenerativeIME に適用�
 `consecutive_fail_count >= 2` なら `.claude/agents/e2e-fixer` を呼ぶタイミング。
 `iteration >= 5` なら人間へエスカレーション。詳細は `../../CLAUDE.md`。
 
-## Ollama judge の呼び方（メイン Claude から）
+## judge の呼び方（メイン Claude から）
 
 ```
 Agent(
   subagent_type: "e2e-judge",
-  description: "corpus miss を採点",
-  prompt: "`.claude/state/last_e2e_run.json` を読んで misses を判定し JSON を返して"
+  description: "corpus miss を構造化",
+  prompt: "`.claude/state/last_e2e_run.json` を読んで misses を集計し shape_hints 付き JSON を返して"
 )
 ```
 
-judge の出力（`REAL_MISS` の miss リスト）を根拠に、辞書追加 or ranking 調整を行う。
-`AMBIGUOUS` 判定の miss は「そもそも直しようがない」ので手を付けない。
+judge の出力は **決定論的な shape_hints のみ**（Phase 4 で Ollama 判定路を撤去）。実際の REAL_MISS / AMBIGUOUS 判断は shape_hints を材料にメイン Claude または人間が行う。詳細は `.claude/agents/e2e-judge.md`。
 
-## Ollama fixer の呼び方（連続失敗時）
+参考: LLM ベースの補助判定を復活させたい場合は `scripts/loop/judge_misses_claude.ps1` (`claude -p` 経由) が現役。旧 Ollama ベースは `scripts/archive/` に退避済み。
+
+## fixer の呼び方（連続失敗時）
 
 ```
 Agent(

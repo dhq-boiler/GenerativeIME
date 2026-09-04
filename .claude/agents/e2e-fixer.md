@@ -88,7 +88,7 @@ grep -n 'GetGlobal\|IsReady\|IsLoaded' src/GenerativeIME.Tsf/*.cpp
 
 - **ファイルの編集・作成**（辞書、コード、テストのいずれも）。
 - **`git commit` / `git push`**。
-- **Ollama や外部 API の呼び出し**（judge の役割）。
+- **外部 LLM API の呼び出し**（判定は e2e-judge / 人間側の役割。Phase 4 以降 Ollama 判定路は撤去済み）。
 - 記憶ファイルへの書き込み。
 - 「原因はわからないが、とりあえずこう直せば通るかも」— 憶測は書かない。根拠が薄いなら「診断不能、以下を追加調査要」で終える。
 

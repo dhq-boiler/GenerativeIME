@@ -52,6 +52,12 @@
     <TargetName>GenerativeIME.Tsf</TargetName>
     <VcpkgRoot Condition="'$(VcpkgRoot)'==''">C:\vcpkg</VcpkgRoot>
     <VcpkgInstalled>$(VcpkgRoot)\installed\x64-windows</VcpkgInstalled>
+    <!-- Resolve from the vcxproj location, NOT $(SolutionDir): the project
+         has no .sln, so $(SolutionDir) collapses to the project dir under
+         MSBuild's *Undefined* fallback and the third_party path breaks.
+         $(MSBuildThisFileDirectory) = ...\src\GenerativeIME.Tsf\ ; the
+         onnxruntime prebuilt sits two levels up under third_party\. -->
+    <OnnxRuntimeRoot>$(MSBuildThisFileDirectory)..\..\third_party\onnxruntime\onnxruntime-win-x64-1.29.0</OnnxRuntimeRoot>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
     <ClCompile>
@@ -63,18 +69,18 @@
       <Optimization>Disabled</Optimization>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(VcpkgInstalled)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(VcpkgInstalled)\include;$(OnnxRuntimeRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ModuleDefinitionFile>GenerativeIME.Tsf.def</ModuleDefinitionFile>
-      <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;advapi32.lib;uuid.lib;shlwapi.lib;imm32.lib;mecab.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;advapi32.lib;uuid.lib;shlwapi.lib;imm32.lib;mecab.lib;onnxruntime.lib;sentencepiece.lib;abseil_dll.lib;absl_flags_internal.lib;absl_flags_reflection.lib;absl_flags_marshalling.lib;absl_flags_commandlineflag.lib;absl_flags_commandlineflag_internal.lib;absl_flags_config.lib;absl_flags_program_name.lib;absl_flags_private_handle_accessor.lib;libprotobufd.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <!-- Debug builds MUST link against the vcpkg debug build of MeCab.
            Mixing a Debug TSF DLL with a Release mecab.dll silently corrupts
            STL allocators (different _ITERATOR_DEBUG_LEVEL) and ends up with
            MeCab::createModel returning nullptr without a useful error. -->
-      <AdditionalLibraryDirectories>$(VcpkgInstalled)\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(VcpkgInstalled)\debug\lib;$(OnnxRuntimeRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.L.utf8" "$(OutDir)"
@@ -85,6 +91,9 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.conjugations.utf8" "$(
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.propernouns.utf8" "$(OutDir)"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.geography.utf8" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\debug\bin\mecab.dll" "$(OutDir)"
+xcopy /Y /D "$(VcpkgInstalled)\debug\bin\abseil_dll.dll" "$(OutDir)"
+xcopy /Y /D "$(VcpkgInstalled)\debug\bin\libprotobufd.dll" "$(OutDir)"
+xcopy /Y /D "$(OnnxRuntimeRoot)\lib\onnxruntime.dll" "$(OutDir)"
 if not exist "$(OutDir)unidic-lite\" mkdir "$(OutDir)unidic-lite"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidic-lite\"</Command>
       <Message>Stage SKK + MeCab (debug) DLL + UniDic-Lite next to the IME DLL</Message>
@@ -102,7 +111,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
       <Optimization>MaxSpeed</Optimization>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(VcpkgInstalled)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(VcpkgInstalled)\include;$(OnnxRuntimeRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -110,10 +119,10 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ModuleDefinitionFile>GenerativeIME.Tsf.def</ModuleDefinitionFile>
-      <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;advapi32.lib;uuid.lib;shlwapi.lib;imm32.lib;mecab.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;advapi32.lib;uuid.lib;shlwapi.lib;imm32.lib;mecab.lib;onnxruntime.lib;sentencepiece.lib;abseil_dll.lib;absl_flags_internal.lib;absl_flags_reflection.lib;absl_flags_marshalling.lib;absl_flags_commandlineflag.lib;absl_flags_commandlineflag_internal.lib;absl_flags_config.lib;absl_flags_program_name.lib;absl_flags_private_handle_accessor.lib;libprotobuf.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <!-- Release builds link against the vcpkg release build of MeCab.
            (Debug uses the debug build; mixing corrupts STL allocators.) -->
-      <AdditionalLibraryDirectories>$(VcpkgInstalled)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(VcpkgInstalled)\lib;$(OnnxRuntimeRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.L.utf8" "$(OutDir)"
@@ -124,6 +133,9 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.conjugations.utf8" "$(
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.propernouns.utf8" "$(OutDir)"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.geography.utf8" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\bin\mecab.dll" "$(OutDir)"
+xcopy /Y /D "$(VcpkgInstalled)\bin\abseil_dll.dll" "$(OutDir)"
+xcopy /Y /D "$(VcpkgInstalled)\bin\libprotobuf.dll" "$(OutDir)"
+xcopy /Y /D "$(OnnxRuntimeRoot)\lib\onnxruntime.dll" "$(OutDir)"
 if not exist "$(OutDir)unidic-lite\" mkdir "$(OutDir)unidic-lite"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidic-lite\"</Command>
       <Message>Stage SKK + MeCab (release) DLL + UniDic-Lite next to the IME DLL</Message>
@@ -138,7 +150,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClCompile Include="displayattribute.cpp" />
     <ClCompile Include="langbaritem.cpp" />
     <ClCompile Include="romajitokana.cpp" />
-    <ClCompile Include="ollamaclient.cpp" />
+    <ClCompile Include="debertaranker.cpp" />
     <ClCompile Include="candidatewindow.cpp" />
     <ClCompile Include="symboldictionary.cpp" />
     <ClCompile Include="learningstore.cpp" />
@@ -159,7 +171,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClInclude Include="displayattribute.h" />
     <ClInclude Include="langbaritem.h" />
     <ClInclude Include="romajitokana.h" />
-    <ClInclude Include="ollamaclient.h" />
+    <ClInclude Include="debertaranker.h" />
     <ClInclude Include="candidatewindow.h" />
     <ClInclude Include="symboldictionary.h" />
     <ClInclude Include="learningstore.h" />

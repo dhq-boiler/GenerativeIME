@@ -8,13 +8,13 @@
 >
 > アイデアの 99% は dhq-boiler のもの。実装の 100% は AI (Claude Code) によるもの。
 
-Windows 用の日本語 IME (TSF テキストサービス) です。SKK 辞書 + MeCab 形態素解析という古典的な変換エンジンを土台に、ローカル LLM (Ollama) を非同期で組み合わせた「生成 AI 支援」の日本語入力を実験しています。
+Windows 用の日本語 IME (TSF テキストサービス) です。SKK 辞書 + MeCab 形態素解析という古典的な変換エンジンを土台に、生成 AI ベースの日本語 MLM (DeBERTa v2 tiny Japanese, ONNX Runtime CPU) を非同期リランカーとして組み合わせた「生成 AI 支援」の日本語入力を実験しています。
 
 ## 特徴
 
 - **辞書ベースの即時変換** — SKK-JISYO.L (約 30 万エントリ) による読み→語変換。送り仮名エントリからの活用形復元、現代語優先の候補順補正付き
 - **文節変換 (Phase B)** — MeCab + UniDic-Lite で長いひらがな列を文節分割し、文節ごとに候補選択・伸縮できる UI
-- **ローカル LLM 連携 (Ollama / gemma4:12b)** — 辞書・形態素解析が苦手な読み (外来語など) の変換補完と、文書文脈を使った候補リランキングを非同期実行。LLM 不在でも SKK + MeCab パスはそのまま動作
+- **DeBERTa v2 tiny 非同期リランカー** — ku-nlp/deberta-v2-tiny-japanese を ONNX Runtime CPU で常駐ロードし、SKK / MeCab が出した候補群を PLL(pseudo-log-likelihood) スコアで再順位。~10ms/5候補で message-pump 非ブロッキング、モデル不在時は graceful degrade で SKK / MeCab の順序のまま動作
 - **投機的変換** — 読みの途中から補完候補をポップアップ (こんに → 今日は)
 - **ドキュメント文脈バイアス** — カーソル周辺のテキストを解析し、その文書に出てくる語を候補上位へ
 - **学習** — アプリ別コンテキストつきの候補学習と、Shift+Delete によるオプトアウト (ブラックリスト)
@@ -42,17 +42,17 @@ Windows 用の日本語 IME (TSF テキストサービス) です。SKK 辞書 +
   → 記号・単位辞書 (symboldictionary)
   → ユーザー辞書 (head 最優先) + SKK 辞書 + 現代語順補正 + 絵文字 (skkdictionary / modernranking)
   → MeCab 文節分割・活用形再構成 (bunsetsu / mecabanalyzer)
-  → Ollama 非同期補完・リランキング (ollamaclient)
+  → DeBERTa v2 tiny MLM 非同期リランク (debertaranker, ONNX Runtime CPU)
 ```
 
 ## 動作環境
 
 - Windows 10/11 x64
-- [Ollama](https://ollama.com/) + `gemma4:12b` (推奨。無くても LLM 連携が無効になるだけで変換は動作)
+- ONNX Runtime CPU 1.29 (installer に同梱、追加インストール不要)
 
 ## インストール
 
-`installer/build_msi.ps1` が WiX 5 で MSI を生成します。MSI は TSF テキストサービスの登録と辞書・MeCab ランタイム一式の配置を行います。
+`installer/build_installer.ps1` が単一ファイル EXE インストーラを生成します。TSF テキストサービスの登録と、辞書・MeCab ランタイム・DeBERTa モデル (model.onnx + spm.model) + ONNX Runtime DLL 一式の配置を行います。
 
 ## ビルド・開発
 
@@ -76,6 +76,9 @@ Visual Studio 2026 (v18) + vcpkg (mecab) + UniDic-Lite が必要です。手順�
 | [JMdict](http://www.edrdg.org/jmdict/j_jmdict.html) (加工済) | カタカナ語→原語辞書 | CC BY-SA 4.0 |
 | [MeCab](https://taku910.github.io/mecab/) (vcpkg) | 形態素解析 | GPL / LGPL / BSD |
 | [UniDic-Lite](https://github.com/polm/unidic-lite) | 解析用辞書 | BSD |
+| [ku-nlp/deberta-v2-tiny-japanese](https://huggingface.co/ku-nlp/deberta-v2-tiny-japanese) | MLM リランカー | CC BY-SA 4.0 |
+| [ONNX Runtime](https://onnxruntime.ai/) | 推論ランタイム (CPU) | MIT |
+| [SentencePiece](https://github.com/google/sentencepiece) (vcpkg) | DeBERTa 用トークナイザ | Apache-2.0 |
 
 ## 開発について
 

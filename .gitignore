@@ -102,3 +102,10 @@ appsettings.*.local.json
 # .claude/agents/ / .claude/settings.example.json は commit する。
 .claude/state/
 .claude/settings.local.json
+.venv-onnx/
+third_party/models/
+third_party/onnxruntime/
+third_party/sentencepiece/
+# Legacy IPADIC (pre-DeBERTa MeCab experimentation). Not referenced by
+# the current build; kept locally for anyone who wants to compare.
+third_party/mecab/ipadic-utf8/

@@ -10,13 +10,10 @@ GenerativeIME を別マシンで開発再開するための手順。
   - vcxproj の `<PlatformToolset>` は **v145** (cl 14.50.x)。v143 (VS 2022) や v180 ではビルド不可。
 - **Git for Windows** (もしくは PowerShell 経由で `git`)
 - **GitHub CLI (`gh`)** — `gh auth login` 済み (private repo を pull するため)
-- **Python 3.10+** + `pip` (UniDic-Lite 辞書取得用、PATH に通っていること)
-- **Ollama** (`gemma4:12b` モデル pull 済み) — **必須**
-  - https://ollama.com/download/windows から OllamaSetup.exe
-  - `ollama pull gemma4:12b`
-  - 推奨: `keep_alive='30m'` で warmup しておく
-  - 未起動時の挙動: 文脈考慮 reorder と #13 fallback が無効化されるだけで、SKK+MeCab パスは動く（候補が変わらないだけ）
+- **Python 3.10+** + `pip` (UniDic-Lite 辞書 + DeBERTa モデル取得用、PATH に通っていること)
 - **Claude Code CLI** (`claude` コマンド) — セッション復元に使う
+
+> **注**: 旧仕様は Ollama (`gemma4:12b`) を必須依存としていたが、Phase 4 (Ollama撤去) で DeBERTa v2 tiny (ONNX Runtime CPU) に完全移行済み。Ollama のインストールは不要。DeBERTa モデルは手順 4b で pull する（installer 経由なら自動配置）。
 
 ## 2. リポジトリの clone
 
@@ -32,14 +29,16 @@ clone 直後の構成:
 - `third_party/skk/SKK-JISYO.emoji.utf8` — 絵文字辞書 (commit 済。再生成は `scripts/mine/fetch_emoji_dict.ps1`)
 - `third_party/mecab/unidic-lite/` — **存在しない** (gitignore、次の手順で取得)
 
-## 3. vcpkg + MeCab セットアップ
+## 3. vcpkg + MeCab + SentencePiece セットアップ
 
 ```powershell
 # vcpkg を C:\vcpkg に置く前提 (vcxproj の VcpkgRoot プロパティのデフォルト)
 git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
 & 'C:\vcpkg\bootstrap-vcpkg.bat' -disableMetrics
-& 'C:\vcpkg\vcpkg.exe' install mecab:x64-windows
+& 'C:\vcpkg\vcpkg.exe' install mecab:x64-windows sentencepiece:x64-windows
 ```
+
+`sentencepiece` は依存で `abseil` (dll) と `protobuf` も引く。合計 ~5 分。
 
 完了すると:
 - `C:\vcpkg\installed\x64-windows\include\mecab\mecab.h`
@@ -75,13 +74,21 @@ Remove-Item -Recurse -Force $tmp; Remove-Item -Force $tgz
 
 PyPI から sdist (tarball) を直接落として `unidic_lite/dicdir/` を `third_party/mecab/unidic-lite/` に移動する。Python / pip 不要。
 
-## 5. Ollama warmup
+## 4b. ONNX Runtime + DeBERTa モデル
 
 ```powershell
-Invoke-RestMethod -Uri http://127.0.0.1:11434/api/generate `
-  -Method Post -ContentType 'application/json' `
-  -Body (@{model='gemma4:12b';prompt='warmup';stream=$false;keep_alive='30m';think=$false} | ConvertTo-Json)
+# 1) ONNX Runtime prebuilt (Windows x64 CPU 1.29.0) を third_party/ に展開
+.\scripts\install_onnxruntime.ps1
+
+# 2) DeBERTa v2 tiny Japanese を HuggingFace から取得 → ONNX 変換
+.\scripts\install_deberta_model.ps1
 ```
+
+`install_deberta_model.ps1` は project-local `.venv-onnx/` (Python 3.11) を自動 setup し、`ku-nlp/deberta-v2-tiny-japanese` を pull → optimum で ONNX 変換 → `third_party/models/deberta-v2-tiny-ja/{model.onnx,spm.model,config.json}` に保存する（~56 MB）。冪等 (model.onnx 存在時はスキップ)。
+
+## 5. Ollama warmup
+
+（Phase 4 で撤去済み — この節は不要）
 
 ## 6. ビルド
 
@@ -96,9 +103,11 @@ Invoke-RestMethod -Uri http://127.0.0.1:11434/api/generate `
 - `SKK-JISYO.L.utf8`
 - `SKK-JISYO.emoji.utf8`
 - `mecab.dll` (Debug 版)
+- `abseil_dll.dll` / `libprotobufd.dll` (SentencePiece 経由の依存)
+- `onnxruntime.dll` (DeBERTa 推論ランタイム)
 - `unidic-lite\` 配下に辞書一式
 
-post-build event が自動でステージしている。
+post-build event が自動でステージしている。**DeBERTa モデル (`models\deberta-v2-tiny-ja\`) は post-build ではコピーされない** — 実 IME で動かすには手動で installer 経由 or 手動コピーが必要（Phase 6 で installer に取り込み済み）。
 
 ## 7. IME 登録
 

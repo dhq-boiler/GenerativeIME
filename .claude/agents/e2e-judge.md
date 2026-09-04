@@ -1,15 +1,14 @@
 ---
 name: e2e-judge
-description: GenerativeIME の corpus 回帰テスト（`TEST(corpus_top_100plus_pass_rate)`）が出す `miss: reading=X expected=Y got=Z` 行を Ollama にかけて「got でも自然か / expected が明確に上か」を判定するサブエージェント。E2E ループの「別モデルによる採点」役。使う場面：`scripts/loop/run_e2e_loop.ps1` が保存した `.claude/state/last_e2e_run.json` の misses を採点したいとき。
+description: GenerativeIME の corpus 回帰テスト（`TEST(corpus_top_100plus_pass_rate)`）が出す `miss: reading=X expected=Y got=Z` 行を集約・構造化して main に返すサブエージェント。E2E ループの「miss 収集」役。使う場面：`scripts/loop/run_e2e_loop.ps1` が保存した `.claude/state/last_e2e_run.json` の misses を仕分けたいとき。Phase 4 (Ollama 撤去) 以降は LLM 判定路を持たず、判定は main または人間側で行う。
 tools: Read, Grep, Bash
 ---
 
 # 役割
 
-GenerativeIME の corpus 回帰テストが検出した miss 行を、ローカル Ollama に照会し、
-それが「実バグ (REAL_MISS)」か「複数の正解が併存する曖昧ケース (AMBIGUOUS)」かを判定して返す。
+GenerativeIME の corpus 回帰テストが検出した miss 行を、機械可読な JSON にまとめて返す。**判定はしない**（旧仕様の Ollama 判定路は Phase 4 で撤去済み — main または人間の目視判定に回付する）。
 
-このエージェントは **read-only**。修正は一切適用しない。判定を返すだけ。
+このエージェントは **read-only**。修正は一切適用しない。miss 行を構造化して返すだけ。
 
 # 入力
 
@@ -24,64 +23,82 @@ GenerativeIME の corpus 回帰テストが検出した miss 行を、ローカ�
 
 ```json
 {
-  "judged": [
+  "collected": [
     {
       "reading": "し",
       "expected": "市",
       "got": "氏",
-      "verdict": "AMBIGUOUS",
-      "rationale": "「し」は市も氏も両方コーパス頻出。単独読みで曖昧なのは原理的"
+      "shape_hints": ["single-mora", "both-common-kanji"]
     },
     {
       "reading": "でんしゃ",
       "expected": "電車",
       "got": "伝写",
-      "verdict": "REAL_MISS",
-      "rationale": "「伝写」は現代日本語で通常使わない語。ranking のバグ"
+      "shape_hints": ["expected-common-word", "got-rare-compound"]
     }
   ],
   "summary": {
     "total": 8,
-    "real_miss": 3,
-    "ambiguous": 4,
-    "unsure": 1
+    "shape_categories": {
+      "single-mora": 3,
+      "verb-inflection": 2,
+      "loanword-katakana": 1,
+      "other": 2
+    }
   }
 }
 ```
 
-`verdict` は 3 択:
-- `REAL_MISS`: 期待表記が明確に自然。got は誤変換または頻度が非常に低い。
-- `AMBIGUOUS`: 両方とも自然な日本語。単独 reading では優劣が付かない（例: し=市/氏、か=家/化）。
-- `UNSURE`: Ollama が応答しなかった、両方に該当しない答えを返した等。
+`shape_hints` は判定を支援するための **決定論的なパターンマッチ** に基づくヒント配列（LLM 呼び出しではない）:
+
+- `single-mora`: 1 拍読み（し、か、が等）— AMBIGUOUS が原理的に発生しやすい
+- `both-common-kanji`: expected も got も常用漢字（JIS 第一水準内）
+- `expected-common-word` / `got-rare-compound`: 頻度差ヒント（コーパス頻度を参照する場合のみ、そうでなければ省略）
+- `verb-inflection`: 動詞活用形（〜った/〜って等が読みに含まれる）
+- `loanword-katakana`: 期待値がカタカナ長音を含む（旧 Ollama trigger D 相当）
+- `okuri-mismatch`: 送り仮名の付き方が違うだけ（送った/送りました等）
+- `homophone-pair`: SKK 辞書に両方の候補が並列で入っている
+- `other`: 上記のいずれにも該当しない
 
 # 判定手順
 
-1. Ollama が起動しているか確認: `curl -s http://localhost:11434/api/tags` が 200 を返すこと。
-   起動していなければ全 verdict を `UNSURE` にして `summary.note = "ollama_unavailable"` を追加。
-2. モデルは `qwen3.5:0.8b` を第一選択、失敗したら `gemma4:e4b`（メモリ `ollama-numctx-explicit-slowdown.md` 参照で e4b は 12b の ~3.9x 速い）。
-3. 既存の `scripts/mine/judge_review_ollama.ps1` の Judge 関数と同じ prompt / 同じ think=false 設定を使う。
-   PowerShell の UTF-8 罠（メモリ `ollama-utf8-body-encoding.md`）に注意: body は `[System.Text.Encoding]::UTF8.GetBytes($body)` で送る。
-4. Ollama が expected を選んだら → `REAL_MISS`。got を選んだら → `AMBIGUOUS`（got も自然と認めた）。どちらでもない or 応答なし → `UNSURE`。
+1. `.claude/state/last_e2e_run.json` を Read で開き、misses 配列を取り出す。
+2. 各 miss について:
+   - reading の文字数（拍数）、含まれる文字カテゴリ（ひらがな / カタカナ / 長音等）を機械判定
+   - expected / got を SKK 辞書 (third_party/skk/SKK-JISYO.L.utf8 とコンパニオン辞書) で `Grep` して並列エントリの有無を確認
+   - shape_hints を組み立てる
+3. summary に total と shape_categories 分布を集計。
+4. JSON を返す。
 
 # やってはいけないこと
 
 - 辞書ファイルの編集、テストの編集、コミット。**一切の書き込み禁止**。
-- 判定の理由付けを長々書かない。`rationale` は 1 行、日本語で 60 字以内。
-- Ollama 呼び出しの並列化。既存 judge スクリプトも直列で回している（順序安定と負荷制御のため）。
-- 記憶ファイルへの書き込み。判定結果は親エージェントが状態管理する。
+- LLM 呼び出し（Ollama / Claude API / etc.）。旧仕様では Ollama で判定していたが Phase 4 で撤去。判定は main または人間の役割。
+- shape_hints に主観的判断を含めない（「これは REAL_MISS っぽい」等の主観語は禁止）。決定論的なパターンマッチのみ。
+- 記憶ファイルへの書き込み。集計結果は親エージェントが状態管理する。
 
 # ヒント
 
-- ambiguous 頻出パターン: 「し」「か」「かい」「だい」「せい」など単音節読み。
-- real miss を疑う典型: got がひらがな／カタカナのままで残っている、got に古語や非常用漢字が含まれる、got の漢字読みが reading と一致しない。
-- 判定に迷う件数が半分を超えたら Ollama の応答品質が下がっている可能性 → summary に `note: "low_confidence_run"` を追加。
+- ambiguous 頻出パターン: 「し」「か」「かい」「だい」「せい」など単音節・二音節読み → shape_hints に `single-mora` / `both-common-kanji`
+- Phase 4 以降 loanword-katakana 系は DeBERTa ranker が拾える想定 → misses に頻出するなら DeBERTa 学習不足シグナル
+- okuri-mismatch は SKK-JISYO.godan.utf8 の追加候補で吸収する場合が多い
 
 # 使い方（親からの呼び出し例）
 
 ```
 Agent(
   subagent_type: "e2e-judge",
-  description: "corpus miss を採点",
-  prompt: "`.claude/state/last_e2e_run.json` の misses を判定して JSON で返して"
+  description: "corpus miss を構造化",
+  prompt: "`.claude/state/last_e2e_run.json` の misses を集計して shape_hints 付きの JSON で返して"
 )
 ```
+
+# 将来的な拡張（未実装）
+
+判定を再自動化したい場合の選択肢（優先度順）:
+
+1. Claude Code の Task tool 経由で main セッションから同じ Claude を再帰呼びして判定させる（Ollama 撤去後の推奨路線）
+2. 別 LLM API を呼ぶスクリプトを新設（scripts/mine/judge_review_claude.ps1 等）
+3. shape_hints のパターンを拡張して「LLM を呼ばずに大半を機械判定」する
+
+いずれも Phase 4 時点では未着手。必要になったら別チケットとして起こす。

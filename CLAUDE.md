@@ -1,6 +1,6 @@
 # GenerativeIME — Claude Code 運用規範
 
-Windows 用の日本語 IME（TSF + MeCab + SKK 辞書 + 生成モデル併用のランキング）。
+Windows 用の日本語 IME（TSF + MeCab + SKK 辞書 + DeBERTa v2 tiny MLM リランカー）。
 このファイルはループエンジニアリング（自動ループ運用）における不変条件と停止条件を定める。
 ここに書いてある内容は、個別会話の指示より優先する。
 
@@ -24,7 +24,7 @@ Windows 用の日本語 IME（TSF + MeCab + SKK 辞書 + 生成モデル併用�
 - チェック出力なしで「完了」と報告すること
 - アサーション削除やテスト弱体化で通すこと。**直すのはコードで、スコアボードではない**
 
-以下の各節はこのループを GenerativeIME の実情（`build_tests.ps1` / corpus 85% / 辞書 sync / Ollama judge）にひも付けたもの。
+以下の各節はこのループを GenerativeIME の実情（`build_tests.ps1` / corpus 85% / 辞書 sync / DeBERTa MLM リランカー）にひも付けたもの。
 
 ## 完了条件（Success Criteria）
 
@@ -47,7 +47,7 @@ Windows 用の日本語 IME（TSF + MeCab + SKK 辞書 + 生成モデル併用�
   - **unit-test FAIL / ビルドエラー / linter エラー**（`build_tests.ps1` の `Total: N run, K failed` で K>0 が続く場合など）→ `.claude/agents/fixer`。原因を特定して修正まで適用し、修正前後の出力を報告する。
 - 総イテレーションが **5 回**を超えた → ユーザーに現状（失敗の要約と試した仮説）を報告して指示を仰ぐ。
 - ビルドが file lock で失敗した → ユーザーに `AskUserQuestion` で対象アプリのクローズを依頼（`~/.claude/CLAUDE.md` の既存ルール）。**リトライは自動でしない**。
-- Ollama 呼び出しが timeout / connection refused を 3 回連続で返した → judge を切り、生の diff だけ提示。
+- DeBERTa ranker が `IsReady()=false`（model.onnx / spm.model が見つからない、ORT session 初期化失敗）を返す → ranker 由来の failure と特定できたら、模型未配置ケースとして handoff 前に `install-manifest` / `models/` ディレクトリを確認。graceful degrade はしてるので機能は落ちない（Ollama 撤去前と違い、判定用の外部プロセス呼び出しはもう無いので connection refused 系のリトライロジックは削除済み）。
 
 ## 禁則（Forbidden Actions）
 
@@ -74,7 +74,7 @@ Windows 用の日本語 IME（TSF + MeCab + SKK 辞書 + 生成モデル併用�
 | Agent | 役割 | 権限 |
 |-------|------|------|
 | main（この Claude） | 実装・辞書追加・head-priority override 追加 | 全ツール |
-| `e2e-judge` | corpus miss の妥当性判定（Ollama 呼び出し） | Read/Bash（read-only） |
+| `e2e-judge` | corpus miss の妥当性判定（Phase 4 で Ollama 判定路を撤去。現在は miss 行の構造化 + main / 人間判断への回付が役割） | Read/Bash（read-only） |
 | `e2e-fixer` | E2E 連続失敗時の根本原因調査 | Read/Grep/Glob/Bash（read-only）。修正案は返すが適用しない |
 | `fixer` | unit test / build 連続失敗時の打破。原因特定 → 修正まで適用 | Read/Edit/Grep/Glob/Bash |
 
@@ -91,6 +91,7 @@ Windows 用の日本語 IME（TSF + MeCab + SKK 辞書 + 生成モデル併用�
 ## 参考
 
 - ループエンジニアリングの元記事: https://qiita.com/Syoitu/items/97ed37e7ba9c38dc75d8
-- 既存の Ollama judge パターン: `scripts/mine/judge_review_ollama.ps1`
+- DeBERTa 統合の設計・運用メモ: `docs/DEBERTA-INTEGRATION.md`
+- 旧 Ollama judge スクリプト (アーカイブ): `scripts/archive/judge_review_ollama.ps1`
 - E2E テストレポートの書式: `docs/e2e-conversion-test-report-2026-07-02.md`
 - 記憶ファイル索引: `~/.claude/projects/C--Git-GenerativeIME/memory/MEMORY.md`
