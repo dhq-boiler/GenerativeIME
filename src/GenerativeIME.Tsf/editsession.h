@@ -65,20 +65,6 @@ public:
     // 開始時に吸収した「」を、Esc キャンセル時に元通り残すために使う。
     void SetCancelReplacement(const std::wstring& s) { m_cancelReplacement = s; }
 
-    // Capture the composition to end at request time, not execution time.
-    // Fixes (2026-09-04): DoEnd used to call m_pService->GetComposition()
-    // at execution time, which is stale when the sync attempt failed and
-    // TSF ran us as TF_ES_ASYNCDONTCARE — a new StartAndUpdate can start
-    // a fresh composition (raw romaji buffer like "s") between request
-    // and execution, and GetComposition() then returns THAT new
-    // composition. DoEnd then EndComposition-s the wrong one, and the
-    // host sees OnCompositionTerminated on the "s" composition with
-    // converted=0, salvage kicks in, and a stray "s" gets left in the
-    // document. Passing the target composition at request time pins
-    // exactly which composition this session was meant to end.
-    // Takes ownership: calls AddRef in the setter, Release in the dtor.
-    void SetTargetComposition(ITfComposition* pComposition);
-
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
     STDMETHODIMP_(ULONG) AddRef() override;
@@ -105,10 +91,6 @@ private:
     bool m_hasFocus = false;
     size_t m_caretOffsetFromEnd = 0;
     std::wstring m_cancelReplacement;
-    // Non-null when SetTargetComposition was called. DoEnd uses this in
-    // preference to m_pService->GetComposition() so we always end the
-    // composition the caller intended, not whatever's live at execution.
-    ITfComposition* m_pTargetComposition = nullptr;
 };
 
 // Post-commit caret correction. Chromium contenteditable resets the
