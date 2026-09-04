@@ -1768,6 +1768,30 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
         return;
     }
 
+    // Learning-fav pin (fix 2026-09-04, reported symptom "top swaps to a
+    // weird candidate ~0.1s after conversion"): if the original top was
+    // a LearningStore fav for this reading — i.e. an explicit user pick
+    // committed here before — DeBERTa's PLL rerank must NOT demote it.
+    // The user's committed choice is a hard preference; DeBERTa is only
+    // a soft signal for candidates the user hasn't already decided on.
+    // We keep DeBERTa's ordering for [1..end] and pin the fav back to 0.
+    if (m_pLearning && !pending->displayed.empty() && !pending->permutedPrefix.empty())
+    {
+        std::wstring fav = m_pLearning->GetFav(pending->reading, AppContext::Capture());
+        if (!fav.empty() && fav == pending->displayed[0]
+            && pending->permutedPrefix[0] != fav)
+        {
+            auto it = std::find(pending->permutedPrefix.begin(),
+                                pending->permutedPrefix.end(), fav);
+            if (it != pending->permutedPrefix.end())
+            {
+                pending->permutedPrefix.erase(it);
+                pending->permutedPrefix.insert(pending->permutedPrefix.begin(), std::move(fav));
+                OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: pinned learning fav back to top\n");
+            }
+        }
+    }
+
     // Splice permuted prefix + preserved tail from the request's snapshot.
     // We do NOT read the window's current contents — a later async worker
     // may have swapped them since we fired, and honoring that stale
@@ -1891,6 +1915,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
         return;
     }
 
+    AppContext ctx = AppContext::Capture();
     bool anyApplied = false;
     for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
     {
@@ -1907,7 +1932,31 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
         // element count changed. Contents may differ (learning could have
         // been merged) but a size delta signals shape drift we can't apply.
         if (pending->permutedCands[i].size() != b.candidates.size()) continue;
-        b.candidates = std::move(pending->permutedCands[i]);
+
+        // Learning-fav pin (fix 2026-09-04, same rationale as
+        // HandleDebertaReorderDone): if this bunsetsu's original top was
+        // a learning fav OR a MergeByLearning-installed fav, DeBERTa
+        // must not demote it. Check against the current bunsetsu top
+        // (which reflects both direct GetFav and MergeByLearning's
+        // ghost-fav override) — if that matches a stored fav and the
+        // permutation dropped it, splice it back to index 0.
+        std::vector<std::wstring> permuted = std::move(pending->permutedCands[i]);
+        if (m_pLearning && !b.candidates.empty())
+        {
+            const std::wstring& originalTop = b.candidates[0];
+            std::wstring fav = m_pLearning->GetFav(b.reading, ctx);
+            if (!fav.empty() && fav == originalTop && !permuted.empty() && permuted[0] != fav)
+            {
+                auto it = std::find(permuted.begin(), permuted.end(), fav);
+                if (it != permuted.end())
+                {
+                    permuted.erase(it);
+                    permuted.insert(permuted.begin(), fav);
+                }
+            }
+        }
+
+        b.candidates = std::move(permuted);
         b.selected = 0;
         anyApplied = true;
     }
