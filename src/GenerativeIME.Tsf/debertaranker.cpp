@@ -5,12 +5,27 @@
 #include <windows.h>
 #include <shlwapi.h>
 
+// Skip the ORT header's static import + auto-init of Ort::GetApi().
+// We LoadLibraryEx onnxruntime.dll ourselves from the DLL directory and
+// then call Ort::InitApi(...) with the OrtApi* the C API hands us. Reason
+// (fix 2026-09-05, Fable second-opinion): the default flow relies on a
+// static import of OrtGetApiBase from a bare filename "onnxruntime.dll".
+// When the host process already has an older onnxruntime.dll loaded
+// (WinAppSDK 2.x's v1.24, System32 v1.17), Windows loader binds our
+// import to THAT and OrtGetApiBase()->GetApi(ORT_API_VERSION) returns
+// null (version mismatch). Ort::GetApi() dereferences null → the very
+// first Ort::Env construction in Impl::Impl AV's → the host process
+// crashes at IME activation. Manual init + explicit LoadLibraryEx from
+// our own directory pins onnxruntime.dll to the 1.29 we shipped, and
+// the version-mismatch case degrades cleanly (IsReady()=false).
+#define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 #include <sentencepiece_processor.h>
 
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <optional>
 
 namespace
 {
@@ -47,10 +62,17 @@ namespace
 
 struct DebertaRanker::Impl
 {
-    // Ort::Env is per-process; keeping it as a member of the singleton
-    // means exactly one exists for the lifetime of the DLL.
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "GenerativeIME"};
-    Ort::MemoryInfo memInfo{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
+    // HMODULE for the onnxruntime.dll we explicitly loaded from our own
+    // directory. Freed in the dtor after all Ort:: objects are torn down.
+    HMODULE hOrtDll = nullptr;
+
+    // Ort::Env / Ort::MemoryInfo used to be member-initialized inline, but
+    // they call Ort::GetApi() in their constructors — and under
+    // ORT_API_MANUAL_INIT that requires Ort::InitApi(...) to have been
+    // called first. Wrap them in std::optional so we can construct them
+    // AFTER manual init succeeds, and leave them empty on degrade.
+    std::optional<Ort::Env> env;
+    std::optional<Ort::MemoryInfo> memInfo;
     std::unique_ptr<Ort::Session> session;
     sentencepiece::SentencePieceProcessor sp;
     bool ready = false;
@@ -77,15 +99,64 @@ struct DebertaRanker::Impl
             return;
         }
 
-        Ort::SessionOptions opts;
-        // IME lives on the message-pump thread; 1 intra-op thread keeps latency
-        // predictable and avoids stealing CPU from foreground app.
-        opts.SetIntraOpNumThreads(1);
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        // Manual ORT API init. See the ORT_API_MANUAL_INIT comment at the
+        // top of this file for the "host has an older onnxruntime.dll
+        // already loaded" crash we're avoiding. Path resolution mirrors
+        // ResolveModelDir but for the DLL itself, not the model dir.
+        wchar_t dllDir[MAX_PATH] = {};
+        if (::GetModuleFileNameW(g_hInst, dllDir, MAX_PATH) == 0)
+        {
+            ::OutputDebugStringW(L"[GenerativeIME] DebertaRanker: GetModuleFileNameW failed\n");
+            return;
+        }
+        ::PathRemoveFileSpecW(dllDir);
+        const std::wstring ortPath = std::wstring(dllDir) + L"\\onnxruntime.dll";
+
+        // LOAD_WITH_ALTERED_SEARCH_PATH so ORT's own dependency chain resolves
+        // from our directory first (matters if we ever ship provider DLLs).
+        hOrtDll = ::LoadLibraryExW(ortPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!hOrtDll)
+        {
+            const DWORD err = ::GetLastError();
+            wchar_t buf[MAX_PATH + 128];
+            swprintf_s(buf, L"[GenerativeIME] DebertaRanker: LoadLibraryExW failed err=%lu path=%s\n",
+                       err, ortPath.c_str());
+            ::OutputDebugStringW(buf);
+            return;
+        }
+        using OrtGetApiBaseFn = const OrtApiBase* (ORT_API_CALL*)();
+        auto pGetApiBase = reinterpret_cast<OrtGetApiBaseFn>(
+            ::GetProcAddress(hOrtDll, "OrtGetApiBase"));
+        if (!pGetApiBase)
+        {
+            ::OutputDebugStringW(L"[GenerativeIME] DebertaRanker: GetProcAddress OrtGetApiBase failed\n");
+            return;
+        }
+        const OrtApi* pApi = pGetApiBase()->GetApi(ORT_API_VERSION);
+        if (!pApi)
+        {
+            wchar_t buf[200];
+            swprintf_s(buf,
+                       L"[GenerativeIME] DebertaRanker: GetApi(%d) returned null — onnxruntime.dll "
+                       L"too old for our header. Ranker degrading (IsReady=false).\n",
+                       ORT_API_VERSION);
+            ::OutputDebugStringW(buf);
+            return;
+        }
+        Ort::InitApi(pApi);
+        // ---- ORT is initialized, safe to construct Ort:: objects ----
 
         try
         {
-            session = std::make_unique<Ort::Session>(env, modelPath.c_str(), opts);
+            env.emplace(ORT_LOGGING_LEVEL_WARNING, "GenerativeIME");
+            memInfo.emplace(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
+
+            Ort::SessionOptions opts;
+            // IME lives on the message-pump thread; 1 intra-op thread keeps latency
+            // predictable and avoids stealing CPU from foreground app.
+            opts.SetIntraOpNumThreads(1);
+            opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            session = std::make_unique<Ort::Session>(*env, modelPath.c_str(), opts);
         }
         catch (const Ort::Exception& e)
         {
@@ -94,6 +165,8 @@ struct DebertaRanker::Impl
             ::OutputDebugStringW((L"[GenerativeIME] DebertaRanker: ORT session load failed: "
                                   + wwhat + L"\n").c_str());
             session.reset();
+            memInfo.reset();
+            env.reset();
             return;
         }
 
@@ -114,6 +187,16 @@ struct DebertaRanker::Impl
 
         ready = true;
         ::OutputDebugStringW(L"[GenerativeIME] DebertaRanker: model loaded, ready\n");
+    }
+
+    ~Impl()
+    {
+        // Tear ORT down BEFORE freeing the DLL, or Ort:: dtors will call
+        // through freed function pointers.
+        session.reset();
+        memInfo.reset();
+        env.reset();
+        if (hOrtDll) { ::FreeLibrary(hOrtDll); hOrtDll = nullptr; }
     }
 
     std::vector<int> EncodePrev(const std::wstring& text) const
@@ -162,16 +245,16 @@ struct DebertaRanker::Impl
         std::vector<Ort::Value> inputs;
         std::vector<const char*> inputNames;
         inputs.emplace_back(Ort::Value::CreateTensor<int64_t>(
-            memInfo, input_ids.data(), input_ids.size(), shape, 2));
+            *memInfo, input_ids.data(), input_ids.size(), shape, 2));
         inputNames.push_back("input_ids");
         inputs.emplace_back(Ort::Value::CreateTensor<int64_t>(
-            memInfo, attn.data(), attn.size(), shape, 2));
+            *memInfo, attn.data(), attn.size(), shape, 2));
         inputNames.push_back("attention_mask");
         if (needsTokenTypeIds)
         {
             tti.assign((size_t)seqLen, 0);
             inputs.emplace_back(Ort::Value::CreateTensor<int64_t>(
-                memInfo, tti.data(), tti.size(), shape, 2));
+                *memInfo, tti.data(), tti.size(), shape, 2));
             inputNames.push_back("token_type_ids");
         }
         const char* outputNames[] = {"logits"};
