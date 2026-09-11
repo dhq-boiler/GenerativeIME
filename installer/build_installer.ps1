@@ -75,6 +75,13 @@ if (-not $SkipRebuild) {
 }
 if (-not (Test-Path $tsfDll)) { throw "TSF DLL missing: $tsfDll" }
 
+$loaderDll = Join-Path (Split-Path $tsfDll) 'GenerativeIME.Loader.dll'
+if (-not $SkipRebuild) {
+    & (Join-Path $root 'scripts/build_loader.ps1') -OutputDirectory (Split-Path $tsfDll)
+    if ($LASTEXITCODE -ne 0) { throw 'Loader build failed' }
+}
+if (-not (Test-Path $loaderDll)) { throw "Loader DLL missing: $loaderDll" }
+
 # --- Build DictManager (net10 WPF publish, framework-dependent) ---
 if (-not $SkipRebuild) {
     Write-Host '[build] DictManager' -ForegroundColor Cyan
@@ -85,6 +92,7 @@ if (-not $SkipRebuild) {
 # --- Stage payload ---
 Write-Host '[stage] payload' -ForegroundColor Cyan
 Copy-Item $tsfDll     (Join-Path $payloadDir 'GenerativeIME.Tsf.dll') -Force
+Copy-Item $loaderDll  $payloadDir -Force
 Copy-Item $skkSrc     $payloadDir -Force
 Copy-Item $skkEmoji   $payloadDir -Force
 Copy-Item $skkLoan    $payloadDir -Force

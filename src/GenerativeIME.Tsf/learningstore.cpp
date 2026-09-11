@@ -106,8 +106,30 @@ namespace
     }
 }
 
+#ifdef GENERATIVEIME_TEST_STORE
+// Test binaries cannot resolve any learning file into the user's profile.
+static std::wstring TestStorePath(const wchar_t* name)
+{
+    static const std::wstring directory = []() -> std::wstring {
+        wchar_t temp[MAX_PATH];
+        const DWORD size = GetTempPathW(MAX_PATH, temp);
+        if (!size || size >= MAX_PATH) return {};
+        GUID id;
+        wchar_t guid[40];
+        if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, guid, 40)) return {};
+        std::wstring dir = std::wstring(temp) + L"GenerativeIME-tests-" + guid;
+        if (!CreateDirectoryW(dir.c_str(), nullptr)) return {};
+        return dir;
+    }();
+    return directory.empty() ? L"" : directory + L"\\" + name;
+}
+#endif
+
 std::wstring LearningStore::StorePath() const
 {
+#ifdef GENERATIVEIME_TEST_STORE
+    return TestStorePath(L"learning.txt");
+#else
     PWSTR appData = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)))
         return L"";
@@ -118,10 +140,14 @@ std::wstring LearningStore::StorePath() const
     // we ignore both that and ERROR_PATH_NOT_FOUND for the parent (rare on AppData).
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\learning.txt";
+#endif
 }
 
 std::wstring LearningStore::BlacklistPath() const
 {
+#ifdef GENERATIVEIME_TEST_STORE
+    return TestStorePath(L"blacklist.txt");
+#else
     PWSTR appData = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)))
         return L"";
@@ -130,10 +156,14 @@ std::wstring LearningStore::BlacklistPath() const
     dir += L"\\GenerativeIME";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\blacklist.txt";
+#endif
 }
 
 std::wstring LearningStore::BoundaryBlacklistPath() const
 {
+#ifdef GENERATIVEIME_TEST_STORE
+    return TestStorePath(L"boundary_blacklist.txt");
+#else
     PWSTR appData = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)))
         return L"";
@@ -142,6 +172,7 @@ std::wstring LearningStore::BoundaryBlacklistPath() const
     dir += L"\\GenerativeIME";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\boundary_blacklist.txt";
+#endif
 }
 
 namespace

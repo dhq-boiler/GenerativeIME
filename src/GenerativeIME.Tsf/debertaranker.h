@@ -36,7 +36,9 @@ public:
     std::vector<double> ScoreCandidates(
         const std::wstring& prevContext,
         const std::vector<std::wstring>& candidates,
-        const std::wstring& nextContext);
+        const std::wstring& nextContext,
+        std::vector<double>* maskedSpanScores = nullptr,
+        std::vector<size_t>* tokenCounts = nullptr);
 
     // Non-copyable, non-movable.
     DebertaRanker(const DebertaRanker&) = delete;

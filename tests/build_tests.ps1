@@ -1,4 +1,4 @@
-# Build + run the GenerativeIME core unit tests.
+﻿# Build + run the GenerativeIME core unit tests.
 #
 # Compiles tests/test_runner.cpp together with a curated subset of the IME's
 # source files (romajitokana.cpp + symboldictionary.cpp for now) into a
@@ -34,6 +34,7 @@ $srcs = @(
     "$src\romajitokana.cpp",
     "$src\symboldictionary.cpp",
     "$src\learningstore.cpp",
+    "$src\conversionevents.cpp",
     "$src\skkdictionary.cpp",
     "$src\mecabanalyzer.cpp",
     "$src\bunsetsu.cpp",
@@ -47,7 +48,7 @@ $mecabInc = Join-Path $BuildEnv.VcpkgRoot 'installed\x64-windows\include'
 $mecabLib = Join-Path $BuildEnv.VcpkgRoot 'installed\x64-windows\debug\lib'
 
 $compile = "`"$vcvars`" >nul && cl /nologo /EHsc /std:c++20 /utf-8 " +
-           "/MDd /D _CRT_SECURE_NO_WARNINGS /D _DEBUG " +
+           "/MDd /D _CRT_SECURE_NO_WARNINGS /D _DEBUG /D GENERATIVEIME_TEST_STORE " +
            "/I `"$mecabInc`" " +
            "/Fe:`"$out`" `"$tests\test_runner.cpp`" " +
            ($srcs | ForEach-Object { "`"$_`" " }) + " " +

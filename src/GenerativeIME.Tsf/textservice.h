@@ -2,6 +2,7 @@
 
 #include "globals.h"
 #include "bunsetsu.h"
+#include "conversionevents.h"
 #include <msctf.h>
 #include <string>
 #include <unordered_map>
@@ -25,7 +26,7 @@ enum class ImeMode
 };
 
 class CTextService
-    : public ITfTextInputProcessor
+    : public ITfTextInputProcessorEx
       , public ITfKeyEventSink
       , public ITfCompositionSink
       , public ITfDisplayAttributeProvider
@@ -42,6 +43,7 @@ public:
     // ITfTextInputProcessor
     STDMETHODIMP Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientId) override;
     STDMETHODIMP Deactivate() override;
+    STDMETHODIMP ActivateEx(ITfThreadMgr* pThreadMgr, TfClientId tfClientId, DWORD flags) override;
 
     // ITfKeyEventSink
     STDMETHODIMP OnSetFocus(BOOL fForeground) override;
@@ -83,6 +85,8 @@ public:
     HWND GetPopupOwnerHwnd() const;
 
 private:
+    conversionevents::Session m_conversionEvents;
+    void CaptureConversionEvent(const std::wstring& type, const std::wstring& method);
     ~CTextService();
 
     HRESULT InitKeyEventSink();

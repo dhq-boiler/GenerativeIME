@@ -35,6 +35,16 @@ HRESULT RegisterComServer()
     if (GetModuleFileNameW(g_hInst, modulePath, MAX_PATH) == 0)
         return HRESULT_FROM_WIN32(GetLastError());
 
+    // A dependency-free entry module is needed when the host does not search
+    // this directory for the engine's imported DLLs.
+    wchar_t* slash = wcsrchr(modulePath, L'\\');
+    if (!slash) return E_FAIL;
+    HRESULT pathResult = StringCchCopyW(slash + 1,
+        ARRAYSIZE(modulePath) - (slash + 1 - modulePath), L"GenerativeIME.Loader.dll");
+    if (FAILED(pathResult)) return pathResult;
+    if (GetFileAttributesW(modulePath) == INVALID_FILE_ATTRIBUTES)
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+
     wchar_t keyPath[128] = {0};
     if (FAILED(GuidToRegPath(c_clsidGenerativeImeTextService, keyPath, ARRAYSIZE(keyPath))))
         return E_FAIL;

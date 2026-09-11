@@ -26,6 +26,7 @@
 #include <cmath>
 #include <mutex>
 #include <optional>
+#include <limits>
 
 namespace
 {
@@ -38,6 +39,7 @@ namespace
     // (see third_party/models/deberta-v2-tiny-ja/special_tokens_map.json).
     constexpr int64_t kClsId = 1;
     constexpr int64_t kSepId = 2;
+    constexpr int64_t kMaskId = 4;
 
     std::string ToUtf8(const std::wstring& w)
     {
@@ -199,33 +201,24 @@ struct DebertaRanker::Impl
         if (hOrtDll) { ::FreeLibrary(hOrtDll); hOrtDll = nullptr; }
     }
 
-    std::vector<int> EncodePrev(const std::wstring& text) const
+    // The reference tokenizer uses Metaspace(prepend_scheme=always) on
+    // EACH independently encoded segment, including candidate and suffix.
+    std::vector<int> EncodeSegment(const std::wstring& text) const
     {
         std::vector<int> ids;
         if (text.empty()) return ids;
-        std::string u = std::string(kSpmPrefix) + ToUtf8(text);
-        const_cast<sentencepiece::SentencePieceProcessor&>(sp).Encode(u, &ids);
+        const std::string input = std::string(kSpmPrefix) + ToUtf8(text);
+        const_cast<sentencepiece::SentencePieceProcessor&>(sp).Encode(input, &ids);
         return ids;
     }
 
-    std::vector<int> EncodeNoPrefix(const std::wstring& text) const
-    {
-        std::vector<int> ids;
-        if (text.empty()) return ids;
-        const_cast<sentencepiece::SentencePieceProcessor&>(sp).Encode(ToUtf8(text), &ids);
-        return ids;
-    }
-
-    // Single-pass PLL approximation (no per-position masking): one forward
-    // pass per candidate, sum log-softmax at candidate positions. See the
-    // Python reference in scripts/pll_score_deberta.py for the rationale.
-    // Real masked PLL is more accurate but costs len(cand)-times more
-    // inference — a cost we don't need at IME latency budgets.
+    // Mask each candidate token in turn, matching score_pll in the Python
+    // reference. Unmasked reconstruction can favor a token regardless of context.
     double ScoreOne(const std::vector<int>& prevIds,
                     const std::vector<int>& candIds,
-                    const std::vector<int>& nextIds)
+                    const std::vector<int>& nextIds, double* spanScore = nullptr)
     {
-        if (candIds.empty()) return 0.0;
+        if (candIds.empty()) return std::numeric_limits<double>::quiet_NaN();
 
         std::vector<int64_t> input_ids;
         input_ids.reserve(prevIds.size() + candIds.size() + nextIds.size() + 2);
@@ -259,18 +252,43 @@ struct DebertaRanker::Impl
         }
         const char* outputNames[] = {"logits"};
 
-        auto outputs = session->Run(Ort::RunOptions{nullptr},
-                                    inputNames.data(), inputs.data(), inputs.size(),
-                                    outputNames, 1);
-        const float* logits = outputs[0].GetTensorData<float>();
-        const auto shapeOut = outputs[0].GetTensorTypeAndShapeInfo().GetShape();
-        // Expected: [batch=1, seq, vocab]
-        if (shapeOut.size() != 3) return 0.0;
-        const size_t vocab = (size_t)shapeOut[2];
-
+        if (spanScore)
+        {
+            for (size_t p = candStart; p < candEnd; ++p) input_ids[p] = kMaskId;
+            auto outputs = session->Run(Ort::RunOptions{nullptr}, inputNames.data(), inputs.data(), inputs.size(), outputNames, 1);
+            const auto dimensions = outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+            if (dimensions.size() != 3 || dimensions[0] != 1 || dimensions[1] != seqLen || dimensions[2] <= 0)
+                return std::numeric_limits<double>::quiet_NaN();
+            const size_t vocab = static_cast<size_t>(dimensions[2]);
+            const float* logits = outputs[0].GetTensorData<float>();
+            *spanScore = 0.0;
+            for (size_t p = candStart; p < candEnd; ++p)
+            {
+                const int id = candIds[p - candStart];
+                if (id < 0 || static_cast<size_t>(id) >= vocab) return std::numeric_limits<double>::quiet_NaN();
+                const float* row = logits + p * vocab;
+                const float maximum = *std::max_element(row, row + vocab);
+                double z = 0.0;
+                for (size_t v = 0; v < vocab; ++v) z += std::exp(static_cast<double>(row[v] - maximum));
+                *spanScore += row[id] - maximum - std::log(z);
+                input_ids[p] = id;
+            }
+        }
         double total = 0.0;
         for (size_t p = candStart; p < candEnd; ++p)
         {
+            const auto original = input_ids[p];
+            input_ids[p] = kMaskId;
+            auto outputs = session->Run(Ort::RunOptions{nullptr},
+                                        inputNames.data(), inputs.data(), inputs.size(),
+                                        outputNames, 1);
+            input_ids[p] = original;
+            const float* logits = outputs[0].GetTensorData<float>();
+            const auto shapeOut = outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+            if (shapeOut.size() != 3 || shapeOut[0] != 1 || shapeOut[1] != seqLen ||
+                shapeOut[2] <= original || original < 0)
+                return std::numeric_limits<double>::quiet_NaN();
+            const size_t vocab = static_cast<size_t>(shapeOut[2]);
             const float* row = logits + p * vocab;
             float maxL = row[0];
             for (size_t v = 1; v < vocab; ++v)
@@ -305,19 +323,49 @@ DebertaRanker* DebertaRanker::GetGlobal()
 std::vector<double> DebertaRanker::ScoreCandidates(
     const std::wstring& prevContext,
     const std::vector<std::wstring>& candidates,
-    const std::wstring& nextContext)
+    const std::wstring& nextContext, std::vector<double>* maskedSpanScores,
+    std::vector<size_t>* tokenCounts)
 {
+    if (maskedSpanScores) maskedSpanScores->clear();
+    if (tokenCounts) tokenCounts->clear();
     if (!IsReady() || candidates.empty()) return {};
 
-    const auto prevIds = m_impl->EncodePrev(prevContext);
-    const auto nextIds = m_impl->EncodeNoPrefix(nextContext);
-
-    std::vector<double> scores;
-    scores.reserve(candidates.size());
-    for (const auto& cand : candidates)
+    try
     {
-        const auto candIds = m_impl->EncodeNoPrefix(cand);
-        scores.push_back(m_impl->ScoreOne(prevIds, candIds, nextIds));
+        const auto prevIds = m_impl->EncodeSegment(prevContext);
+        const auto nextIds = m_impl->EncodeSegment(nextContext);
+        std::vector<std::vector<int>> encoded;
+        size_t passes = 0;
+        for (const auto& cand : candidates)
+        {
+            auto ids = m_impl->EncodeSegment(cand);
+            passes += ids.size() + (maskedSpanScores ? 1 : 0);
+            // Bound work for large dictionaries / learned sentences. No partial
+            // scoring: callers preserve the entire original order on fallback.
+            if (ids.empty() || passes > 128 || prevIds.size() + ids.size() + nextIds.size() + 2 > 256)
+                return {};
+            encoded.push_back(std::move(ids));
+        }
+        std::vector<double> spanResults;
+        std::vector<size_t> counts;
+        std::vector<double> scores;
+        scores.reserve(candidates.size());
+        for (const auto& ids : encoded)
+        {
+            double span = 0.0;
+            const double score = m_impl->ScoreOne(prevIds, ids, nextIds, maskedSpanScores ? &span : nullptr);
+            if (!std::isfinite(score)) return {};
+            scores.push_back(score);
+            spanResults.push_back(span);
+            counts.push_back(ids.size());
+        }
+        if (maskedSpanScores) *maskedSpanScores = std::move(spanResults);
+        if (tokenCounts) *tokenCounts = std::move(counts);
+        return scores;
     }
-    return scores;
+    catch (const Ort::Exception&)
+    {
+        OutputDebugStringW(L"[GenerativeIME] DeBERTa: scoring failed, keeping original order\n");
+        return {};
+    }
 }

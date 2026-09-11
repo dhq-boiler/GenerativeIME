@@ -65,6 +65,8 @@ public:
     // 開始時に吸収した「」を、Esc キャンセル時に元通り残すために使う。
     void SetCancelReplacement(const std::wstring& s) { m_cancelReplacement = s; }
 
+    void SetConversionEvent(std::string event) { m_conversionEvent = std::move(event); }
+
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
     STDMETHODIMP_(ULONG) AddRef() override;
@@ -91,6 +93,7 @@ private:
     bool m_hasFocus = false;
     size_t m_caretOffsetFromEnd = 0;
     std::wstring m_cancelReplacement;
+    std::string m_conversionEvent;
 };
 
 // Post-commit caret correction. Chromium contenteditable resets the

@@ -10,6 +10,7 @@
 #include "bunsetsu.h"
 #include "mecabanalyzer.h"
 #include "learningstore.h"
+#include "contextranking.h"
 #include "modernranking.h"
 #include "masks.h"
 #include "alphaspell.h"
@@ -49,9 +50,11 @@ static void AppendDebugLine(const wchar_t* line);
 // to the IME thread which deletes after HandleDebertaReorderDone.
 struct PendingDebertaReorderRequest
 {
+    conversionevents::Session events;
     CTextService* service;
     ITfContext* tfContext;
     std::wstring reading;
+    std::wstring learned;
     std::wstring prev;
     std::wstring next;
     std::vector<std::wstring> displayed;
@@ -83,12 +86,14 @@ struct PendingDebertaReorderRequest
 // them selectively (skipping bunsetsu the user has already touched).
 struct PendingBunsetsuDebertaReorderRequest
 {
+    conversionevents::Session events;
     CTextService* service;
     ITfContext* tfContext;
     // Snapshot of the reading of every bunsetsu at fire time. Used by the
     // handler to guard against a mid-flight Shift+←/→ resize that would
     // have shifted the target readings out from under us.
     std::vector<std::wstring> readings;
+    std::vector<std::wstring> learned;
     // For each bunsetsu i, the neighbor context used at scoring time. Only
     // kept for logging / audit; not consulted by the handler.
     std::vector<std::wstring> prevs;
@@ -308,6 +313,10 @@ STDMETHODIMP CTextService::QueryInterface(REFIID riid, void** ppvObj)
     {
         *ppvObj = static_cast<ITfTextInputProcessor*>(this);
     }
+    else if (IsEqualIID(riid, __uuidof(ITfTextInputProcessorEx)))
+    {
+        *ppvObj = static_cast<ITfTextInputProcessorEx*>(this);
+    }
     else if (IsEqualIID(riid, IID_ITfKeyEventSink))
     {
         *ppvObj = static_cast<ITfKeyEventSink*>(this);
@@ -343,6 +352,16 @@ STDMETHODIMP_(ULONG) CTextService::Release()
     LONG cr = InterlockedDecrement(&m_cRef);
     if (cr == 0) delete this;
     return cr;
+}
+
+// Modern TSF hosts can request the extended activation interface directly.
+// Both COM interfaces share the same activation and teardown path.
+STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* pThreadMgr, TfClientId tfClientId, DWORD flags)
+{
+    wchar_t message[128];
+    swprintf_s(message, L"[GenerativeIME] ActivateEx flags=0x%08X\n", static_cast<unsigned>(flags));
+    OutputDebugStringW(message);
+    return Activate(pThreadMgr, tfClientId);
 }
 
 STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientId)
@@ -436,6 +455,7 @@ STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClien
 
 STDMETHODIMP CTextService::Deactivate()
 {
+    m_conversionEvents.Abandon(L"deactivated");
     {
         wchar_t buf[128];
         swprintf_s(buf, L"[GenerativeIME] Deactivate enter this=%p msgWnd=%p\n",
@@ -904,34 +924,15 @@ void CTextService::DebertaReorder(const std::wstring& reading,
                                   const std::wstring& prev,
                                   const std::wstring& next)
 {
-    (void)reading; // reserved for future logging / learning-store integration
     if (cands.size() < 2) return;
     auto* ranker = DebertaRanker::GetGlobal();
     if (!ranker || !ranker->IsReady()) return;
-
-    const auto scores = ranker->ScoreCandidates(prev, cands, next);
-    if (scores.size() != cands.size()) return;
-
-    // Stable-sort a permutation index by -score so ties keep the caller's
-    // upstream order (MeCab priority, SKK ranking, learning-store boost, …).
-    std::vector<size_t> perm(cands.size());
-    for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
-    std::stable_sort(perm.begin(), perm.end(),
-                     [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
-
-    // Rebuild in the new order. Bail if the permutation is a no-op — avoids
-    // a needless copy for the common case where DeBERTa agrees with upstream.
-    bool changed = false;
-    for (size_t i = 0; i < perm.size(); ++i)
-    {
-        if (perm[i] != i) { changed = true; break; }
-    }
-    if (!changed) return;
-
-    std::vector<std::wstring> reordered;
-    reordered.reserve(cands.size());
-    for (size_t i : perm) reordered.push_back(std::move(cands[i]));
-    cands = std::move(reordered);
+    const auto context = contextranking::SentenceContext(prev, next);
+    std::vector<double> spanScores;
+    std::vector<size_t> tokenCounts;
+    const auto scores = ranker->ScoreCandidates(context.first, cands, context.second, &spanScores, &tokenCounts);
+    cands = contextranking::ReorderConfirmed(cands, scores, {}, spanScores, tokenCounts);
+    (void)reading;
 }
 
 void CTextService::TryConvertAsync(ITfContext* pContext)
@@ -970,6 +971,9 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
         // Fall through to the punct / symbol / SKK / MeCab paths below.
     }
 
+    const auto eventContext = contextranking::Context(m_docContext, m_recentContext);
+    m_conversionEvents.Begin(reading, eventContext.first, eventContext.second);
+
     // Punctuation pair fast path. If the composition currently shows a
     // single full/half-width punctuation char (typed via IsSymbolKey
     // earlier), Space opens a tiny 2-item candidate window so the user
@@ -995,6 +999,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             }
             m_lastReading = display;
             m_pCandWnd->SetCandidates(puncts);
+            CaptureConversionEvent(L"proposal", L"punctuation");
             POINT pt = QueryCandidateAnchorPos(pContext);
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
@@ -1071,6 +1076,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             }
             m_lastReading = display;
             m_pCandWnd->SetCandidates(variants);
+            CaptureConversionEvent(L"proposal", L"letter_variants");
             POINT pt = QueryCandidateAnchorPos(pContext);
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
@@ -1092,7 +1098,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
     // behind it so the user can Space through to alternate homophones
     // without having to blacklist the fav first. Without this, a single
     // learned pick like 「かんじ→感じ」 permanently blocks reaching
-    // 漢字/幹事/監事 for that reading. Only fav is guaranteed at 0.
+    // 漢字/幹事/監事 for that reading. Contextual reranking may demote the fav.
     if (m_pLearning && m_pCandWnd)
     {
         // AppContext scopes the fav to the current process+window so a
@@ -1159,6 +1165,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 }
                 for (auto& c : tail) addUnique(std::move(c));
             }
+            const size_t reorderable = cands.size();
             // Sensitive-reading mask variants (opt-in per-reading via
             // masks::Variants) appended at the end so a user can pick
             // ち〇ぽ / 〇んぽ / ちん〇 without leaving the composition.
@@ -1170,6 +1177,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             for (auto& lv : symbols::LetterVariants(reading)) addUnique(std::move(lv));
             m_lastReading = reading;
             m_pCandWnd->SetCandidates(cands);
+            CaptureConversionEvent(L"proposal", L"learning_skk_mecab");
             POINT pt = QueryCandidateAnchorPos(pContext);
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
@@ -1178,6 +1186,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                        L"[GenerativeIME] Whole-reading fav fast path: reading=%s fav=%s (%zu total cands)\n",
                        reading.c_str(), fav.c_str(), cands.size());
             OutputDebugStringW(logbuf);
+            StartDebertaReorderAsync(pContext, reading, cands, reorderable);
             return;
         }
     }
@@ -1234,6 +1243,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             }
             m_lastReading = reading;
             m_pCandWnd->SetCandidates(cands);
+            CaptureConversionEvent(L"proposal", L"document_vocabulary_skk");
             POINT pt = QueryCandidateAnchorPos(pContext);
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
@@ -1339,6 +1349,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
         if (m_pLearning) cands = m_pLearning->Reorder(reading, cands);
         m_lastReading = reading;
         m_pCandWnd->SetCandidates(cands);
+        CaptureConversionEvent(L"proposal", L"symbols_skk");
         POINT pt = QueryCandidateAnchorPos(pContext);
         m_pCandWnd->ShowAt(pt);
         ApplyCandidateSelection(pContext);
@@ -1444,6 +1455,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             }
             m_lastReading = reading;
             m_pCandWnd->SetCandidates(skkHits);
+            CaptureConversionEvent(L"proposal", L"skk_mecab_learning");
             POINT pt = QueryCandidateAnchorPos(pContext);
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
@@ -1496,6 +1508,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 }
                 m_lastReading = reading;
                 m_pCandWnd->SetCandidates(cands);
+                CaptureConversionEvent(L"proposal", L"kana_mask");
                 POINT pt = QueryCandidateAnchorPos(pContext);
                 m_pCandWnd->ShowAt(pt);
                 ApplyCandidateSelection(pContext);
@@ -1529,6 +1542,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 if (m_pLearning) cands = m_pLearning->Reorder(reading, cands);
                 m_lastReading = reading;
                 m_pCandWnd->SetCandidates(cands);
+                CaptureConversionEvent(L"proposal", L"alphabet_spelling");
                 POINT pt = QueryCandidateAnchorPos(pContext);
                 m_pCandWnd->ShowAt(pt);
                 ApplyCandidateSelection(pContext);
@@ -1569,6 +1583,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     // branch only fires for a MeCab single-morpheme, whole-
                     // reading input), so the whole list is reorder-eligible.
                     m_pCandWnd->SetCandidates(parts[0].candidates);
+                    CaptureConversionEvent(L"proposal", L"mecab_skk_learning");
                     if (parts[0].candidates.size() >= 2)
                     {
                         StartDebertaReorderAsync(pContext, reading,
@@ -1637,6 +1652,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
 
             m_lastReading = reading;
             m_pCandWnd->SetCandidates({combined});
+            CaptureConversionEvent(L"proposal", L"skk_greedy");
             POINT pt = QueryCandidateAnchorPos(pContext);
             m_pCandWnd->ShowAt(pt);
             ApplyCandidateSelection(pContext);
@@ -1681,10 +1697,14 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
     if (!m_hwndMsg || reorderableCount < 2 || reorderableCount > displayed.size())
         return;
 
+    const auto context = contextranking::Context(m_docContext, m_recentContext);
     unsigned seq = ++m_debertaSeq;
     auto* req = new PendingDebertaReorderRequest(this, pContext, reading,
-                                                 prev, next,
+                                                 prev.empty() ? context.first : prev,
+                                                 next.empty() ? context.second : next,
                                                  displayed, reorderableCount, seq);
+    req->events = m_conversionEvents;
+    if (m_pLearning) req->learned = m_pLearning->GetFav(reading, AppContext::Capture());
     HWND hwnd = m_hwndMsg;
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: begin (async)\n");
@@ -1700,28 +1720,18 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
             std::vector<std::wstring> prefix(req->displayed.begin(),
                                              req->displayed.begin()
                                              + static_cast<ptrdiff_t>(req->reorderableCount));
-            const auto scores = ranker->ScoreCandidates(req->prev, prefix, req->next);
-            if (scores.size() == prefix.size())
-            {
-                std::vector<size_t> perm(prefix.size());
-                for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
-                std::stable_sort(perm.begin(), perm.end(),
-                                 [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
-
-                // Skip the PostMessage payload work when the permutation is
-                // the identity — no visible change, no repaint round-trip.
-                bool changed = false;
-                for (size_t i = 0; i < perm.size(); ++i)
-                {
-                    if (perm[i] != i) { changed = true; break; }
-                }
-                if (changed)
-                {
-                    req->permutedPrefix.reserve(prefix.size());
-                    for (size_t i : perm) req->permutedPrefix.push_back(std::move(prefix[i]));
-                }
-            }
+            std::vector<double> spanScores;
+            std::vector<size_t> tokenCounts;
+            const auto scores = ranker->ScoreCandidates(req->prev, prefix, req->next, &spanScores, &tokenCounts);
+            req->events.Scores(req->reading, prefix, scores, req->learned, req->prev, req->next,
+                               scores.size() == prefix.size() ? L"computed" : L"fallback", spanScores, tokenCounts);
+            auto reordered = contextranking::ReorderConfirmed(prefix, scores, req->learned, spanScores, tokenCounts);
+            if (reordered == prefix && contextranking::Reorder(prefix, scores, req->learned) != prefix)
+                req->events.Action(L"masked_span_confirmation_veto");
+            if (reordered != prefix) req->permutedPrefix = std::move(reordered);
         }
+
+        if (!ranker || !ranker->IsReady()) req->events.Action(L"ranker_unavailable");
 
         if (!PostMessageW(hwnd, WM_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
         {
@@ -1746,6 +1756,7 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
     if (pending->seq != m_debertaSeq)
     {
         OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: stale (seq mismatch)\n");
+        pending->events.Action(L"rerank_discarded");
         delete pending;
         return;
     }
@@ -1764,32 +1775,9 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
     if (m_pCandWnd->GetSelectedIndex() != 0)
     {
         OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: user already moved, skipping\n");
+        pending->events.Action(L"rerank_discarded");
         delete pending;
         return;
-    }
-
-    // Learning-fav pin (fix 2026-09-04, reported symptom "top swaps to a
-    // weird candidate ~0.1s after conversion"): if the original top was
-    // a LearningStore fav for this reading — i.e. an explicit user pick
-    // committed here before — DeBERTa's PLL rerank must NOT demote it.
-    // The user's committed choice is a hard preference; DeBERTa is only
-    // a soft signal for candidates the user hasn't already decided on.
-    // We keep DeBERTa's ordering for [1..end] and pin the fav back to 0.
-    if (m_pLearning && !pending->displayed.empty() && !pending->permutedPrefix.empty())
-    {
-        std::wstring fav = m_pLearning->GetFav(pending->reading, AppContext::Capture());
-        if (!fav.empty() && fav == pending->displayed[0]
-            && pending->permutedPrefix[0] != fav)
-        {
-            auto it = std::find(pending->permutedPrefix.begin(),
-                                pending->permutedPrefix.end(), fav);
-            if (it != pending->permutedPrefix.end())
-            {
-                pending->permutedPrefix.erase(it);
-                pending->permutedPrefix.insert(pending->permutedPrefix.begin(), std::move(fav));
-                OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: pinned learning fav back to top\n");
-            }
-        }
     }
 
     // Splice permuted prefix + preserved tail from the request's snapshot.
@@ -1805,6 +1793,7 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: applying\n");
     m_pCandWnd->SetCandidates(reordered);
+    CaptureConversionEvent(L"reranked_proposal", L"deberta_masked_pll_plus_learning");
     if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
     delete pending;
 }
@@ -1825,7 +1814,10 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 
     unsigned seq = ++m_bunsetsuDebertaSeq;
     auto* req = new PendingBunsetsuDebertaReorderRequest(this, pContext, seq);
+    req->events = m_conversionEvents;
 
+    const auto context = contextranking::Context(m_docContext, m_recentContext);
+    const auto appContext = AppContext::Capture();
     req->readings.reserve(m_bunsetsuList.size());
     req->prevs.reserve(m_bunsetsuList.size());
     req->nexts.reserve(m_bunsetsuList.size());
@@ -1834,11 +1826,16 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
     {
         const auto& b = m_bunsetsuList[i];
         req->readings.push_back(b.reading);
-        std::wstring prev = (i > 0 && !m_bunsetsuList[i - 1].candidates.empty())
-                            ? m_bunsetsuList[i - 1].candidates.front() : std::wstring{};
-        std::wstring next = (i + 1 < m_bunsetsuList.size()
-                             && !m_bunsetsuList[i + 1].candidates.empty())
-                            ? m_bunsetsuList[i + 1].candidates.front() : std::wstring{};
+        req->learned.push_back(m_pLearning ? m_pLearning->GetFav(b.reading, appContext) : L"");
+        std::wstring prev = context.first;
+        std::wstring next;
+        for (size_t j = 0; j < i; ++j)
+            if (!m_bunsetsuList[j].candidates.empty()) prev += m_bunsetsuList[j].candidates.front();
+        for (size_t j = i + 1; j < m_bunsetsuList.size(); ++j)
+            if (!m_bunsetsuList[j].candidates.empty()) next += m_bunsetsuList[j].candidates.front();
+        next += context.second;
+        if (prev.size() > 60) prev.erase(0, prev.size() - 60);
+        if (next.size() > 40) next.resize(40);
         req->prevs.push_back(std::move(prev));
         req->nexts.push_back(std::move(next));
         req->snapshotCands.push_back(b.candidates);
@@ -1857,35 +1854,27 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
             {
                 auto& cands = req->snapshotCands[i];
                 if (cands.size() < 2) continue; // nothing to reorder
-                // Short-reading skip (fix 2026-09-04): 1-2 mora bunsetsu are
-                // almost always particles / auxiliaries (て / た / に / を /
-                // まし …). MLM PLL rerank on those adds noise — the wrong
-                // katakana homophone (マシ / ヨ / …) sometimes wins the
-                // score and, before deviation-only Record landed, that top
-                // then got learned on Enter. Guard defensively: DeBERTa
-                // only touches bunsetsu of length ≥ 3 kana.
-                if (req->readings[i].size() < 3) continue;
-                const auto scores = ranker->ScoreCandidates(req->prevs[i], cands, req->nexts[i]);
+                // Preserve short grammatical kana, but score lexical kanji alternatives.
+                if (!contextranking::ShouldRank(req->readings[i], cands))
+                {
+                    req->events.Scores(req->readings[i], cands, {}, req->learned[i], req->prevs[i], req->nexts[i], L"short_reading_skipped");
+                    continue;
+                }
+                std::vector<double> spanScores;
+                std::vector<size_t> tokenCounts;
+                const auto scores = ranker->ScoreCandidates(req->prevs[i], cands, req->nexts[i], &spanScores, &tokenCounts);
+                req->events.Scores(req->readings[i], cands, scores, req->learned[i], req->prevs[i], req->nexts[i],
+                                   scores.size() == cands.size() ? L"computed" : L"fallback", spanScores, tokenCounts);
                 if (scores.size() != cands.size()) continue;
 
-                std::vector<size_t> perm(cands.size());
-                for (size_t k = 0; k < perm.size(); ++k) perm[k] = k;
-                std::stable_sort(perm.begin(), perm.end(),
-                                 [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
-
-                bool changed = false;
-                for (size_t k = 0; k < perm.size(); ++k)
-                {
-                    if (perm[k] != k) { changed = true; break; }
-                }
-                if (!changed) continue;
-
-                std::vector<std::wstring> permuted;
-                permuted.reserve(cands.size());
-                for (size_t k : perm) permuted.push_back(cands[k]);
-                req->permutedCands[i] = std::move(permuted);
+                auto reordered = contextranking::ReorderConfirmed(cands, scores, req->learned[i], spanScores, tokenCounts);
+                if (reordered == cands && contextranking::Reorder(cands, scores, req->learned[i]) != cands)
+                    req->events.Action(L"masked_span_confirmation_veto");
+                if (reordered != cands) req->permutedCands[i] = std::move(reordered);
             }
         }
+
+        if (!ranker || !ranker->IsReady()) req->events.Action(L"ranker_unavailable");
 
         if (!PostMessageW(hwnd, WM_BUNSETSU_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
         {
@@ -1903,6 +1892,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
     if (pending->seq != m_bunsetsuDebertaSeq)
     {
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: stale (seq)\n");
+        pending->events.Action(L"rerank_discarded");
         delete pending;
         return;
     }
@@ -1919,11 +1909,11 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
     if (pending->readings.size() != m_bunsetsuList.size())
     {
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: stale (list shape)\n");
+        pending->events.Action(L"rerank_discarded");
         delete pending;
         return;
     }
 
-    AppContext ctx = AppContext::Capture();
     bool anyApplied = false;
     for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
     {
@@ -1941,29 +1931,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
         // been merged) but a size delta signals shape drift we can't apply.
         if (pending->permutedCands[i].size() != b.candidates.size()) continue;
 
-        // Learning-fav pin (fix 2026-09-04, same rationale as
-        // HandleDebertaReorderDone): if this bunsetsu's original top was
-        // a learning fav OR a MergeByLearning-installed fav, DeBERTa
-        // must not demote it. Check against the current bunsetsu top
-        // (which reflects both direct GetFav and MergeByLearning's
-        // ghost-fav override) — if that matches a stored fav and the
-        // permutation dropped it, splice it back to index 0.
-        std::vector<std::wstring> permuted = std::move(pending->permutedCands[i]);
-        if (m_pLearning && !b.candidates.empty())
-        {
-            const std::wstring& originalTop = b.candidates[0];
-            std::wstring fav = m_pLearning->GetFav(b.reading, ctx);
-            if (!fav.empty() && fav == originalTop && !permuted.empty() && permuted[0] != fav)
-            {
-                auto it = std::find(permuted.begin(), permuted.end(), fav);
-                if (it != permuted.end())
-                {
-                    permuted.erase(it);
-                    permuted.insert(permuted.begin(), fav);
-                }
-            }
-        }
-
+        auto permuted = std::move(pending->permutedCands[i]);
         b.candidates = std::move(permuted);
         b.selected = 0;
         anyApplied = true;
@@ -1971,6 +1939,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
 
     if (anyApplied)
     {
+        CaptureConversionEvent(L"reranked_proposal", L"deberta_masked_pll_plus_learning");
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: applying\n");
         if (pending->tfContext) RepaintBunsetsu(pending->tfContext);
     }
@@ -2040,6 +2009,19 @@ void CTextService::SyncFocusedBunsetsuSelection()
         b.selected = static_cast<size_t>(sel);
 }
 
+void CTextService::CaptureConversionEvent(const std::wstring& type, const std::wstring& method)
+{
+    if (!m_conversionEvents.Active() || !m_pCandWnd) return;
+    std::vector<conversionevents::Clause> clauses;
+    if (InBunsetsuMode())
+    {
+        for (const auto& b : m_bunsetsuList) clauses.push_back({b.reading, b.candidates, b.selected});
+    }
+    else clauses.push_back({m_lastReading, m_pCandWnd->GetCandidates(),
+                           static_cast<size_t>(m_pCandWnd->GetSelectedIndex())});
+    m_conversionEvents.Snapshot(type, method, clauses);
+}
+
 void CTextService::ApplyCandidateSelection(ITfContext* pContext)
 {
     if (!pContext || !m_pCandWnd) return;
@@ -2050,6 +2032,7 @@ void CTextService::ApplyCandidateSelection(ITfContext* pContext)
     if (InBunsetsuMode())
     {
         SyncFocusedBunsetsuSelection();
+        CaptureConversionEvent(L"display", L"selection_update");
         std::wstring combined = bunsetsu::JoinSelected(m_bunsetsuList);
         if (!combined.empty())
         {
@@ -2061,6 +2044,7 @@ void CTextService::ApplyCandidateSelection(ITfContext* pContext)
 
     std::wstring picked = m_pCandWnd->GetSelected();
     if (picked.empty()) return;
+    CaptureConversionEvent(L"display", L"selection_update");
     RequestEditSession(pContext, EditAction::Update, picked);
     m_compositionConverted = TRUE;
 }
@@ -2072,6 +2056,7 @@ void CTextService::ApplyCandidateSelection(ITfContext* pContext)
 // no-match simply leaves it hidden.
 void CTextService::UpdatePrediction(ITfContext* pContext)
 {
+    m_conversionEvents.Abandon(L"reading_edited");
     m_predictionActive = false;
     m_predictionReadings.clear();
     // The buffer changed, so whatever candidate list m_lastReading produced
@@ -2588,6 +2573,7 @@ void CTextService::RepaintBunsetsu(ITfContext* pContext)
     if (cur.selected < cur.candidates.size())
         m_pCandWnd->SelectIndex(static_cast<int>(cur.selected));
     m_lastReading = cur.reading;
+    CaptureConversionEvent(L"display", L"mecab_skk_learning_bunsetsu");
 
     if (pContext)
     {
@@ -2927,6 +2913,7 @@ void CTextService::TryReconvertFromSelection(ITfContext* pContext)
 
 void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
 {
+    m_conversionEvents.Action(L"boundary_change");
     if (!InBunsetsuMode() || delta == 0) return;
     if (m_focusedBunsetsu >= m_bunsetsuList.size()) return;
 
@@ -3278,6 +3265,7 @@ void CTextService::LogMisconversionAttempt()
 
 void CTextService::LogBadCandidateAttempt()
 {
+    m_conversionEvents.Action(L"candidate_reject");
     // 候補窓可視中に Ctrl+Shift+F5 を叩いた時の記録先。
     // %APPDATA%\GenerativeIME\bad_candidates.log に UTF-8 で追記する。
     // misconversions.log と分離することで、確定済のミスコンバージョン
@@ -4520,7 +4508,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             else
             {
                 m_pCandWnd->SelectNext();
-                ApplyCandidateSelection(pic);
+                { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
             }
         }
         else if (pic)
@@ -4555,7 +4543,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 else
                 {
                     m_pCandWnd->SelectNext();
-                    ApplyCandidateSelection(pic);
+                    { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
                 }
             }
             else if (pic)
@@ -4621,6 +4609,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             m_pCandWnd->Hide();
             if (pic) RequestEditSession(pic, EditAction::Update, m_lastReading);
             m_compositionConverted = TRUE;
+            m_conversionEvents.Action(L"form_change");
             m_fkeyConvertedText = m_lastReading;
             m_nonconvertCycle = 0;
             m_predictionActive = false;
@@ -4649,7 +4638,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         else
         {
             m_pCandWnd->SelectNext();
-            if (pic) ApplyCandidateSelection(pic);
+            if (pic) { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
         }
         *pfEaten = TRUE;
     }
@@ -4662,7 +4651,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         else
         {
             m_pCandWnd->SelectPrev();
-            if (pic) ApplyCandidateSelection(pic);
+            if (pic) { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
         }
         *pfEaten = TRUE;
     }
@@ -4698,7 +4687,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             // Single-bunsetsu mode: Tab cycles candidate window selection.
             if (GetKeyState(VK_SHIFT) < 0) m_pCandWnd->SelectPrev();
             else m_pCandWnd->SelectNext();
-            if (pic) ApplyCandidateSelection(pic);
+            if (pic) { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
         }
         *pfEaten = TRUE;
     }
@@ -4785,14 +4774,14 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     {
         m_pCandWnd->PageNext();
         if (m_predictionActive) NavigatePrediction(0, pic);
-        else if (pic) ApplyCandidateSelection(pic);
+        else if (pic) { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
         *pfEaten = TRUE;
     }
     else if (wParam == VK_PRIOR && m_pCandWnd && m_pCandWnd->IsVisible())
     {
         m_pCandWnd->PagePrev();
         if (m_predictionActive) NavigatePrediction(0, pic);
-        else if (pic) ApplyCandidateSelection(pic);
+        else if (pic) { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
         *pfEaten = TRUE;
     }
     else if (wParam == VK_DELETE)
@@ -4924,7 +4913,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                     {
                         m_pCandWnd->SetCandidates(cur);
                         if (m_predictionActive) NavigatePrediction(0, pic);
-                        else ApplyCandidateSelection(pic);
+                        else { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
                     }
                 }
             }
@@ -5009,6 +4998,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                     if (m_pCandWnd) m_pCandWnd->Hide();
                     if (pic) RequestEditSession(pic, EditAction::Update, text);
                     m_compositionConverted = TRUE;
+                    m_conversionEvents.Action(L"form_change");
                     m_fkeyConvertedText = text;
                     m_lastReading = src;
                     m_predictionActive = false;
@@ -5060,6 +5050,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         if (m_pCandWnd) m_pCandWnd->Hide();
         if (pic && !text.empty()) RequestEditSession(pic, EditAction::Update, text);
         m_compositionConverted = TRUE;
+        m_conversionEvents.Action(L"form_change");
         m_fkeyConvertedText = text;
         m_lastReading = hira; // learning key for the F-key form
         m_predictionActive = false; // F-key form supersedes predictions
@@ -5085,7 +5076,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         if (idx < static_cast<int>(m_pCandWnd->Count()))
         {
             m_pCandWnd->SelectIndex(idx);
-            ApplyCandidateSelection(pic);
+            { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
             if (InBunsetsuMode())
             {
                 // Phase B: mirror the VK_RETURN bunsetsu-commit path. The
@@ -5226,6 +5217,7 @@ STDMETHODIMP CTextService::OnPreservedKey(ITfContext* /*pic*/, REFGUID rguid, BO
 
 STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition)
 {
+    m_conversionEvents.Abandon(L"host_terminated");
     // Called when the OS forcibly ends the composition (focus change, mouse click, etc.).
     {
         wchar_t buf[200];
@@ -5335,7 +5327,19 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
         }
     }
 
+    if (action == EditAction::EndCommit && !m_conversionEvents.Active() &&
+        m_compositionConverted && !m_lastReading.empty())
+    {
+        const auto ctx = contextranking::Context(m_docContext, m_recentContext);
+        m_conversionEvents.Begin(m_lastReading, ctx.first, ctx.second);
+        CaptureConversionEvent(L"proposal", L"prediction_or_form_fallback");
+    }
     auto pSession = new CEditSession(this, pContext, action, effectiveText);
+    if (action == EditAction::EndCommit)
+        CaptureConversionEvent(L"final_selection", L"commit_selection");
+    if (action == EditAction::EndCommit || action == EditAction::EndCancel)
+        pSession->SetConversionEvent(m_conversionEvents.Finish(
+            action == EditAction::EndCommit ? L"commit" : L"cancel", effectiveText));
 
     // When we're in Phase B AND the action is an Update of the live
     // composition, attach the current focused-bunsetsu offset so the edit

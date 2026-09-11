@@ -113,6 +113,7 @@ CEditSession::CEditSession(CTextService* pService, ITfContext* pContext, EditAct
 
 CEditSession::~CEditSession()
 {
+    conversionevents::Session::Complete(m_conversionEvent, E_ABORT);
     if (m_pContext) m_pContext->Release();
     InterlockedDecrement(&g_cRefDll);
 }
@@ -148,8 +149,15 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec)
     {
     case EditAction::StartAndUpdate: return DoStartAndUpdate(ec);
     case EditAction::Update: return DoUpdate(ec);
-    case EditAction::EndCommit: return DoEnd(ec, false);
-    case EditAction::EndCancel: return DoEnd(ec, true);
+    case EditAction::EndCommit:
+    case EditAction::EndCancel:
+    {
+        const bool hadComposition = m_pService->GetComposition() != nullptr;
+        const HRESULT hr = DoEnd(ec, m_action == EditAction::EndCancel);
+        conversionevents::Session::Complete(m_conversionEvent, hadComposition ? hr : E_UNEXPECTED);
+        m_conversionEvent.clear();
+        return hr;
+    }
     case EditAction::InsertDirect: return DoInsertDirect(ec);
     }
     return E_UNEXPECTED;

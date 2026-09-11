@@ -260,7 +260,7 @@ namespace bunsetsu
         // skips lemma promotion and lets SKK Lookup drive candidates.
         std::vector<MecabMorpheme> MergeAdjacentBySkk(
             std::vector<MecabMorpheme> in,
-            const SkkDictionary* skk)
+            const SkkDictionary* skk, const MecabAnalyzer& analyzer)
         {
             if (!skk || !skk->IsLoaded() || in.size() < 2) return in;
             std::vector<MecabMorpheme> out;
@@ -290,10 +290,27 @@ namespace bunsetsu
                     static constexpr std::wstring_view kMergableAux[] = {
                         L"た", L"だ", L"て", L"で", L"たら", L"だら", L"たり", L"だり",
                     };
+                    // UniDic can interpret a noun's geminate prefix as a
+                    // verbal suffix and its remainder as a particle. Permit
+                    // recovery only with a direct, reading-matched noun entry.
+                    bool recoverNoun = false;
+                    if (span == 2 && in[i].pos == L"接尾辞" &&
+                        in[i].surface.ends_with(L"っ") && in[i + 1].pos == L"助詞")
+                    {
+                        const auto reading = in[i].surface + in[i + 1].surface;
+                        if (skk->HasDirectEntry(reading))
+                            for (const auto& candidate : skk->Lookup(reading))
+                            {
+                                const auto parsed = analyzer.Analyze(candidate);
+                                if (parsed.size() == 1 && parsed[0].pos == L"名詞" &&
+                                    bunsetsu::ReadsAs(candidate, reading, analyzer))
+                                { recoverNoun = true; break; }
+                            }
+                    }
                     for (size_t k = 0; k < span; ++k)
                     {
                         const auto& p = in[i + k].pos;
-                        if (p == L"助詞" || p == L"記号") return false;
+                        if ((p == L"助詞" && !recoverNoun) || p == L"記号") return false;
                         if (p == L"助動詞")
                         {
                             bool isTailAux = (k + 1 == span);
@@ -351,7 +368,7 @@ namespace bunsetsu
         std::vector<Bunsetsu> result;
         auto morphemes = analyzer.Analyze(reading);
         if (morphemes.empty()) return result;
-        morphemes = MergeAdjacentBySkk(std::move(morphemes), skk);
+        morphemes = MergeAdjacentBySkk(std::move(morphemes), skk, analyzer);
 
         for (const auto& m : morphemes)
         {
@@ -1078,7 +1095,7 @@ namespace bunsetsu
 
     // Merge adjacent bunsetsu whose concatenated reading has a LearningStore
     // fav. Longest-match wins at each anchor position; the merged bunsetsu's
-    // candidate list is (fav, ...original candidates from every merged piece,
+    // candidate list is (fav, ...bounded combinations of all merged pieces,
     // deduplicated). Preserves the ghost-fav override behavior: even if the
     // fav wasn't in any child bunsetsu's candidates, we prepend it — the
     // user's committed choice on the whole reading is authoritative.
@@ -1121,17 +1138,40 @@ namespace bunsetsu
                 Bunsetsu merged;
                 merged.reading = std::move(bestReading);
                 merged.candidates.push_back(bestFav);
+                // Every alternative must cover the entire merged reading.
+                // A union of child candidates let 「で」replace「かいぎで」.
+                // Bound the Cartesian product, but append EVERY child before
+                // publishing any alternative (including when a child is empty).
+                constexpr size_t kMaxAlternatives = 32;
+                std::vector<std::wstring> combinations = {L""};
                 for (size_t k = i; k < bestEnd; ++k)
                 {
-                    for (auto& c : parts[k].candidates)
+                    std::vector<std::wstring> options;
+                    for (const auto& c : parts[k].candidates)
                     {
-                        if (std::find(merged.candidates.begin(),
-                                      merged.candidates.end(), c)
-                            == merged.candidates.end())
-                        {
-                            merged.candidates.push_back(std::move(c));
-                        }
+                        if (!c.empty() && std::find(options.begin(), options.end(), c) == options.end())
+                            options.push_back(c);
+                        if (options.size() == kMaxAlternatives) break;
                     }
+                    if (options.empty()) options.push_back(parts[k].reading);
+                    std::vector<std::wstring> next;
+                    for (const auto& prefix : combinations)
+                    {
+                        for (const auto& suffix : options)
+                        {
+                            std::wstring candidate = prefix + suffix;
+                            if (std::find(next.begin(), next.end(), candidate) == next.end())
+                                next.push_back(std::move(candidate));
+                            if (next.size() == kMaxAlternatives) break;
+                        }
+                        if (next.size() == kMaxAlternatives) break;
+                    }
+                    combinations = std::move(next);
+                }
+                for (auto& candidate : combinations)
+                {
+                    if (!candidate.empty() && candidate != bestFav)
+                        merged.candidates.push_back(std::move(candidate));
                 }
                 merged.selected = 0;
                 out.push_back(std::move(merged));

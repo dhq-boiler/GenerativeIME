@@ -46,6 +46,11 @@ extern const wchar_t c_szInfoKeyPrefix[]   = L"CLSID\\";
 #include "../src/GenerativeIME.Tsf/romajitokana.h"
 #include "../src/GenerativeIME.Tsf/symboldictionary.h"
 #include "../src/GenerativeIME.Tsf/learningstore.h"
+#include "../src/GenerativeIME.Tsf/contextranking.h"
+#include "../src/GenerativeIME.Tsf/conversionevents.h"
+#include <limits>
+#include <fstream>
+#include <iterator>
 #include "../src/GenerativeIME.Tsf/skkdictionary.h"
 #include "../src/GenerativeIME.Tsf/mecabanalyzer.h"
 #include "../src/GenerativeIME.Tsf/bunsetsu.h"
@@ -3416,6 +3421,176 @@ TEST(toukyou_mergemecab_returns_skkhits_unchanged)
 }
 
 // ---------------------------------------------------------------------
+// Context dominates beyond the finite legacy bonus; close calls remember history.
+TEST(context_ranking_learning_is_bounded)
+{
+    const std::vector<std::wstring> c = {L"死霊", L"資料"};
+    EXPECT_EQ_W(contextranking::Reorder(c, {-2.0, -1.0}, L"死霊")[0], L"資料");
+    EXPECT_EQ_W(contextranking::Reorder(c, {-1.0, -1.125}, L"資料")[0], L"資料");
+    EXPECT_EQ_W(contextranking::Reorder(c, {-1.0, -1.25}, L"資料")[0], L"死霊");
+    EXPECT_EQ_W(contextranking::Reorder(c, {-1.0, -1.0}, L"")[0], L"死霊");
+    EXPECT_EQ_W(contextranking::Reorder(c, {-1.0, -1.125}, L"未知")[0], L"死霊");
+}
+
+TEST(context_ranking_invalid_scores_preserve_candidates)
+{
+    const std::vector<std::wstring> c = {L"資料", L"死霊"};
+    EXPECT_TRUE(contextranking::Reorder(c, {}, L"死霊") == c);
+    EXPECT_TRUE(contextranking::Reorder(c, {-1.0}, L"死霊") == c);
+    EXPECT_TRUE(contextranking::Reorder(c, {-1.0, std::numeric_limits<double>::quiet_NaN()}, L"死霊") == c);
+    EXPECT_TRUE(contextranking::Reorder(c, {-1.0, std::numeric_limits<double>::infinity()}, L"死霊") == c);
+    EXPECT_TRUE(contextranking::Reorder({}, {}, L"").empty());
+}
+
+TEST(context_ranking_document_and_fallback)
+{
+    auto c = contextranking::Context(L"会議の〔入力位置〕を確認する", L"古い話");
+    EXPECT_EQ_W(c.first, L"会議の");
+    EXPECT_EQ_W(c.second, L"を確認する");
+    c = contextranking::Context(L"", L"直前の確定");
+    EXPECT_EQ_W(c.first, L"直前の確定");
+    EXPECT_TRUE(c.second.empty());
+    c = contextranking::Context(L"〔入力位置〕後ろ", L"他の文脈");
+    EXPECT_TRUE(c.first.empty());
+    EXPECT_EQ_W(c.second, L"後ろ");
+    c = contextranking::Context(std::wstring(61, L'前') + L"〔入力位置〕" + std::wstring(41, L'後'), L"");
+    EXPECT_TRUE(c.first.size() == 60 && c.second.size() == 40);
+}
+
+
+TEST(conversion_events_escape_json)
+{
+    EXPECT_TRUE(conversionevents::Quote(L"\"\\\n\t") == "\"\\\"\\\\\\u000a\\u0009\"");
+    EXPECT_TRUE(conversionevents::Quote(L"資料").find("資料") != std::string::npos);
+    EXPECT_TRUE(conversionevents::Quote(std::wstring(1, L'\0')) == "\"\\u0000\"");
+}
+
+TEST(conversion_events_correction_and_cancel_lifecycle)
+{
+    wchar_t temp[MAX_PATH], path[MAX_PATH];
+    EXPECT_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    EXPECT_TRUE(GetTempFileNameW(temp, L"gce", 0, path) != 0);
+    conversionevents::Session session(path);
+    session.Begin(L"しりょう", L"会議の", L"を読む");
+    session.Snapshot(L"proposal", L"skk", {{L"しりょう", {L"死霊", L"資料"}, 0}});
+    session.Scores(L"しりょう", {L"死霊", L"資料"}, {-2, -1}, L"死霊", L"会議の", L"を読む", L"computed");
+    session.Snapshot(L"reranked_proposal", L"deberta_masked_pll_plus_learning", {{L"しりょう", {L"資料", L"死霊"}, 0}});
+    auto passive = session.Finish(L"commit", L"資料");
+    EXPECT_TRUE(!session.Active());
+    EXPECT_TRUE(passive.find("passive_acceptance") != std::string::npos);
+    EXPECT_TRUE(passive.find("\"last_proposal\":\"資料\"") != std::string::npos);
+    session.Begin(L"しりょう", L"墓地の", L"");
+    session.Snapshot(L"proposal", L"learning", {{L"しりょう", {L"資料", L"死霊"}, 0}});
+    session.Action(L"candidate_select");
+    session.Snapshot(L"display", L"selection_update", {{L"しりょう", {L"資料", L"死霊"}, 1}});
+    auto corrected = session.Finish(L"commit", L"死霊");
+    EXPECT_TRUE(corrected.find("explicit_edit") != std::string::npos);
+    EXPECT_TRUE(corrected.find("\"last_proposal\":\"資料\"") != std::string::npos);
+    EXPECT_TRUE(corrected.find("\"final_text\":\"死霊\"") != std::string::npos);
+    // Finish of the earlier asynchronous session must retain its own ID.
+    conversionevents::Session::Complete(passive, S_OK, path);
+    conversionevents::Session::Complete(corrected, S_OK, path);
+    EXPECT_TRUE(passive.substr(passive.find("conversion_id"), 60) != corrected.substr(corrected.find("conversion_id"), 60));
+    session.Begin(L"ほーむはいか", L"", L"");
+    session.Action(L"boundary_change");
+    auto cancelled = session.Finish(L"cancel", L"誤提案");
+    EXPECT_TRUE(cancelled.find("\"final_text\":null") != std::string::npos);
+    conversionevents::Session::Complete(cancelled, E_FAIL, path);
+    session.Begin(L"ほーむ", L"", L"");
+    session.Abandon(L"reading_edited");
+    std::ifstream input(path, std::ios::binary);
+    std::string all((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    EXPECT_TRUE(all.find("\"previous_cancelled_id\":\"{") != std::string::npos);
+    EXPECT_TRUE(all.find("\"edit_session_succeeded\":false") != std::string::npos);
+    EXPECT_TRUE(all.find("\"correction_relation\":\"unknown\"") != std::string::npos);
+    input.close();
+    // Persist only synthetic data for independent JSON parser validation.
+    std::ofstream fixture("tests/conversion-events-sample.jsonl", std::ios::binary);
+    fixture << all;
+    fixture.close();
+    DeleteFileW(path);
+}
+
+TEST(conversion_events_invalid_destination_does_not_block_session)
+{
+    conversionevents::Session session(L"?:\\invalid\\events.jsonl");
+    session.Begin(L"入力", L"", L"");
+    session.Action(L"candidate_select");
+    EXPECT_TRUE(!session.Finish(L"commit", L"入力").empty());
+    EXPECT_TRUE(!session.Active());
+}
+
+
+TEST(bunsetsu_merge_candidates_cover_whole_reading)
+{
+    LearningStore ls;
+    ls.Record(L"かいぎで", L"会議で");
+    auto merged = bunsetsu::MergeByLearning({
+        {L"かいぎ", {L"会議", L"懐疑", L"会議"}, 0},
+        {L"で", {L"で", L"デ"}, 0}}, &ls, AppContext{});
+    EXPECT_TRUE(merged.size() == 1);
+    if (merged.size() != 1) return;
+    EXPECT_EQ_W(merged[0].reading, L"かいぎで");
+    const std::vector<std::wstring> expected = {L"会議で", L"会議デ", L"懐疑で", L"懐疑デ"};
+    EXPECT_TRUE(merged[0].candidates == expected);
+}
+
+TEST(bunsetsu_merge_empty_candidates_preserve_reading)
+{
+    LearningStore ls;
+    ls.Record(L"かいぎで", L"会議で");
+    auto merged = bunsetsu::MergeByLearning({
+        {L"かいぎ", {L"会議", L"懐疑"}, 0}, {L"で", {L""}, 0}}, &ls, AppContext{});
+    EXPECT_TRUE(merged.size() == 1);
+    if (merged.size() != 1) return;
+    const std::vector<std::wstring> expected = {L"会議で", L"懐疑で"};
+    EXPECT_TRUE(merged[0].candidates == expected);
+}
+
+TEST(bunsetsu_merge_bounded_product_still_appends_last_clause)
+{
+    LearningStore ls;
+    ls.Record(L"あいう", L"学習表記");
+    std::vector<std::wstring> a, b;
+    for (int i = 0; i < 40; ++i)
+    {
+        a.push_back(L"A" + std::to_wstring(i));
+        b.push_back(L"B" + std::to_wstring(i));
+    }
+    auto merged = bunsetsu::MergeByLearning({{L"あ", a, 0}, {L"い", b, 0}, {L"う", {}, 0}}, &ls, AppContext{});
+    EXPECT_TRUE(merged.size() == 1);
+    if (merged.size() != 1) return;
+    EXPECT_TRUE(merged[0].candidates.size() <= 33 && merged[0].candidates.size() > 1);
+    EXPECT_EQ_W(merged[0].candidates[0], L"学習表記");
+    for (size_t i = 1; i < merged[0].candidates.size(); ++i)
+    {
+        const auto& c = merged[0].candidates[i];
+        EXPECT_TRUE(c.front() == L'A' && c.find(L'B') != std::wstring::npos && c.back() == L'う');
+    }
+}
+
+
+TEST(context_ranking_requires_masked_span_support)
+{
+    const std::vector<std::wstring> c = {L"会議", L"懐疑"};
+    EXPECT_TRUE(contextranking::ReorderConfirmed(c, {-9.0, -5.0}, L"", {-9.0, -22.0}, {1, 2}) == c);
+    EXPECT_EQ_W(contextranking::ReorderConfirmed(c, {-9.0, -5.0}, L"", {-10.0, -18.0}, {1, 2})[0], L"懐疑");
+    EXPECT_EQ_W(contextranking::ReorderConfirmed(c, {-9.0, -5.0}, L"", {-10.0, -9.0}, {1, 1})[0], L"懐疑");
+    EXPECT_TRUE(contextranking::ReorderConfirmed(c, {-9.0, -5.0}, L"", {}, {}) == c);
+    EXPECT_TRUE(contextranking::ReorderConfirmed(c, {-9.0, -5.0}, L"", {-10.0, -9.0}, {0, 1}) == c);
+    EXPECT_TRUE(contextranking::ReorderConfirmed(c, {-9.0, -5.0}, L"", {-10.0, -10.0}, {1, 1}) == c);
+}
+TEST(context_ranking_sentence_boundaries)
+{
+    auto c = contextranking::Context(L"昔の会議。墓地の死霊\r会議の〔入力位置〕を確認する。次の話", L"");
+    EXPECT_EQ_W(c.first, L"会議の");
+    EXPECT_EQ_W(c.second, L"を確認する。");
+    c = contextranking::Context(L"", L"前の文\r\n");
+    EXPECT_TRUE(c.first.empty());
+    c = contextranking::Context(L"", L"同じ文の続き");
+    EXPECT_EQ_W(c.first, L"同じ文の続き");
+}
+
 int main()
 {
     // UTF-8 stdout — without this the CMD code page mangles Japanese in
@@ -3431,4 +3606,194 @@ int main()
     }
     std::printf("\nTotal: %d run, %d failed\n", g_stats.run, g_stats.failed);
     return g_stats.failed == 0 ? 0 : 1;
+}
+
+TEST(property_noun_restored_from_suffix_particle)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && skk && skk->IsLoaded());
+    for (const auto* reading : {L"ぶっけん", L"にほんじこぶっけんかんしきょうかい", L"ぶっけんをかくにんする"})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, skk);
+        bool found = false;
+        std::wstring joined;
+        for (const auto& p : parts)
+        {
+            joined += p.reading;
+            if (p.reading == L"ぶっけん" && !p.candidates.empty() && p.candidates[0] == L"物件") found = true;
+        }
+        EXPECT_TRUE(found);
+        EXPECT_EQ_W(joined, reading);
+    }
+}
+TEST(short_lexical_ranking_keeps_grammatical_kana)
+{
+    EXPECT_TRUE(contextranking::ShouldRank(L"じこ", {L"自己", L"事故", L"じこ"}));
+    EXPECT_TRUE(!contextranking::ShouldRank(L"て", {L"手", L"天"}));
+    EXPECT_TRUE(!contextranking::ShouldRank(L"まし", {L"まし", L"マシ"}));
+    EXPECT_TRUE(!contextranking::ShouldRank(L"ぶっ", {L"振る", L"ぶっ"}));
+    EXPECT_TRUE(!contextranking::ShouldRank(L"", {}));
+}
+
+TEST(katakana_vocabulary_expansion_20260911)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded());
+    const std::pair<const wchar_t*, const wchar_t*> entries[] = {
+        {L"きー", L"キー"},
+        {L"しょーとかっときー", L"ショートカットキー"},
+        {L"えんたーきー", L"エンターキー"},
+        {L"すぺーすきー", L"スペースキー"},
+        {L"ばっくすぺーすきー", L"バックスペースキー"},
+        {L"でりーときー", L"デリートキー"},
+        {L"しふときー", L"シフトキー"},
+        {L"こんとろーるきー", L"コントロールキー"},
+        {L"おるときー", L"オルトキー"},
+        {L"えすけーぷきー", L"エスケープキー"},
+        {L"たぶきー", L"タブキー"},
+        {L"ふぁんくしょんきー", L"ファンクションキー"},
+        {L"かーそるきー", L"カーソルキー"},
+        {L"てんきー", L"テンキー"},
+        {L"きーこーど", L"キーコード"},
+        {L"きーばいんど", L"キーバインド"},
+        {L"きーぼーどれいあうと", L"キーボードレイアウト"},
+        {L"きーぼーどしょーとかっと", L"キーボードショートカット"},
+        {L"きーりぴーと", L"キーリピート"},
+        {L"まうすほいーる", L"マウスホイール"},
+        {L"まうすぽいんたー", L"マウスポインター"},
+        {L"すくろーるばー", L"スクロールバー"},
+        {L"たいとるばー", L"タイトルバー"},
+        {L"あどれすばー", L"アドレスバー"},
+        {L"めにゅーばー", L"メニューバー"},
+        {L"たすくばー", L"タスクバー"},
+        {L"すてーたすばー", L"ステータスバー"},
+        {L"どろっぷだうん", L"ドロップダウン"},
+        {L"こんぼぼっくす", L"コンボボックス"},
+        {L"てきすとぼっくす", L"テキストボックス"},
+        {L"てきすとえりあ", L"テキストエリア"},
+        {L"だいあろぐぼっくす", L"ダイアログボックス"},
+        {L"ぽっぷあっぷめにゅー", L"ポップアップメニュー"},
+        {L"こんてきすとめにゅー", L"コンテキストメニュー"},
+        {L"とぐるすいっち", L"トグルスイッチ"},
+        {L"ふぁいるぱす", L"ファイルパス"},
+        {L"ふぉるだーぱす", L"フォルダーパス"},
+        {L"ふぁいるえくすぷろーらー", L"ファイルエクスプローラー"},
+        {L"すくりーんれこーだー", L"スクリーンレコーダー"},
+        {L"だーくもーど", L"ダークモード"},
+        {L"らいともーど", L"ライトモード"},
+        {L"ふるすくりーん", L"フルスクリーン"},
+        {L"せかんどもにたー", L"セカンドモニター"},
+        {L"でゅあるもにたー", L"デュアルモニター"},
+        {L"うぇぶぶらうざー", L"ウェブブラウザー"},
+        {L"うぇぶあぷり", L"ウェブアプリ"},
+        {L"ですくとっぷあぷり", L"デスクトップアプリ"},
+        {L"すまほあぷり", L"スマホアプリ"},
+        {L"あぷりすとあ", L"アプリストア"},
+        {L"あぷりあいこん", L"アプリアイコン"},
+        {L"ゆーざーぷろふぁいる", L"ユーザープロファイル"},
+        {L"ゆーざーふぉるだー", L"ユーザーフォルダー"},
+        {L"ゆーざーあかうんと", L"ユーザーアカウント"},
+        {L"あかうんとめにゅー", L"アカウントメニュー"},
+        {L"ろぐいんぼたん", L"ログインボタン"},
+        {L"ろぐあうとぼたん", L"ログアウトボタン"},
+        {L"せっとあっぷうぃざーど", L"セットアップウィザード"},
+        {L"いんすとーるふぉるだー", L"インストールフォルダー"},
+        {L"あんいんすとーらー", L"アンインストーラー"},
+        {L"あっぷでーたー", L"アップデーター"},
+        {L"おーとせーぶ", L"オートセーブ"},
+        {L"おーとこんぷりーと", L"オートコンプリート"},
+        {L"おーとすくろーる", L"オートスクロール"},
+        {L"りあるたいむぷれびゅー", L"リアルタイムプレビュー"},
+        {L"らいぶぷれびゅー", L"ライブプレビュー"},
+        {L"ほっとりろーど", L"ホットリロード"},
+        {L"こーどえでぃたー", L"コードエディター"},
+        {L"てきすとえでぃたー", L"テキストエディター"},
+        {L"すたっくとれーす", L"スタックトレース"},
+        {L"こーるすたっく", L"コールスタック"},
+        {L"えらーろぐ", L"エラーログ"},
+        {L"でばっぐろぐ", L"デバッグログ"},
+        {L"たいむぞーん", L"タイムゾーン"},
+        {L"はんどらー", L"ハンドラー"},
+        {L"とーくないざー", L"トークナイザー"},
+        {L"とーくないざ", L"トークナイザ"},
+        {L"りらんかー", L"リランカー"},
+        {L"こんてきすとうぃんどう", L"コンテキストウィンドウ"},
+        {L"ちゃっとあぷり", L"チャットアプリ"},
+        {L"ちゃっとるーむ", L"チャットルーム"},
+        {L"するーぷっと", L"スループット"},
+        {L"まいくろさーびす", L"マイクロサービス"},
+        {L"こんてないめーじ", L"コンテナイメージ"},
+        {L"こんてなれじすとりー", L"コンテナレジストリー"},
+        {L"ぱっけーじまねーじゃー", L"パッケージマネージャー"},
+        {L"ぱっけーじまねじゃー", L"パッケージマネジャー"},
+        {L"ばーじょんたぐ", L"バージョンタグ"},
+        {L"ばーじょんあっぷ", L"バージョンアップ"},
+        {L"せまんてぃっくばーじょにんぐ", L"セマンティックバージョニング"},
+        {L"あくせすとーくん", L"アクセストークン"},
+        {L"りふれっしゅとーくん", L"リフレッシュトークン"},
+        {L"わんたいむぱすわーど", L"ワンタイムパスワード"},
+        {L"ぱすきー", L"パスキー"},
+        {L"ぱすわーどまねーじゃー", L"パスワードマネージャー"},
+        {L"くらうどすとれーじ", L"クラウドストレージ"},
+        {L"おぶじぇくとすとれーじ", L"オブジェクトストレージ"},
+        {L"でーたぱいぷらいん", L"データパイプライン"},
+        {L"でーたふれーむ", L"データフレーム"},
+        {L"でーたべーすさーばー", L"データベースサーバー"},
+        {L"べくとるでーたべーす", L"ベクトルデータベース"},
+        {L"にゅーらるねっとわーく", L"ニューラルネットワーク"},
+        {L"とらんすふぉーまー", L"トランスフォーマー"},
+        {L"はいぱーぱらめーたー", L"ハイパーパラメーター"},
+        {L"ちぇっくぽいんと", L"チェックポイント"},
+        {L"えんべでぃんぐ", L"エンベディング"},
+        {L"まるちもーだる", L"マルチモーダル"},
+        {L"さぶえーじぇんと", L"サブエージェント"},
+        {L"わーくつりー", L"ワークツリー"},
+        {L"さんどぼっくす", L"サンドボックス"},
+        {L"のいずきゃんせりんぐ", L"ノイズキャンセリング"},
+        {L"わいやれすいやほん", L"ワイヤレスイヤホン"},
+        {L"もばいるばってりー", L"モバイルバッテリー"},
+        {L"すまーとすぴーかー", L"スマートスピーカー"},
+        {L"すまーとりもこん", L"スマートリモコン"},
+        {L"ふーどでりばりー", L"フードデリバリー"},
+        {L"みーるきっと", L"ミールキット"},
+        {L"ぷろていんばー", L"プロテインバー"},
+        {L"えこばっぐ", L"エコバッグ"},
+        {L"まいぼとる", L"マイボトル"},
+        {L"じっぷばっぐ", L"ジップバッグ"},
+        {L"きっちんぺーぱー", L"キッチンペーパー"},
+        {L"ふりーざーばっぐ", L"フリーザーバッグ"},
+        {L"うぇっとてぃっしゅ", L"ウェットティッシュ"},
+        {L"はんどそーぷ", L"ハンドソープ"},
+        {L"ぼでぃーそーぷ", L"ボディーソープ"},
+        {L"へあおいる", L"ヘアオイル"},
+        {L"へあみるく", L"ヘアミルク"},
+        {L"りっぷくりーむ", L"リップクリーム"},
+        {L"はんどくりーむ", L"ハンドクリーム"},
+        {L"すきんけあ", L"スキンケア"},
+        {L"へあけあ", L"ヘアケア"},
+        {L"りかばりーうぇあ", L"リカバリーウェア"},
+        {L"ぱーかー", L"パーカー"},
+        {L"しょるだーばっぐ", L"ショルダーバッグ"},
+        {L"ぼでぃーばっぐ", L"ボディーバッグ"},
+        {L"とーとばっぐ", L"トートバッグ"},
+        {L"きゃりーけーす", L"キャリーケース"},
+        {L"ねっくぴろー", L"ネックピロー"},
+        {L"あいますく", L"アイマスク"},
+        {L"もばいるおーだー", L"モバイルオーダー"},
+        {L"せるふちぇっくいん", L"セルフチェックイン"},
+        {L"おんらいんちぇっくいん", L"オンラインチェックイン"},
+
+    };
+    for (const auto& [reading, word] : entries)
+    {
+        const auto candidates = skk->Lookup(reading);
+        EXPECT_TRUE(skk->HasDirectEntry(reading));
+        EXPECT_TRUE(std::find(candidates.begin(), candidates.end(), word) != candidates.end());
+    }
+    const auto key = skk->Lookup(L"きー");
+    EXPECT_TRUE(!key.empty());
+    if (!key.empty()) EXPECT_EQ_W(key.front(), L"キー");
+    EXPECT_TRUE(std::find(key.begin(), key.end(), L"χ") != key.end());
+    EXPECT_TRUE(std::find(key.begin(), key.end(), L"Χ") != key.end());
 }
