@@ -65,7 +65,23 @@ public:
     // 開始時に吸収した「」を、Esc キャンセル時に元通り残すために使う。
     void SetCancelReplacement(const std::wstring& s) { m_cancelReplacement = s; }
 
+    void SetStartRange(ITfRange* range, wchar_t closing)
+    {
+        if (m_startRange) m_startRange->Release();
+        m_startRange = range;
+        if (m_startRange) m_startRange->AddRef();
+        m_startClosing = closing;
+    }
+
     void SetConversionEvent(std::string event) { m_conversionEvent = std::move(event); }
+
+    void SetRomajiRecoveryRange(ITfRange* range, const std::wstring& expected)
+    {
+        if (m_recoveryRange) m_recoveryRange->Release();
+        m_recoveryRange = range;
+        if (m_recoveryRange) m_recoveryRange->AddRef();
+        m_recoveryText = expected;
+    }
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -94,6 +110,10 @@ private:
     size_t m_caretOffsetFromEnd = 0;
     std::wstring m_cancelReplacement;
     std::string m_conversionEvent;
+    ITfRange* m_startRange = nullptr;
+    wchar_t m_startClosing = 0;
+    ITfRange* m_recoveryRange = nullptr;
+    std::wstring m_recoveryText;
 };
 
 // Post-commit caret correction. Chromium contenteditable resets the

@@ -4,6 +4,7 @@
 #include "bunsetsu.h"
 #include "conversionevents.h"
 #include <msctf.h>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,9 @@ class CLangBarItemButton;
 class CCandidateWindow;
 class LearningStore;
 struct PendingDebertaReorderRequest;
+struct PendingContextPrediction;
+struct ContextPredictionMailbox;
+struct PendingContinuationRanking;
 
 // Active "input mode" inside the IME. Off means IME is bypassing input entirely;
 // the other four shape how m_romajiBuffer renders in the composition.
@@ -32,6 +36,7 @@ class CTextService
       , public ITfDisplayAttributeProvider
       , public ITfCompartmentEventSink
 {
+    friend struct FkeyConversionTest;
 public:
     CTextService();
 
@@ -102,6 +107,8 @@ private:
     void SyncImeStateFromCompartments();
     void SetImeOpenClose(BOOL on);
     bool ShouldEat(WPARAM wParam) const;
+    bool CanAcceptInput(ITfContext* context) const;
+    void DiscardUnattachedInput();
     // Main "convert current composition" entry point (Space key, 変換 key,
     // reconvert). Runs the SKK / MeCab / mask / acronym / Phase B pipeline
     // synchronously, then fires the async DeBERTa reranker to refine the
@@ -122,14 +129,8 @@ private:
                         const std::wstring& prev = L"",
                         const std::wstring& next = L"");
 
-    // Async version of DebertaReorder. Caller has already populated the
-    // candidate window with `displayed`; the reranker only permutes
-    // `displayed[0..reorderableCount)` and preserves the tail
-    // `displayed[reorderableCount..)` verbatim (masks / spelled-letter
-    // escape hatches stay at the bottom). On completion the msg-pump
-    // handler swaps the candidate window to (permuted-prefix + tail)
-    // provided the reading and window state still match. `prev` / `next`
-    // reserved for Phase B wiring; currently empty.
+    // Model proposals belong in the prediction popup; automatic conversion
+    // refinement accepts dictionary evidence only. Legacy names are private.
     void StartDebertaReorderAsync(ITfContext* pContext,
                                   const std::wstring& reading,
                                   const std::vector<std::wstring>& displayed,
@@ -138,32 +139,12 @@ private:
                                   const std::wstring& next = L"");
     void HandleDebertaReorderDone(PendingDebertaReorderRequest* pending);
 
-    // p8-c (2026-09-04): DeBERTa rerank across all Phase B bunsetsu in one
-    // worker thread. Passes each bunsetsu's neighbors as prev/next context
-    // so 感想 vs 乾燥-style homophone disambiguation actually sees the
-    // surrounding text — the two whole-reading / single-morpheme DeBERTa
-    // call sites don't cover Phase B where the letter-writing frustration
-    // lives. One PostMessage back on completion with permutations for
-    // every bunsetsu the user hasn't yet touched.
     void StartBunsetsuDebertaReorderAsync(ITfContext* pContext);
     void HandleBunsetsuDebertaReorderDone(
         struct PendingBunsetsuDebertaReorderRequest* pending);
 
-    // Pre-load the ONNX Runtime session + SentencePiece model on Activate
-    // so the first real user query doesn't pay the ~50-100ms cold-load
-    // (model I/O + ORT session init) on the async worker thread and
-    // needlessly race past the 50ms guard.
-    void StartDebertaWarmupAsync();
-    // Split a leading single-mora particle (は/を/へ/が/の/に/で/と/も) off the
-    // front of the composition when the tail is a recognized loanword or
-    // dictionary compound. Returns true when the split fired: the particle
-    // was committed to the doc, m_romajiBuffer / m_lastReading / composition
-    // have been rebuilt with the stem, and `reading` (the caller's local
-    // copy) has been updated so the SKK / MeCab / Phase B path that follows
-    // sees only the tail. Returns false otherwise (short buffer, no
-    // particle prefix, tail not a word, or the whole reading is a compound
-    // with its own SKK direct entry — にほんじん stays as 日本人).
-    bool TrySplitLeadingParticle(ITfContext* pContext, std::wstring& reading);
+    // A guessed particle boundary must remain editable until explicit commit.
+    bool TrySplitLeadingParticle(ITfContext* pContext, const std::wstring& reading);
     HRESULT InitMessageWindow();
     void UninitMessageWindow();
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -205,14 +186,33 @@ private:
     HRESULT RequestEditSession(ITfContext* pContext, EditAction action, const std::wstring& text,
                                size_t caretOffsetFromEnd = 0);
 
-    // 文節範囲の閉じ括弧吸収機構。
-    // 新規コンポジション開始時、caret 直後の 1 文字が「」）｝＞］〕】 等の
-    // 閉じ括弧なら doc から削除して m_absorbedCloseBracket に記憶する。
-    // 以降のコンポジション表示に自動的に付加され、確定/キャンセル時に
-    // 適切な位置へ再配置される。
-    bool TryAbsorbCloseBracket(ITfContext* pContext);
-    void ClearAbsorbedCloseBracket() { m_absorbedCloseBracket = 0; }
-    wchar_t m_absorbedCloseBracket = 0;
+    // 閉じ括弧直前の挿入アンカー。括弧をコンポジションへ取り込まない。
+    bool TryCaptureClosingBracket(ITfContext* pContext);
+    void ClearPendingBracket()
+    {
+        m_pendingClosingBracket = 0;
+        if (m_pendingBracketRange) { m_pendingBracketRange->Release(); m_pendingBracketRange = nullptr; }
+    }
+    wchar_t m_pendingClosingBracket = 0;
+    ITfRange* m_pendingBracketRange = nullptr;
+
+    void ClearPendingRomaji()
+    {
+        ClearDeferredRomajiStart();
+        if (m_pendingRomajiRange) m_pendingRomajiRange->Release();
+        m_pendingRomajiRange = nullptr;
+        m_pendingRomajiText.clear();
+    }
+    ITfRange* m_pendingRomajiRange = nullptr;
+    std::wstring m_pendingRomajiText;
+    void ClearDeferredRomajiStart()
+    {
+        m_deferredRomajiStart = false;
+        if (m_deferredRomajiContext) m_deferredRomajiContext->Release();
+        m_deferredRomajiContext = nullptr;
+    }
+    bool m_deferredRomajiStart = false;
+    ITfContext* m_deferredRomajiContext = nullptr;
 
     LONG m_cRef;
     ITfThreadMgr* m_pThreadMgr;
@@ -297,6 +297,8 @@ private:
     // to drop results whose lookup has been superseded (user typed more,
     // committed, opened a new conversion).
     unsigned m_debertaSeq = 0;
+    unsigned m_continuationSeq = 0;
+    std::shared_ptr<ContextPredictionMailbox> m_continuationMailbox;
 
     // Independent staleness counter for the Phase B bunsetsu-wide DeBERTa
     // rerank (StartBunsetsuDebertaReorderAsync). Kept separate from
@@ -350,6 +352,17 @@ private:
     // (full reading → word) in LearningStore rather than the typed prefix.
     bool m_predictionActive = false;
     std::vector<std::wstring> m_predictionReadings;
+    unsigned m_predictionSeq = 0;
+    std::shared_ptr<ContextPredictionMailbox> m_predictionMailbox;
+    ITfContext* m_predictionContext = nullptr;
+    std::wstring m_predictionBuffer;
+    std::vector<std::wstring> m_predictionWords;
+    size_t m_predictionContextCount = 0;
+    void TrackPredictionContext(ITfContext* context);
+    void StartContextPrediction();
+    void HandleContextPrediction(PendingContextPrediction* pending);
+    void StartContinuationRanking(size_t reorderableCount = SIZE_MAX);
+    void HandleContinuationRanking(PendingContinuationRanking* pending);
     // Refresh (or dismiss) the prediction popup from the current romaji
     // buffer. Called after every buffer-mutating keystroke; also clears
     // m_lastReading because whatever candidate list that reading produced

@@ -93,7 +93,11 @@ $section = @(
     ';; ---- REVIEW 裁定済み追加分 (judge_review_ollama.ps1 = gemma4:12b 下読み',
     ';;      + 人手スポットチェック)。組み立ては assemble_conjugations_dict.ps1 ----'
 )
-$header + $autoLines + $section + $addLines | Set-Content $destF -Encoding UTF8
+# Keep the reviewed candidate-only trial through future regeneration. Each
+# trial line preserves the pre-trial ordering and appends missing spellings.
+$trialFile = Join-Path $here 'out\conj_candidate_trial.utf8'
+$trialLines = if (Test-Path $trialFile) { @(Get-Content $trialFile -Encoding UTF8) } else { @() }
+$header + $autoLines + $section + $addLines + $trialLines | Set-Content $destF -Encoding UTF8
 
 Write-Host ("auto={0} judgedADD used={1} blocked={2} stale-dropped={3} pending-rejudge={4}" -f `
     $autoLines.Count, $addUsed, $addBlocked, $stale, $pending)

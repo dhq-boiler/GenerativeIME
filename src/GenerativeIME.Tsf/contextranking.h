@@ -13,6 +13,48 @@ namespace contextranking
 // This provisional log-score bonus is bounded: context can always beat it.
 inline constexpr double kLegacyLearningBonus = 0.25;
 
+// Prefer Japanese loanword spellings over Latin alternatives. Only exchange
+// katakana/Latin slots: kanji, hiragana, symbols and their positions survive.
+inline std::vector<std::wstring> PreferKatakana(const std::vector<std::wstring>& candidates)
+{
+    auto isKatakana = [](const std::wstring& word) {
+        bool hasLetter = false;
+        for (wchar_t ch : word)
+        {
+            if ((ch >= 0x30a1 && ch <= 0x30fa) || (ch >= 0xff66 && ch <= 0xff9d && ch != 0xff70))
+                hasLetter = true;
+            else if (ch != 0x30fc && ch != 0x30fb && ch != 0xff70 && ch != 0xff9e && ch != 0xff9f)
+                return false;
+        }
+        return hasLetter;
+    };
+    auto isLatin = [](const std::wstring& word) {
+        bool hasLetter = false;
+        for (wchar_t ch : word)
+        {
+            if ((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+                (ch >= 0xff21 && ch <= 0xff3a) || (ch >= 0xff41 && ch <= 0xff5a))
+                hasLetter = true;
+            else if (!((ch >= L'0' && ch <= L'9') || (ch >= 0xff10 && ch <= 0xff19) ||
+                       ch == L' ' || ch == L'-' || ch == L'\'' || ch == L'.'))
+                return false;
+        }
+        return hasLetter;
+    };
+    std::vector<size_t> slots;
+    std::vector<std::wstring> words;
+    for (size_t i = 0; i < candidates.size(); ++i)
+        if (isKatakana(candidates[i]) || isLatin(candidates[i]))
+        {
+            slots.push_back(i);
+            words.push_back(candidates[i]);
+        }
+    std::stable_partition(words.begin(), words.end(), isKatakana);
+    auto result = candidates;
+    for (size_t i = 0; i < slots.size(); ++i) result[slots[i]] = std::move(words[i]);
+    return result;
+}
+
 inline std::vector<std::wstring> Reorder(
     const std::vector<std::wstring>& candidates, std::vector<double> scores,
     const std::wstring& learned)
@@ -49,9 +91,46 @@ inline std::vector<std::wstring> ReorderConfirmed(
     const double headBonus = candidates[0] == learned ? kLegacyLearningBonus : 0.0;
     const double winnerBonus = candidates[winner] == learned ? kLegacyLearningBonus : 0.0;
     const bool sumSupports = spanScores[winner] + winnerBonus > spanScores[0] + headBonus;
+    const auto hasJapanese = [](const std::wstring& word) {
+        return std::any_of(word.begin(), word.end(), [](wchar_t c) {
+            return (c >= 0x3041 && c <= 0x30ff) || (c >= 0x4e00 && c <= 0x9fff) ||
+                   (c >= 0xff66 && c <= 0xff9f);
+        });
+    };
+    const bool latinWinner = std::any_of(candidates[winner].begin(), candidates[winner].end(), [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+               (c >= 0xff21 && c <= 0xff3a) || (c >= 0xff41 && c <= 0xff5a);
+    }) && !hasJapanese(candidates[winner]);
+    // The Japanese MLM's Latin token prior is not evidence that the user wants
+    // a chemical symbol or translation. Explicitly selected Latin heads survive.
+    if (hasJapanese(candidates[0]) && latinWinner) return candidates;
+    const bool kanaWinner = std::all_of(candidates[winner].begin(), candidates[winner].end(), [](wchar_t c) {
+        return c >= 0x3041 && c <= 0x309f;
+    });
+    const bool kanjiHead = std::any_of(candidates[0].begin(), candidates[0].end(), [](wchar_t c) {
+        return c >= 0x4e00 && c <= 0x9fff;
+    });
+    // Kana fallback splits into easy syllables; its mean alone can defeat a
+    // correct lexical token even while the full masked spelling is less likely.
+    if (kanjiHead && kanaWinner && !sumSupports) return candidates;
     const bool meanSupports = spanScores[winner] / tokenCounts[winner] + winnerBonus >
                               spanScores[0] / tokenCounts[0] + headBonus;
     return sumSupports || meanSupports ? ranked : candidates;
+}
+
+// Model scores reorder only the measured prefix. The final spelling preference
+// also applies to unscored candidates so bounded inference cannot undo it.
+inline std::vector<std::wstring> ReorderScoredPrefix(
+    const std::vector<std::wstring>& candidates, const std::vector<double>& scores,
+    const std::wstring& learned, const std::vector<double>& spanScores,
+    const std::vector<size_t>& tokenCounts, bool requireConfirmation = true)
+{
+    if (scores.size() < 2 || scores.size() > candidates.size()) return PreferKatakana(candidates);
+    const std::vector<std::wstring> prefix(candidates.begin(), candidates.begin() + scores.size());
+    auto result = requireConfirmation ? ReorderConfirmed(prefix, scores, learned, spanScores, tokenCounts)
+                                      : Reorder(prefix, scores, learned);
+    result.insert(result.end(), candidates.begin() + scores.size(), candidates.end());
+    return PreferKatakana(result);
 }
 
 // Short grammatical kana remain untouched. Two-kana lexical alternatives

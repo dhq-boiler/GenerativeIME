@@ -1,4 +1,4 @@
-<UserControl x:Class="GenerativeIME.Installer.Views.Pages.ModeSelectPage"
+﻿<UserControl x:Class="GenerativeIME.Installer.Views.Pages.ModeSelectPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              FontFamily="{StaticResource UiFont}">
@@ -18,12 +18,12 @@
                 <StackPanel>
                     <TextBlock FontWeight="Bold" FontSize="14" Text="安全にアップデート  (推奨)" />
                     <TextBlock Style="{StaticResource SubtitleText}" Margin="0,6,0,0"
-                               Text="実行中のアプリは終了させません。DLL がロック中の場合は、そのアプリ名を表示してインストールを中止します。" />
+                               Text="実行中のアプリは終了させません。使用中の旧版を保持したまま、新しい版を配置します。" />
                     <TextBlock Style="{StaticResource SubtitleText}" Margin="0,4,0,0"
                                Text="他のアプリの作業を止めたくない場合はこちら。" />
                     <TextBlock FontWeight="Bold" FontSize="13" Margin="0,8,0,0"
                                Foreground="{StaticResource Danger}"
-                               Text="⚠ 再起動が必要になります" />
+                               Text="新版は各アプリの次回起動時に有効になります" />
                 </StackPanel>
             </RadioButton>
 
@@ -32,10 +32,10 @@
                 <StackPanel>
                     <TextBlock FontWeight="Bold" FontSize="14" Text="強引にアップデート  (再起動なし)" />
                     <TextBlock Style="{StaticResource SubtitleText}" Margin="0,6,0,0"
-                               Text="DictManager と ctfmon を強制終了してから DLL を差し替えます。再起動不要でアップデートが完了します。" />
+                               Text="IMEを使用中のアプリと入力サービスを強制終了してから更新します。" />
                     <TextBlock Style="{StaticResource SubtitleText}" Margin="0,4,0,0"
                                Foreground="{StaticResource Danger}"
-                               Text="⚠ DictManager の未保存作業は失われます。他のアプリの IME 状態も一瞬リセットされます。" />
+                               Text="⚠ 対象アプリの未保存作業が失われます。先に作業を保存してください。" />
                     <TextBlock Style="{StaticResource SubtitleText}" Margin="0,4,0,0"
                                Foreground="{StaticResource Danger}"
                                Text="⚠ 本製品で日本語変換をしたアプリはプロセス終了の影響を受ける事があります。作業中のウィンドウがない場合に選択してください。" />

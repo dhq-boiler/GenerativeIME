@@ -1,3 +1,5 @@
+#include "../src/GenerativeIME.Tsf/bracketedit.h"
+#include "../src/GenerativeIME.Tsf/romajirecovery.h"
 // Core-logic unit tests for GenerativeIME. Compiled as a standalone EXE so
 // we can run the IME's pure / mostly-pure modules without going through
 // regsvr32 + re-login + a host process. TSF integration (composition /
@@ -8,6 +10,7 @@
 // listed directly so we get one EXE without touching the IME's vcxproj.
 
 #include <cstdio>
+#include <clocale>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -47,9 +50,14 @@ extern const wchar_t c_szInfoKeyPrefix[]   = L"CLSID\\";
 #include "../src/GenerativeIME.Tsf/symboldictionary.h"
 #include "../src/GenerativeIME.Tsf/learningstore.h"
 #include "../src/GenerativeIME.Tsf/contextranking.h"
+#include "../src/GenerativeIME.Tsf/contextprediction.h"
+#include "../src/GenerativeIME.Tsf/dictionarycontext.h"
 #include "../src/GenerativeIME.Tsf/conversionevents.h"
 #include <limits>
 #include <fstream>
+#include <filesystem>
+#include <set>
+#include <chrono>
 #include <iterator>
 #include "../src/GenerativeIME.Tsf/skkdictionary.h"
 #include "../src/GenerativeIME.Tsf/mecabanalyzer.h"
@@ -582,18 +590,19 @@ TEST(learning_reorder_preserves_non_fav_order)
     }
 }
 
-// 2026-07-02: per-context learning. Same reading in two different apps
-// should learn independently — a 感じ pick in a chat window doesn't
-// override 漢字 in a code editor.
-TEST(learning_ctx_scoped_isolated_between_procs)
+// 2026-10-01 explicit policy change: all learning is shared. This replaces
+// the former app-isolation contract, rather than weakening a regression.
+TEST(learning_latest_pick_shared_between_procs)
 {
     LearningStore ls;
     AppContext ctxCode;   ctxCode.procName = L"Code.exe"; ctxCode.windowClass = L"Chrome_WidgetWin_1"; ctxCode.titleNorm = L"main.ts";
     AppContext ctxChat;   ctxChat.procName = L"Slack.exe"; ctxChat.windowClass = L"Chrome_WidgetWin_1"; ctxChat.titleNorm = L"#general";
     ls.Record(L"k_test", L"漢字", ctxCode);
     ls.Record(L"k_test", L"感じ", ctxChat);
-    EXPECT_EQ_W(ls.GetFav(L"k_test", ctxCode), L"漢字");
+    EXPECT_EQ_W(ls.GetFav(L"k_test", ctxCode), L"感じ");
     EXPECT_EQ_W(ls.GetFav(L"k_test", ctxChat), L"感じ");
+    EXPECT_EQ_W(ls.GetFav(L"k_test"), L"感じ");
+    EXPECT_EQ_W(ls.Reorder(L"k_test", {L"漢字", L"感じ"})[0], L"感じ");
 }
 
 // Cascade: exact ctx wins over broader. Since 2026-07-02 a scoped Record
@@ -644,10 +653,8 @@ TEST(learning_ctx_cascade_partial_match)
     EXPECT_EQ_W(ls.GetFav(L"p_test", otherProc), L"pc_pick");
 }
 
-// The specific-scope commit still overrides the cascade seed. This is
-// what makes ctx-scoped learning actually useful: if app B later
-// commits its own choice, it beats whatever app A leaked to global.
-TEST(learning_ctx_specific_beats_cascade_seed)
+// Old exact app/window records must not override a newer global choice.
+TEST(learning_old_app_pick_never_overrides_new_shared_pick)
 {
     LearningStore ls;
     AppContext ctxA; ctxA.procName = L"appA.exe"; ctxA.windowClass = L"AC"; ctxA.titleNorm = L"AT";
@@ -655,11 +662,13 @@ TEST(learning_ctx_specific_beats_cascade_seed)
     ls.Record(L"s_test", L"a_pick", ctxA);
     // Now ctxB inherits a_pick via the global seed.
     EXPECT_EQ_W(ls.GetFav(L"s_test", ctxB), L"a_pick");
-    // But once ctxB commits its own choice, cascade in ctxB returns b_pick,
-    // and ctxA's own commit is unchanged.
+    // Once B commits, all apps receive B's choice under the new policy.
     ls.Record(L"s_test", L"b_pick", ctxB);
     EXPECT_EQ_W(ls.GetFav(L"s_test", ctxB), L"b_pick");
-    EXPECT_EQ_W(ls.GetFav(L"s_test", ctxA), L"a_pick");
+    EXPECT_EQ_W(ls.GetFav(L"s_test", ctxA), L"b_pick");
+    ls.Record(L"s_test", L"global_pick");
+    EXPECT_EQ_W(ls.GetFav(L"s_test", ctxA), L"global_pick");
+    EXPECT_EQ_W(ls.GetFav(L"s_test", ctxB), L"global_pick");
 }
 
 // Legacy 2-arg Record/GetFav still work — they're forwarding overloads
@@ -873,6 +882,63 @@ TEST(skk_loaded)
     // Sanity: SKK-JISYO.L is ~300k okuri-nashi entries. If the loaded
     // count is suspiciously small the dict file likely got truncated.
     EXPECT_TRUE(skk->EntryCount() > 10000);
+}
+
+TEST(coverage_all_target_character_readings_reach_dictionary_candidates)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded());
+    std::ifstream fixture(std::filesystem::path(__FILE__).parent_path().parent_path() / "corpus/coverage/characters.tsv");
+    EXPECT_TRUE(fixture.is_open());
+    auto utf8 = [](const std::string& s) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        std::wstring result(n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), result.data(), n);
+        return result;
+    };
+    std::string line;
+    std::getline(fixture, line);
+    std::set<std::wstring> characters;
+    size_t checked = 0, missing = 0;
+    while (std::getline(fixture, line))
+    {
+        const auto first = line.find('\t'), second = line.find('\t', first + 1);
+        EXPECT_TRUE(first != std::string::npos && second != std::string::npos);
+        if (second == std::string::npos) continue;
+        characters.insert(utf8(line.substr(0, first)));
+        const auto reading = utf8(line.substr(first + 1, second - first - 1));
+        const auto word = utf8(line.substr(second + 1));
+        const auto candidates = skk->Lookup(reading);
+        if (std::find(candidates.begin(), candidates.end(), word) == candidates.end()) ++missing;
+        ++checked;
+    }
+    std::printf("  coverage: %zu characters, %zu readings, %zu missing\n", characters.size(), checked, missing);
+    EXPECT_TRUE(characters.size() == 6359);
+    EXPECT_TRUE(checked >= 18571);
+    EXPECT_TRUE(missing == 0);
+}
+
+TEST(coverage_rare_words_and_irregular_inflections_are_selectable)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    const std::pair<std::wstring, std::wstring> cases[] = {
+        {L"そご", L"齟齬"}, {L"ひんしゅく", L"顰蹙"}, {L"ちゅうちょ", L"躊躇"},
+        {L"むさぼり", L"貪り"}, {L"むさぼった", L"貪った"},
+        {L"のみ", L"飲み"}, {L"たべたら", L"食べたら"},
+        {L"よさそう", L"良さそう"}, {L"なさそう", L"無さそう"},
+        {L"なさり", L"為さり"}, {L"あいさない", L"愛さない"},
+        {L"あいせる", L"愛せる"}, {L"きません", L"来ません"},
+        {L"こなくて", L"来なくて"}, {L"たずぬる", L"尋ぬる"}
+    };
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& [reading, word] : cases)
+    {
+        const auto candidates = skk->Lookup(reading);
+        EXPECT_TRUE(std::find(candidates.begin(), candidates.end(), word) != candidates.end());
+        EXPECT_TRUE(skk->IsSupplementalCandidate(reading, word));
+    }
+    std::printf("  coverage lookups: %lld us for %zu readings\n",
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count(), std::size(cases));
 }
 
 TEST(skk_lookup_homophones)
@@ -3591,11 +3657,450 @@ TEST(context_ranking_sentence_boundaries)
     EXPECT_EQ_W(c.first, L"同じ文の続き");
 }
 
-int main()
+// EQ: complete phrase reads, idioms, punctuation and independent known examples.
+TEST(skk_proverbs_and_idioms_have_whole_reading_candidates)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded());
+    const std::pair<const wchar_t*, const wchar_t*> cases[] = {
+        {L"いぬもあるけばぼうにあたる", L"犬も歩けば棒に当たる"},
+        {L"さるもきからおちる", L"猿も木から落ちる"},
+        {L"ねこにこばん", L"猫に小判"},
+        {L"いしのうえにもさんねん", L"石の上にも三年"},
+        {L"いそがばまわれ", L"急がば回れ"},
+        {L"せんりのみちもいっぽから", L"千里の道も一歩から"},
+        {L"のうあるたかはつめをかくす", L"能ある鷹は爪を隠す"},
+        {L"いのなかのかわずたいかいをしらず", L"井の中の蛙、大海を知らず"},
+        {L"あぶらをうる", L"油を売る"},
+        {L"あしをあらう", L"足を洗う"},
+        {L"めからうろこ", L"目から鱗"},
+        {L"はなをもたせる", L"花を持たせる"},
+        {L"やけいしにみず", L"焼け石に水"},
+    };
+    for (const auto& [reading, expected] : cases) {
+        auto words = skk->Lookup(reading);
+        EXPECT_TRUE(skk->HasDirectEntry(reading));
+        EXPECT_TRUE(std::find(words.begin(), words.end(), expected) != words.end());
+    }
+    // A normal homophone remains available; phrases must not replace nouns.
+    auto words = skk->Lookup(L"あぶら");
+    EXPECT_TRUE(std::find(words.begin(), words.end(), L"油") != words.end());
+}
+
+TEST(katakana_before_latin_preserves_other_candidates)
+{
+    const std::vector<std::wstring> input = {L"Computer", L"計算機", L"computer", L"コンピューター", L"💻", L"COMPUTER", L"ｺﾝﾋﾟｭｰﾀｰ"};
+    const std::vector<std::wstring> expected = {L"コンピューター", L"計算機", L"ｺﾝﾋﾟｭｰﾀｰ", L"Computer", L"💻", L"computer", L"COMPUTER"};
+    const auto result = contextranking::PreferKatakana(input);
+    EXPECT_TRUE(result == expected);
+    EXPECT_TRUE(contextranking::PreferKatakana(result) == result);
+    EXPECT_TRUE(contextranking::PreferKatakana({}).empty());
+    const std::vector<std::wstring> unchanged = {L"Computer", L"計算機", L"ー", L"ｰ", L"123", L""};
+    EXPECT_TRUE(contextranking::PreferKatakana(unchanged) == unchanged);
+    EXPECT_EQ_W(contextranking::PreferKatakana({L"Ｃｏｍｐｕｔｅｒ", L"コンピューター"})[0], L"コンピューター");
+    EXPECT_EQ_W(contextranking::PreferKatakana({L"Ice cream", L"アイス・クリーム"})[0], L"アイス・クリーム");
+}
+
+TEST(katakana_before_latin_survives_model_learning_and_fallback)
+{
+    for (const auto& pair : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"コンピューター", L"Computer"}, {L"ソフトウェア", L"software"},
+        {L"インターネット", L"Internet"}, {L"アイスクリーム", L"ice cream"}})
+    {
+        const std::vector<std::wstring> c = {pair.first, pair.second};
+        EXPECT_EQ_W(contextranking::ReorderScoredPrefix(c, {-20, -1}, pair.second, {-20, -1}, {1, 1})[0], pair.first);
+        EXPECT_TRUE(contextranking::ReorderScoredPrefix({pair.second, pair.first}, {}, pair.second, {}, {}) == c);
+        EXPECT_TRUE(contextranking::ReorderScoredPrefix({pair.second, pair.first}, {-1}, pair.second, {-1}, {1}) == c);
+    }
+    const std::vector<std::wstring> c = {L"Computer", L"computer", L"コンピューター"};
+    EXPECT_EQ_W(contextranking::ReorderScoredPrefix(c, {-1, -2}, L"Computer", {-1, -2}, {1, 1})[0], L"コンピューター");
+}
+
+TEST(skk_phrase_companion_all_pairs_survive_native_loader)
+{
+    wchar_t exe[MAX_PATH]{};
+    EXPECT_TRUE(GetModuleFileNameW(nullptr, exe, MAX_PATH) != 0);
+    std::wstring path = exe;
+    path.resize(path.find_last_of(L"\\/") + 1);
+    std::ifstream file(path + L"SKK-JISYO.phrases.utf8", std::ios::binary);
+    EXPECT_TRUE(file.is_open());
+    auto wide = [](const std::string& text) {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+        std::wstring out(n, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), out.data(), n);
+        return out;
+    };
+    size_t count = 0;
+    std::string line;
+    auto* skk = SkkDictionary::GetGlobal();
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ';') continue;
+        auto split = line.find(" /");
+        EXPECT_TRUE(split != std::string::npos);
+        if (split == std::string::npos) continue;
+        auto reading = wide(line.substr(0, split));
+        auto words = skk->Lookup(reading);
+        EXPECT_TRUE(skk->HasDirectEntry(reading));
+        size_t start = split + 2;
+        while (start < line.size()) {
+            auto end = line.find('/', start);
+            EXPECT_TRUE(end != std::string::npos);
+            if (end == std::string::npos) break;
+            auto expected = wide(line.substr(start, end - start));
+            EXPECT_TRUE(!expected.empty());
+            EXPECT_TRUE(std::find(words.begin(), words.end(), expected) != words.end());
+            ++count;
+            start = end + 1;
+        }
+    }
+    EXPECT_TRUE(count >= 3000);
+    std::printf("  phrase pairs loaded: %zu\n", count);
+}
+TEST(skk_legal_terms_are_selectable_without_losing_homophones)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    auto* mecab = MecabAnalyzer::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded());
+    EXPECT_TRUE(mecab && mecab->IsReady());
+    const std::pair<const wchar_t*, const wchar_t*> cases[] = {
+        {L"きはんりょく", L"既判力"},
+        {L"かし", L"瑕疵"},
+        {L"さいけんじょうと", L"債権譲渡"},
+        {L"しんぎそく", L"信義則"},
+        {L"さいむめいぎ", L"債務名義"},
+        {L"けいじそしょうほう", L"刑事訴訟法"},
+        {L"ぎょうせいじけんそしょうほう", L"行政事件訴訟法"},
+        {L"かしつそうさい", L"過失相殺"},
+        {L"さいけんさしおさえめいれいもうしたてしょ", L"債権差押命令申立書"},
+        {L"かりしっこうせんげんつきしはらいとくそく", L"仮執行宣言付支払督促"},
+        {L"けいやくふてきごうせきにん", L"契約不適合責任"},
+        {L"いさんぶんかつちょうてい", L"遺産分割調停"},
+    };
+    for (const auto& [reading, expected] : cases) {
+        auto b = bunsetsu::MakeBunsetsuFromReading(reading, mecab, skk);
+        EXPECT_TRUE(std::find(b.candidates.begin(), b.candidates.end(), expected) != b.candidates.end());
+    }
+    auto words = skk->Lookup(L"かし");
+    EXPECT_TRUE(std::find(words.begin(), words.end(), L"菓子") != words.end());
+    EXPECT_TRUE(std::find(words.begin(), words.end(), L"歌詞") != words.end());
+}
+
+TEST(skk_legal_companion_all_pairs_survive_native_loader)
+{
+    wchar_t exe[MAX_PATH]{};
+    EXPECT_TRUE(GetModuleFileNameW(nullptr, exe, MAX_PATH) != 0);
+    std::wstring path = exe;
+    path.resize(path.find_last_of(L"\\/") + 1);
+    std::ifstream file(path + L"SKK-JISYO.legal.utf8", std::ios::binary);
+    EXPECT_TRUE(file.is_open());
+    auto wide = [](const std::string& text) {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+        std::wstring out(n, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), out.data(), n);
+        return out;
+    };
+    size_t count = 0;
+    std::string line;
+    auto* skk = SkkDictionary::GetGlobal();
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ';') continue;
+        auto split = line.find(" /");
+        EXPECT_TRUE(split != std::string::npos);
+        if (split == std::string::npos) continue;
+        auto reading = wide(line.substr(0, split));
+        auto words = skk->Lookup(reading);
+        EXPECT_TRUE(skk->HasDirectEntry(reading));
+        size_t start = split + 2;
+        while (start < line.size()) {
+            auto end = line.find('/', start);
+            EXPECT_TRUE(end != std::string::npos);
+            if (end == std::string::npos) break;
+            auto expected = wide(line.substr(start, end - start));
+            EXPECT_TRUE(!expected.empty());
+            EXPECT_TRUE(std::find(words.begin(), words.end(), expected) != words.end());
+            ++count;
+            start = end + 1;
+        }
+    }
+    EXPECT_TRUE(count >= 1059);
+    std::printf("  legal pairs loaded: %zu\n", count);
+}
+
+TEST(function_words_keep_kana_and_kanji_alternates)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && skk && skk->IsLoaded());
+    if (!m || !m->IsReady() || !skk || !skk->IsLoaded()) return;
+    for (const auto& reading : {L"この", L"その", L"あの", L"どの",
+                               L"こんな", L"そんな", L"あんな", L"どんな", L"また", L"いわゆる"})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, skk);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), reading);
+        const auto original = skk->Lookup(reading);
+        const auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, original, skk);
+        EXPECT_TRUE(!merged.empty());
+        if (!merged.empty()) EXPECT_EQ_W(merged.front(), reading);
+        for (const auto& candidate : original)
+        {
+            EXPECT_TRUE(std::find(merged.begin(), merged.end(), candidate) != merged.end());
+            bool found = false;
+            for (const auto& part : parts)
+                found |= std::find(part.candidates.begin(), part.candidates.end(), candidate) != part.candidates.end();
+            EXPECT_TRUE(found);
+        }
+    }
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"そのてまえ", *m, skk)), L"その手前");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"あんなに", *m, skk)), L"あんなに");
+    const auto phrase = bunsetsu::MergeMecabVerbForms(L"そのひとがたべる", *m, {}, skk);
+    EXPECT_TRUE(!phrase.empty());
+    if (!phrase.empty()) EXPECT_EQ_W(phrase.front(), L"その人が食べる");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"おおきな", *m, skk)), L"大きな");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"しずか", *m, skk)), L"静か");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"ほん", *m, skk)), L"本");
+}
+
+TEST(short_verb_auxiliaries_keep_their_grammatical_identity)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && skk && skk->IsLoaded());
+    if (!m || !m->IsReady() || !skk || !skk->IsLoaded()) return;
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"したたびに", *m, skk)), L"した度に");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"したひと", *m, skk)), L"した人");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"かったひと", *m, skk)), L"買った人");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"しんだ", *m, skk)), L"死んだ");
+    EXPECT_TRUE(bunsetsu::SplitMecab(L"", *m, skk).empty());
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"その", *m, nullptr)), L"その");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"したたびに", *m, nullptr)), L"した度に");
+}
+
+TEST(misconversion_eq_trial_miru_keeps_kana_and_lexical_miru_keeps_kanji)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"きいてみる", L"聞いてみる"}, {L"にきいてみた", L"に聞いてみた"},
+        {L"たべてみたい", L"食べてみたい"}, {L"あそんでみる", L"遊んでみる"},
+        {L"みてみる", L"見てみる"}})
+    {
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+        auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, {}, d);
+        EXPECT_TRUE(!merged.empty());
+        if (!merged.empty()) EXPECT_EQ_W(merged.front(), expected);
+        auto resized = bunsetsu::MakeBunsetsuFromReading(reading, m, d);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), expected) != resized.candidates.end());
+    }
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"みる", *m, d)), L"見る");
+    EXPECT_TRUE(!bunsetsu::LooksSuspect(L"にきいてみた", *m));
+    EXPECT_TRUE(bunsetsu::LooksSuspect(L"えくすくらめーしょんまーく", *m));
+    auto lexical = bunsetsu::MakeBunsetsuFromReading(L"みた", m, d);
+    EXPECT_TRUE(std::find(lexical.candidates.begin(), lexical.candidates.end(), L"見た") != lexical.candidates.end());
+    auto trial = bunsetsu::SplitMecab(L"きいてみる", *m, d);
+    EXPECT_TRUE(std::find(trial.back().candidates.begin(), trial.back().candidates.end(), L"見る") != trial.back().candidates.end());
+}
+
+TEST(misconversion_preparatory_and_desiderative_expressions_keep_kana)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"おいておきます", L"置いておきます"}, {L"たべておく", L"食べておく"},
+        {L"よんでおいた", L"読んでおいた"}, {L"おいてほしい", L"置いてほしい"},
+        {L"たべてほしかった", L"食べてほしかった"}, {L"よんでほしくない", L"読んでほしくない"},
+        {L"かいておいてほしい", L"書いておいてほしい"}})
+    {
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+        const auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, d->Lookup(reading), d);
+        EXPECT_TRUE(!merged.empty());
+        if (!merged.empty()) EXPECT_EQ_W(merged.front(), expected);
+        const auto resized = bunsetsu::MakeBunsetsuFromReading(reading, m, d);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), expected) != resized.candidates.end());
+    }
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"おく", *m, d)), L"置く");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"ほしい", *m, d)), L"欲しい");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"ほんがほしい", *m, d)), L"本が欲しい");
+    for (const auto& [reading, alternate] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"たべておく", L"置く"}, {L"おいてほしい", L"欲しい"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_TRUE(!parts.empty());
+        if (!parts.empty()) EXPECT_TRUE(std::find(parts.back().candidates.begin(), parts.back().candidates.end(), alternate) != parts.back().candidates.end());
+    }
+}
+
+TEST(misconversion_bv_numeric_counter_does_not_become_a_noun)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& reading : {L"3つ", L"3つの", L"12つの", L"３つの"})
+    {
+        auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, d->Lookup(reading), d);
+        EXPECT_TRUE(!merged.empty());
+        if (!merged.empty()) EXPECT_EQ_W(merged.front(), reading);
+        auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_TRUE(std::any_of(parts.begin(), parts.end(), [](const auto& p) { return p.reading == L"つ" && p.Selected() == L"つ"; }));
+    }
+    auto horn = bunsetsu::MergeMecabVerbForms(L"つの", *m, d->Lookup(L"つの"), d);
+    EXPECT_TRUE(!horn.empty());
+    if (!horn.empty()) EXPECT_EQ_W(horn.front(), L"角");
+    auto alternatives = bunsetsu::MergeMecabVerbForms(L"3つの", *m, d->Lookup(L"3つの"), d);
+    EXPECT_TRUE(std::find(alternatives.begin(), alternatives.end(), L"3角") != alternatives.end());
+}
+
+TEST(remainder_conjunctive_verbs_and_progressive_auxiliaries_keep_grammar)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"はいってなかった", L"入ってなかった"}, {L"はいっている", L"入っている"},
+        {L"はいってない", L"入ってない"}, {L"たべている", L"食べている"},
+        {L"たべていた", L"食べていた"}, {L"あそんでいる", L"遊んでいる"}})
+    {
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+        auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, d->Lookup(reading), d);
+        EXPECT_TRUE(!merged.empty());
+        if (!merged.empty()) EXPECT_EQ_W(merged.front(), expected);
+        auto resized = bunsetsu::MakeBunsetsuFromReading(reading, m, d);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), expected) != resized.candidates.end());
+    }
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"はいっていった", *m, d)), L"はいって言った");
+    const auto quotation = bunsetsu::MergeMecabVerbForms(L"はいっていった", *m, {}, d);
+    EXPECT_TRUE(!quotation.empty());
+    if (!quotation.empty()) EXPECT_EQ_W(quotation.front(), L"はいって言った");
+    const auto noun = bunsetsu::MergeMecabVerbForms(L"ている", *m, d->Lookup(L"ている"), d);
+    EXPECT_TRUE(!noun.empty());
+    if (!noun.empty()) EXPECT_EQ_W(noun.front(), L"テイル");
+    const auto lung = d->Lookup(L"はい");
+    EXPECT_TRUE(std::find(lung.begin(), lung.end(), L"肺") != lung.end());
+}
+
+TEST(latin_dictionary_keys_keep_their_final_letter_and_full_candidates)
+{
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"w", L"ダブリュー"}, {L"wa", L"Washington"}, {L"washington", L"ワシントン"}})
+    {
+        auto candidates = d->Lookup(reading);
+        EXPECT_TRUE(std::find(candidates.begin(), candidates.end(), expected) != candidates.end());
+        EXPECT_TRUE(d->HasDirectEntry(reading));
+    }
+    auto w = d->Lookup(L"w");
+    EXPECT_TRUE(std::find(w.begin(), w.end(), L"ワシントン") == w.end());
+    EXPECT_TRUE(d->LookupOkuri(L"w").empty());
+    EXPECT_TRUE(!d->LookupOkuri(L"か", L'w').empty());
+}
+
+TEST(japanese_mixed_latin_fragments_remain_literal_in_their_clauses)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& reading : {L"まにあわねーぞw", L"まにあわねーぞww", L"てすとk", L"wてすと", L"てすとPC"})
+    {
+        auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        for (const auto& part : parts)
+            if (!part.reading.empty() && std::all_of(part.reading.begin(), part.reading.end(), [](wchar_t c) {
+                return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+            }))
+            {
+                EXPECT_EQ_W(part.Selected(), part.reading);
+                EXPECT_TRUE(part.candidates.size() == 1);
+            }
+    }
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"まにあわねーぞw", *m, d)), L"間に合わねーぞw");
+    auto washington = bunsetsu::SplitMecab(L"わしんとん", *m, d);
+    EXPECT_EQ_W(bunsetsu::JoinSelected(washington), L"ワシントン");
+}
+
+TEST(romaji_japanese_laughter_suffix_remains_unconsumed_without_breaking_sokuon)
+{
+    for (const auto& tail : {L"w", L"ww", L"www"})
+    {
+        auto r = romaji::Convert(std::wstring(L"maniawane-zo") + tail);
+        EXPECT_EQ_W(r.hira, L"まにあわねーぞ");
+        EXPECT_EQ_W(r.remaining, tail);
+    }
+    EXPECT_EQ_W(romaji::Convert(L"wwa").hira, L"っわ");
+    EXPECT_EQ_W(romaji::Convert(L"itta").hira, L"いった");
+    EXPECT_TRUE(romaji::LastKanaLen(L"zoww") == 2);
+}
+
+int main(int argc, char** argv)
 {
     // UTF-8 stdout — without this the CMD code page mangles Japanese in
     // FAIL messages and the report becomes unreadable.
     SetConsoleOutputCP(CP_UTF8);
+
+    if (argc == 3 && std::strcmp(argv[1], "--conversion-diagnose") == 0)
+    {
+        std::setlocale(LC_ALL, ".UTF8");
+        std::ifstream fixture(argv[2]);
+        if (!fixture.is_open()) return 2;
+        auto* skk = SkkDictionary::GetGlobal();
+        auto* mecab = MecabAnalyzer::GetGlobal();
+        if (!skk || !skk->IsLoaded() || !mecab || !mecab->IsReady()) return 3;
+        std::string line;
+        while (std::getline(fixture, line))
+        {
+            const int n = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+            std::wstring reading(n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), reading.data(), n);
+            std::printf("READING %s\n", line.c_str());
+            for (const auto& m : mecab->Analyze(reading))
+                std::printf("  morph %ls / %ls / %ls / %ls / %ls\n", m.surface.c_str(), m.lemma.c_str(), m.lemmaReading.c_str(), m.pos.c_str(), m.cType.c_str());
+            const auto parts = bunsetsu::SplitMecab(reading, *mecab, skk);
+            for (const auto& p : parts)
+            {
+                std::printf("  clause %ls:", p.reading.c_str());
+                for (size_t i = 0; i < (std::min)(p.candidates.size(), size_t(8)); ++i)
+                    std::printf(" [%ls]", p.candidates[i].c_str());
+                std::printf("\n");
+            }
+            const auto merged = bunsetsu::MergeMecabVerbForms(reading, *mecab, skk->Lookup(reading), skk);
+            std::printf("  merged:");
+            for (size_t i = 0; i < (std::min)(merged.size(), size_t(8)); ++i)
+                std::printf(" [%ls]", merged[i].c_str());
+            std::printf("\n");
+        }
+        return 0;
+    }
+
+    if (argc == 3 && std::strcmp(argv[1], "--coverage-audit") == 0)
+    {
+        std::ifstream fixture(argv[2]);
+        if (!fixture.is_open()) return 2;
+        auto* skk = SkkDictionary::GetGlobal();
+        auto utf8 = [](const std::string& s) {
+            const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+            std::wstring w(n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+            return w;
+        };
+        size_t checked = 0, missing = 0;
+        std::string line;
+        while (std::getline(fixture, line))
+        {
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos) return 3;
+            const auto candidates = skk->Lookup(utf8(line.substr(0, tab)));
+            const auto word = utf8(line.substr(tab + 1));
+            if (std::find(candidates.begin(), candidates.end(), word) == candidates.end())
+            {
+                if (++missing <= 10) std::printf("missing: %s\n", line.c_str());
+            }
+            ++checked;
+        }
+        std::printf("Coverage runtime audit: %zu pairs, %zu missing\n", checked, missing);
+        return checked > 0 && missing == 0 ? 0 : 1;
+    }
 
     std::printf("=== GenerativeIME core tests ===\n");
     for (auto& t : AllTests())
@@ -3796,4 +4301,772 @@ TEST(katakana_vocabulary_expansion_20260911)
     if (!key.empty()) EXPECT_EQ_W(key.front(), L"キー");
     EXPECT_TRUE(std::find(key.begin(), key.end(), L"χ") != key.end());
     EXPECT_TRUE(std::find(key.begin(), key.end(), L"Χ") != key.end());
+}
+
+namespace {
+struct BracketTestDocument { std::wstring text; size_t caret = 1; int writes = 0; bool failWrite = false; };
+struct BracketTestRange {
+    BracketTestDocument* doc; size_t start, end;
+    HRESULT IsEmpty(TfEditCookie, BOOL* empty) { *empty = start == end; return S_OK; }
+    HRESULT Clone(BracketTestRange** out) { *out = new BracketTestRange(*this); return S_OK; }
+    HRESULT Collapse(TfEditCookie, TfAnchor anchor) {
+        if (anchor == TF_ANCHOR_START) end = start; else start = end;
+        return S_OK;
+    }
+    ULONG Release() { delete this; return 0; }
+    HRESULT ShiftEnd(TfEditCookie, LONG n, LONG* shifted, const TF_HALTCOND*) {
+        auto next = (std::min)(doc->text.size(), end + n); *shifted = static_cast<LONG>(next - end); end = next; return S_OK;
+    }
+    HRESULT ShiftStart(TfEditCookie, LONG n, LONG* shifted, const TF_HALTCOND*) {
+        const size_t next = static_cast<size_t>((std::max)(0LL, static_cast<long long>(start) + n));
+        *shifted = static_cast<LONG>(next) - static_cast<LONG>(start); start = next; return S_OK;
+    }
+    HRESULT GetText(TfEditCookie, DWORD, wchar_t* out, ULONG max, ULONG* got) {
+        *got = static_cast<ULONG>(std::min<size_t>(max, end - start));
+        std::copy_n(doc->text.data() + start, *got, out); return S_OK;
+    }
+    HRESULT SetText(TfEditCookie, DWORD, const wchar_t* text, LONG length) {
+        if (doc->failWrite) return E_FAIL;
+        doc->text.replace(start, end - start, text, length); end = start + length;
+        doc->caret = 0; ++doc->writes; return S_OK; // hostile host selection reset
+    }
+};
+}
+TEST(bracket_capture_and_insert_keeps_original_anchor)
+{
+    BracketTestDocument doc{L"「」"};
+    BracketTestRange selection{&doc, 1, 1}; wchar_t closing = 0;
+    auto* range = bracketedit::Capture(&selection, 0, closing, [](wchar_t c) { return c == L'」'; });
+    EXPECT_TRUE(range != nullptr);
+    EXPECT_EQ_W(doc.text, L"「」"); EXPECT_TRUE(doc.writes == 0 && doc.caret == 1);
+    if (range) {
+        EXPECT_TRUE(SUCCEEDED(bracketedit::InsertBefore(range, 0, closing, L"あいうえお")));
+        EXPECT_EQ_W(doc.text, L"「あいうえお」"); EXPECT_TRUE(range->start == 1 && doc.caret == 0 && doc.writes == 1);
+        EXPECT_TRUE(range->end == 6); // the existing bracket is outside the composition
+        EXPECT_TRUE(SUCCEEDED(bracketedit::InsertBefore(range, 0, closing, L"別")) == false); // stale range rejected
+        range->SetText(0, 0, L"", 0); // cancellation removes input only
+        EXPECT_EQ_W(doc.text, L"「」"); range->Release();
+    }
+}
+TEST(bracket_capture_rejects_selection_and_changed_tail)
+{
+    BracketTestDocument doc{L"「」"}; wchar_t closing = 0;
+    BracketTestRange selected{&doc, 0, 2};
+    auto isClose = [](wchar_t c) { return c == L'」'; };
+    EXPECT_TRUE(bracketedit::Capture(&selected, 0, closing, isClose) == nullptr);
+    BracketTestRange end{&doc, 2, 2};
+    EXPECT_TRUE(bracketedit::Capture(&end, 0, closing, isClose) == nullptr);
+    BracketTestRange caret{&doc, 1, 1};
+    auto* range = bracketedit::Capture(&caret, 0, closing, isClose);
+    EXPECT_TRUE(range != nullptr);
+    if (range) {
+        doc.failWrite = true;
+        EXPECT_TRUE(FAILED(bracketedit::InsertBefore(range, 0, closing, L"あ")));
+        EXPECT_EQ_W(doc.text, L"「」");
+        range->Release();
+        range = bracketedit::Capture(&caret, 0, closing, isClose);
+        EXPECT_TRUE(range != nullptr);
+        if (!range) return;
+        doc.failWrite = false; doc.text[1] = L'い';
+        EXPECT_TRUE(FAILED(bracketedit::InsertBefore(range, 0, closing, L"あ")));
+        EXPECT_EQ_W(doc.text, L"「い"); EXPECT_TRUE(doc.writes == 0); range->Release();
+    }
+}
+TEST(aborted_romaji_is_replaced_without_duplicate_consonants)
+{
+    for (const auto& pair : std::vector<std::pair<std::wstring, std::wstring>>{
+             {L"k", L"か"}, {L"sh", L"しゃ"}, {L"n", L"の"}})
+    {
+        BracketTestDocument doc{L"会議" + pair.first + L"」"};
+        BracketTestRange range{&doc, 2, 2 + pair.first.size()};
+        EXPECT_TRUE(SUCCEEDED(romajirecovery::Replace(&range, 0, pair.first, pair.second)));
+        EXPECT_EQ_W(doc.text, L"会議" + pair.second + L"」");
+        EXPECT_TRUE(doc.writes == 1);
+    }
+}
+TEST(aborted_romaji_recovers_from_current_caret_after_host_collapses_range)
+{
+    for (const auto& pair : std::vector<std::pair<std::wstring, std::wstring>>{
+             {L"k", L"か"}, {L"sh", L"しゃ"}, {L"n", L"の"}})
+    {
+        BracketTestDocument doc{L"会議" + pair.first + L"」"};
+        const size_t caret = 2 + pair.first.size();
+        BracketTestRange selection{&doc, caret, caret};
+        auto* range = romajirecovery::Capture(&selection, 0, pair.first);
+        EXPECT_TRUE(range != nullptr);
+        if (range)
+        {
+            EXPECT_TRUE(SUCCEEDED(romajirecovery::Replace(range, 0, pair.first, pair.second)));
+            EXPECT_EQ_W(doc.text, L"会議" + pair.second + L"」");
+            range->Release();
+        }
+    }
+}
+TEST(aborted_romaji_capture_rejects_changed_caret_or_selection)
+{
+    BracketTestDocument doc{L"会議k別"};
+    for (const auto& endpoints : std::vector<std::pair<size_t, size_t>>{
+             {0, 0}, {2, 2}, {4, 4}, {2, 3}})
+    {
+        BracketTestRange selection{&doc, endpoints.first, endpoints.second};
+        EXPECT_TRUE(romajirecovery::Capture(&selection, 0, L"k") == nullptr);
+        EXPECT_EQ_W(doc.text, L"会議k別");
+        EXPECT_TRUE(doc.writes == 0);
+    }
+}
+TEST(aborted_romaji_recovery_preserves_changed_document)
+{
+    for (const std::wstring current : {L"", L"x", L"kk", L"か"})
+    {
+        BracketTestDocument doc{L"会議" + current};
+        BracketTestRange range{&doc, 2, doc.text.size()};
+        EXPECT_TRUE(FAILED(romajirecovery::Replace(&range, 0, L"k", L"か")));
+        EXPECT_EQ_W(doc.text, L"会議" + current);
+        EXPECT_TRUE(doc.writes == 0);
+    }
+}
+TEST(aborted_romaji_recovery_reports_write_failure)
+{
+    BracketTestDocument doc{L"会議k"};
+    doc.failWrite = true;
+    BracketTestRange range{&doc, 2, 3};
+    EXPECT_TRUE(FAILED(romajirecovery::Replace(&range, 0, L"k", L"か")));
+    EXPECT_EQ_W(doc.text, L"会議k");
+    EXPECT_TRUE(doc.writes == 0);
+}
+// Real feedback (2026-09-29 / 2026-10-01): the intended spelling must be
+// available before a contextual ranker can choose it. Do not pin homophones.
+TEST(misconversion_20261001_dictionary_candidate_coverage)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded());
+    if (!skk || !skk->IsLoaded()) return;
+    struct Case { const wchar_t* reading; const wchar_t* expected; };
+    const Case cases[] = {
+        {L"きがする", L"気がする"},
+        {L"ぜろでい", L"ゼロデイ"},
+        {L"あきた", L"飽きた"},
+    };
+    for (const auto& c : cases) {
+        const auto candidates = skk->Lookup(c.reading);
+        EXPECT_TRUE(std::find(candidates.begin(), candidates.end(), c.expected) != candidates.end());
+        EXPECT_TRUE(skk->HasDirectEntry(c.reading));
+    }
+    const auto akita = skk->Lookup(L"あきた");
+    EXPECT_TRUE(std::find(akita.begin(), akita.end(), L"秋田") != akita.end());
+}
+
+TEST(misconversion_20261001_resized_bunsetsu_candidate_coverage)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    auto* m = MecabAnalyzer::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded() && m && m->IsReady());
+    if (!skk || !skk->IsLoaded() || !m || !m->IsReady()) return;
+    struct Case { const wchar_t* reading; const wchar_t* expected; };
+    const Case cases[] = {
+        {L"きがする", L"気がする"},
+        {L"ぜろでい", L"ゼロデイ"},
+        {L"あきた", L"飽きた"},
+    };
+    for (const auto& c : cases) {
+        const auto b = bunsetsu::MakeBunsetsuFromReading(c.reading, m, skk);
+        EXPECT_EQ_W(b.reading, c.reading);
+        EXPECT_TRUE(std::find(b.candidates.begin(), b.candidates.end(), c.expected) != b.candidates.end());
+    }
+}
+
+TEST(misconversion_20261001_inflected_word_in_sentence)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    auto* m = MecabAnalyzer::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded() && m && m->IsReady());
+    if (!skk || !skk->IsLoaded() || !m || !m->IsReady()) return;
+    const auto parts = bunsetsu::SplitMecab(L"あきたから", *m, skk);
+    bool offersVerb = false, offersPlace = false;
+    std::wstring reading;
+    for (const auto& b : parts) {
+        reading += b.reading;
+        if (b.reading == L"あきた") {
+            offersVerb = std::find(b.candidates.begin(), b.candidates.end(), L"飽きた") != b.candidates.end();
+            offersPlace = std::find(b.candidates.begin(), b.candidates.end(), L"秋田") != b.candidates.end();
+        }
+    }
+    EXPECT_EQ_W(reading, L"あきたから");
+    EXPECT_TRUE(offersVerb);
+    EXPECT_TRUE(offersPlace);
+}
+
+// Bulk trial: lexical alternatives remain reachable while existing defaults
+// and direct-entry authority stay intact. These examples are not top overrides.
+TEST(conjugation_bulk_trial_adds_alternatives_without_replacing_heads)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    auto* m = MecabAnalyzer::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded() && m && m->IsReady());
+    if (!skk || !skk->IsLoaded() || !m || !m->IsReady()) return;
+    struct Case { const wchar_t* reading; const wchar_t* head; const wchar_t* added; };
+    const Case cases[] = {
+        {L"あんだ", L"安打", L"編んだ"},
+        {L"うらない", L"占い", L"売らない"},
+        {L"かいだ", L"開田", L"嗅いだ"},
+        {L"かって", L"勝手", L"買って"},
+        {L"けして", L"決して", L"消して"},
+        {L"こいで", L"小出", L"漕いで"},
+        {L"こんだ", L"金田", L"混んだ"},
+        {L"まいた", L"毎田", L"巻いた"},
+        {L"やいた", L"矢板", L"焼いた"},
+        {L"よぼう", L"予防", L"呼ぼう"},
+    };
+    for (const auto& c : cases) {
+        const auto raw = skk->Lookup(c.reading);
+        EXPECT_TRUE(!raw.empty());
+        if (raw.empty()) continue;
+        EXPECT_EQ_W(raw.front(), c.head);
+        EXPECT_TRUE(std::find(raw.begin(), raw.end(), c.added) != raw.end());
+        EXPECT_TRUE(skk->HasDirectEntry(c.reading));
+        EXPECT_TRUE(bunsetsu::ReadsAs(c.added, c.reading, *m));
+        const auto b = bunsetsu::MakeBunsetsuFromReading(c.reading, m, skk);
+        EXPECT_TRUE(std::find(b.candidates.begin(), b.candidates.end(), c.added) != b.candidates.end());
+    }
+    // Never resurrect the old grammatical-shadow regression as a bulk addition.
+    const auto mashita = skk->Lookup(L"ました");
+    EXPECT_TRUE(!mashita.empty());
+    if (!mashita.empty()) EXPECT_EQ_W(mashita.front(), L"ました");
+}
+
+TEST(bracket_existing_tail_survives_composition_updates)
+{
+    // ST-1: startup -> update -> conversion -> cancellation. Preserve even
+    // intentionally repeated closing brackets; never deduplicate document text.
+    BracketTestDocument doc{L"「『』」"};
+    BracketTestRange caret{&doc, 2, 2}; wchar_t closing = 0;
+    auto* range = bracketedit::Capture(&caret, 0, closing, [](wchar_t c) { return c == L'』'; });
+    EXPECT_TRUE(range != nullptr);
+    if (range) {
+        EXPECT_TRUE(SUCCEEDED(bracketedit::InsertBefore(range, 0, closing, L"あ")));
+        EXPECT_EQ_W(doc.text, L"「『あ』」");
+        EXPECT_TRUE(range->end == 3);
+        EXPECT_TRUE(SUCCEEDED(range->SetText(0, 0, L"あいうえお", 5)));
+        EXPECT_EQ_W(doc.text, L"「『あいうえお』」");
+        EXPECT_TRUE(SUCCEEDED(range->SetText(0, 0, L"会議", 2)));
+        EXPECT_EQ_W(doc.text, L"「『会議』」");
+        EXPECT_TRUE(SUCCEEDED(range->SetText(0, 0, L"", 0)));
+        EXPECT_EQ_W(doc.text, L"「『』」");
+        range->Release();
+    }
+}
+
+TEST(context_ranking_scored_prefix_preserves_unexamined_suffix)
+{
+    const std::vector<std::wstring> c = {L"head", L"winner", L"tail", L"winner", L"tail"};
+    const auto r = contextranking::ReorderScoredPrefix(c, {-5, -1}, L"tail", {-5, -1}, {1, 1});
+    EXPECT_TRUE(r == std::vector<std::wstring>({L"winner", L"head", L"tail", L"winner", L"tail"}));
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {-5, -1}, L"", {-1, -5}, {1, 1}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {-5, -1}, L"", {}, {}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {-5, -1}, L"", {-5, -1}, {0, 1}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {-5, std::numeric_limits<double>::quiet_NaN()}, L"", {-5, -1}, {1, 1}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {}, L"tail", {}, {}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {-1}, L"tail", {-1}, {1}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, std::vector<double>(6, -1), L"", {}, {}) == c);
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix({}, {}, L"", {}, {}).empty());
+    EXPECT_TRUE(contextranking::ReorderScoredPrefix(c, {-1, -1}, L"", {-1, -1}, {1, 1}) == c);
+}
+
+TEST(context_dictionary_compounds_disambiguate_precision_and_system)
+{
+    auto* m = MecabAnalyzer::GetGlobal(); auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    if (!m || !d) return;
+    const std::vector<std::wstring> candidates = {L"制度", L"精度", L"西土"};
+    // EQ-1 / ER-1: the logged compound and reverse meanings.
+    for (const auto& prev : {L"誤変換リストを参照してさらに変換", L"測定", L"変換"})
+        EXPECT_EQ_W(dictionarycontext::PreferredCandidate(prev, L"せいど", candidates, m, d), L"精度");
+    for (const auto& prev : {L"社会保障", L"登録"})
+        EXPECT_EQ_W(dictionarycontext::PreferredCandidate(prev, L"せいど", candidates, m, d), L"制度");
+    // No adjacent noun: abstain and allow the existing contextual model.
+    for (const auto& prev : {L"", L"変換の", L"変換。", L"誤変換リストを参照してさらに"})
+        EXPECT_TRUE(dictionarycontext::PreferredCandidate(prev, L"せいど", candidates, m, d).empty());
+    EXPECT_TRUE(dictionarycontext::PreferredCandidate(L"変換", L"せいど", candidates, nullptr, d).empty());
+    EXPECT_TRUE(dictionarycontext::PreferredCandidate(L"変換", L"せいど", candidates, m, nullptr).empty());
+}
+
+TEST(context_dictionary_compounds_require_unique_exact_evidence)
+{
+    using dictionarycontext::Prefix;
+    const std::vector<std::wstring> c = {L"制度", L"精度", L"西土", L"精度"};
+    const std::vector<Prefix> p = {{L"変換", L"へんかん"}};
+    auto lookup = [](const std::wstring& key) { return key == L"へんかんせいど"
+        ? std::vector<std::wstring>{L"変換精度"} : std::vector<std::wstring>{}; };
+    const auto preferred = dictionarycontext::UniqueCandidate(L"せいど", c, p, lookup);
+    EXPECT_EQ_W(preferred, L"精度");
+    EXPECT_TRUE(dictionarycontext::Promote(c, preferred) == std::vector<std::wstring>({L"精度", L"制度", L"西土", L"精度"}));
+    EXPECT_TRUE(dictionarycontext::UniqueCandidate(L"せいど", c, p, [](const auto&) {
+        return std::vector<std::wstring>{L"変換精度", L"変換制度"}; }).empty());
+    EXPECT_TRUE(dictionarycontext::UniqueCandidate(L"せいど", c, p, [](const auto&) {
+        return std::vector<std::wstring>{L"高変換精度", L"変換精度以上"}; }).empty());
+    EXPECT_TRUE(dictionarycontext::Promote(c, L"未知") == c);
+    EXPECT_TRUE(dictionarycontext::Promote(c, L"") == c);
+    // BV-1: only the first 32 eligible candidates may be promoted.
+    std::vector<std::wstring> large(33, L"制度"); large[32] = L"精度";
+    EXPECT_TRUE(dictionarycontext::UniqueCandidate(L"せいど", large, p, lookup).empty());
+    large[31] = L"精度";
+    EXPECT_EQ_W(dictionarycontext::UniqueCandidate(L"せいど", large, p, lookup), L"精度");
+}
+
+TEST(context_dictionary_compound_prefix_boundaries)
+{
+    MecabMorpheme noun; noun.surface = L"変換"; noun.pos = L"名詞"; noun.pronunciation = L"へんかん";
+    MecabMorpheme particle; particle.surface = L"の"; particle.pos = L"助詞"; particle.pronunciation = L"の";
+    EXPECT_TRUE(dictionarycontext::NounPrefixes({noun, particle}).empty());
+    EXPECT_TRUE(dictionarycontext::NounPrefixes({particle, noun}).size() == 1);
+    auto unknown = noun; unknown.pronunciation.clear();
+    EXPECT_TRUE(dictionarycontext::NounPrefixes({unknown}).empty());
+    auto boundary = noun; boundary.surface = std::wstring(12, L'漢'); boundary.pronunciation = std::wstring(24, L'か');
+    EXPECT_TRUE(dictionarycontext::NounPrefixes({boundary}).size() == 1);
+    boundary.surface += L"漢";
+    EXPECT_TRUE(dictionarycontext::NounPrefixes({boundary}).empty());
+    boundary.surface.pop_back(); boundary.pronunciation += L"か";
+    EXPECT_TRUE(dictionarycontext::NounPrefixes({boundary}).empty());
+}
+
+TEST(standalone_renyou_keeps_verb_candidates_and_homophones)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && skk && skk->IsLoaded());
+    if (!m || !m->IsReady() || !skk || !skk->IsLoaded()) return;
+    const std::pair<std::wstring, std::wstring> cases[] = {
+        {L"のみ", L"飲み"}, {L"よみ", L"読み"}, {L"かき", L"書き"},
+        {L"およぎ", L"泳ぎ"}, {L"はなし", L"話し"}, {L"まち", L"待ち"},
+        {L"あそび", L"遊び"}, {L"かい", L"買い"}, {L"とり", L"取り"},
+        {L"たべ", L"食べ"}, {L"み", L"見"}
+    };
+    for (const auto& [reading, word] : cases)
+    {
+        auto parts = bunsetsu::SplitMecab(reading, *m, skk);
+        bool found = false;
+        for (const auto& part : parts)
+            if (part.reading == reading && std::find(part.candidates.begin(), part.candidates.end(), word) != part.candidates.end()) found = true;
+        EXPECT_TRUE(found);
+        auto resized = bunsetsu::MakeBunsetsuFromReading(reading, m, skk);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), word) != resized.candidates.end());
+    }
+    auto nomi = bunsetsu::MakeBunsetsuFromReading(L"のみ", m, skk);
+    for (const auto* word : {L"蚤", L"鑿", L"能美", L"のみ"})
+        EXPECT_TRUE(std::find(nomi.candidates.begin(), nomi.candidates.end(), word) != nomi.candidates.end());
+    for (const auto* reading : {L"は", L"を", L"に", L"ます", L"ない"})
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, skk)), reading);
+    auto akaki = bunsetsu::MakeBunsetsuFromReading(L"あかき", m, skk);
+    EXPECT_TRUE(std::find(akaki.candidates.begin(), akaki.candidates.end(), L"赤き") == akaki.candidates.end());
+}
+
+TEST(colloquial_kana_lemma_does_not_standardize_typed_reading)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && skk && skk->IsLoaded());
+    if (!m || !m->IsReady() || !skk || !skk->IsLoaded()) return;
+    for (const auto* reading : {L"みてぇ", L"のみてぇなぁ", L"のみてぇ", L"のみてえなぁ"})
+    {
+        auto parts = bunsetsu::SplitMecab(reading, *m, skk);
+        EXPECT_TRUE(!parts.empty());
+        for (const auto& part : parts)
+            for (const auto& candidate : part.candidates)
+                EXPECT_TRUE(candidate.find(L"みたい") == std::wstring::npos);
+        auto resized = bunsetsu::MakeBunsetsuFromReading(reading, m, skk);
+        for (const auto& candidate : resized.candidates)
+            EXPECT_TRUE(candidate.find(L"みたい") == std::wstring::npos);
+        auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, {reading}, skk);
+        for (const auto& candidate : merged)
+            EXPECT_TRUE(candidate.find(L"みたい") == std::wstring::npos);
+    }
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"のみてぇなぁ", *m, skk)), L"のみてぇなぁ");
+    auto standard = bunsetsu::SplitMecab(L"のみたいなぁ", *m, skk);
+    EXPECT_TRUE(bunsetsu::JoinSelected(standard).ends_with(L"たいなぁ"));
+    auto homophones = bunsetsu::SplitMecab(L"あめ", *m, skk);
+    EXPECT_TRUE(!homophones.empty());
+    EXPECT_TRUE(bunsetsu::JoinSelected(homophones) != L"あめ");
+}
+
+TEST(inflected_candidates_preserve_typed_ending_in_all_generation_paths)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && skk && skk->IsLoaded());
+    if (!m || !m->IsReady() || !skk || !skk->IsLoaded()) return;
+    struct Case { const wchar_t* reading; const wchar_t* expected; const wchar_t* uninflected; };
+    const Case cases[] = {
+        {L"ねむく", L"眠く", L"眠い"},
+        {L"ねむくて", L"眠くて", L"眠い"},
+        {L"ねむかった", L"眠かった", L"眠い"},
+        {L"ねむければ", L"眠ければ", L"眠い"},
+        {L"ねむかろう", L"眠かろう", L"眠い"},
+        {L"うつくしくて", L"美しくて", L"美しい"},
+        {L"たかくて", L"高くて", L"高い"},
+        {L"たべて", L"食べて", L"食べる"},
+        {L"たべた", L"食べた", L"食べる"}
+    };
+    for (const auto& c : cases)
+    {
+        const auto parts = bunsetsu::SplitMecab(c.reading, *m, skk);
+        EXPECT_TRUE(!parts.empty());
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), c.expected);
+        for (const auto& part : parts)
+            for (const auto& candidate : part.candidates)
+                EXPECT_TRUE(candidate.find(c.uninflected) == std::wstring::npos);
+        const auto resized = bunsetsu::MakeBunsetsuFromReading(c.reading, m, skk);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), c.expected) != resized.candidates.end());
+        for (const auto& candidate : resized.candidates)
+            EXPECT_TRUE(candidate.find(c.uninflected) == std::wstring::npos);
+        const auto merged = bunsetsu::MergeMecabVerbForms(c.reading, *m, {c.reading}, skk);
+        EXPECT_TRUE(std::find(merged.begin(), merged.end(), c.expected) != merged.end());
+        for (const auto& candidate : merged)
+            EXPECT_TRUE(candidate.find(c.uninflected) == std::wstring::npos);
+    }
+    for (const auto& c : {std::pair{L"ねむい", L"眠い"}, std::pair{L"たべる", L"食べる"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(c.first, *m, skk);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), c.second);
+        const auto resized = bunsetsu::MakeBunsetsuFromReading(c.first, m, skk);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), c.second) != resized.candidates.end());
+    }
+    const auto noun = bunsetsu::MakeBunsetsuFromReading(L"あめ", m, skk);
+    for (const auto* candidate : {L"雨", L"飴"})
+        EXPECT_TRUE(std::find(noun.candidates.begin(), noun.candidates.end(), candidate) != noun.candidates.end());
+    const auto sleepy = bunsetsu::MakeBunsetsuFromReading(L"ねむく", m, skk);
+    EXPECT_TRUE(std::find(sleepy.candidates.begin(), sleepy.candidates.end(), L"睡く") != sleepy.candidates.end());
+    for (const auto& c : {Case{L"ねむくなくて", L"眠くなくて", L"眠く無くて"},
+                          Case{L"うつくしくない", L"美しくない", L"美しく無い"}})
+    {
+        const auto resized = bunsetsu::MakeBunsetsuFromReading(c.reading, m, nullptr);
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), c.expected) != resized.candidates.end());
+        EXPECT_TRUE(std::find(resized.candidates.begin(), resized.candidates.end(), c.uninflected) == resized.candidates.end());
+    }
+}
+
+TEST(local_misconversion_japanese_head_survives_latin_model_winner)
+{
+    const std::vector<std::wstring> words = {L"要素", L"沃素", L"ヨウ素", L"I", L"Iodine"};
+    const std::vector<double> scores = {-12.895365, -17.051725, -12.900444, -10.622478, -20.301972};
+    const std::vector<double> spans = {-12.895365, -34.486687, -31.470071, -10.622478, -37.867793};
+    EXPECT_TRUE(contextranking::ReorderConfirmed(words, scores, L"", spans, {1, 3, 3, 1, 3}) == words);
+    const std::vector<std::wstring> fullwidth = {L"要素", L"Ｉ"};
+    EXPECT_TRUE(contextranking::ReorderConfirmed(fullwidth, {-12, -10}, L"", {-12, -10}, {1, 1}) == fullwidth);
+    const std::vector<std::wstring> selected = {L"I", L"要素"};
+    EXPECT_TRUE(contextranking::ReorderConfirmed(selected, {-10, -12}, L"I", {-10, -12}, {1, 1}) == selected);
+    EXPECT_EQ_W(contextranking::ReorderConfirmed(selected, {-12, -5}, L"I", {-12, -5}, {1, 1})[0], L"要素");
+}
+
+TEST(local_misconversion_kana_fallback_needs_total_span_support)
+{
+    const std::vector<std::wstring> words = {L"次の", L"つぎの"};
+    EXPECT_TRUE(contextranking::ReorderConfirmed(words, {-12.228135, -10.478517}, L"次の",
+        {-12.228135, -26.753758}, {1, 3}) == words);
+    EXPECT_TRUE(contextranking::ReorderConfirmed(words, {-12, -5}, L"", {-12, -12}, {1, 3}) == words);
+    EXPECT_EQ_W(contextranking::ReorderConfirmed(words, {-12, -5}, L"", {-12, -11}, {1, 3})[0], L"つぎの");
+    EXPECT_EQ_W(contextranking::ReorderConfirmed({L"つぎの", L"次の"}, {-5, -12}, L"つぎの",
+        {-5, -12}, {3, 1})[0], L"つぎの");
+}
+
+TEST(local_misconversion_initial_dictionary_and_compound_coverage)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    auto* mecab = MecabAnalyzer::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded() && mecab && mecab->IsReady());
+    if (!skk || !skk->IsLoaded() || !mecab || !mecab->IsReady()) return;
+    const std::pair<std::wstring, std::wstring> cases[] = {
+        {L"この", L"この"}, {L"でざいんげんそく", L"デザイン原則"},
+        {L"ぷるだうんめにゅー", L"プルダウンメニュー"}, {L"つぎのたいおうへ", L"次の対応へ"}
+    };
+    for (const auto& c : cases)
+    {
+        const auto words = skk->Lookup(c.first);
+        EXPECT_TRUE(!words.empty() && words.front() == c.second);
+        EXPECT_TRUE(skk->HasDirectEntry(c.first));
+        const auto clause = bunsetsu::MakeBunsetsuFromReading(c.first, mecab, skk);
+        EXPECT_EQ_W(clause.reading, c.first);
+        EXPECT_TRUE(std::find(clause.candidates.begin(), clause.candidates.end(), c.second) != clause.candidates.end());
+    }
+    const auto kono = skk->Lookup(L"この");
+    EXPECT_TRUE(std::find(kono.begin(), kono.end(), L"此の") != kono.end());
+    const auto parts = bunsetsu::SplitMecab(L"このたんまつ", *mecab, skk);
+    std::wstring reading, display;
+    for (const auto& clause : parts)
+    {
+        reading += clause.reading;
+        if (!clause.candidates.empty()) display += clause.candidates.front();
+    }
+    EXPECT_EQ_W(reading, L"このたんまつ");
+    EXPECT_EQ_W(display, L"この端末");
+}
+
+TEST(local_misconversion_auxiliary_fragmented_noun_keeps_particle_boundaries)
+{
+    auto* skk = SkkDictionary::GetGlobal();
+    auto* mecab = MecabAnalyzer::GetGlobal();
+    EXPECT_TRUE(skk && skk->IsLoaded() && mecab && mecab->IsReady());
+    if (!skk || !skk->IsLoaded() || !mecab || !mecab->IsReady()) return;
+    const std::pair<std::wstring, std::wstring> cases[] = {
+        {L"たんまつ", L"端末"}, {L"このたんまつ", L"この端末"},
+        {L"わたしのたんまつ", L"私の端末"}
+    };
+    for (const auto& c : cases)
+    {
+        const auto parts = bunsetsu::SplitMecab(c.first, *mecab, skk);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), c.second);
+        EXPECT_TRUE(!parts.empty());
+        if (!parts.empty()) EXPECT_EQ_W(parts.back().reading, L"たんまつ");
+    }
+    const auto possessive = bunsetsu::SplitMecab(L"わたしのたんまつ", *mecab, skk);
+    EXPECT_TRUE(possessive.size() == 3);
+    if (possessive.size() == 3)
+    {
+        EXPECT_EQ_W(possessive[0].reading, L"わたし");
+        EXPECT_EQ_W(possessive[1].reading, L"の");
+        EXPECT_EQ_W(possessive[1].Selected(), L"の");
+    }
+    const auto grammatical = bunsetsu::SplitMecab(L"きがする", *mecab, skk);
+    EXPECT_TRUE(grammatical.size() == 3);
+    if (grammatical.size() == 3)
+    {
+        EXPECT_EQ_W(grammatical[1].reading, L"が");
+        EXPECT_EQ_W(grammatical[1].Selected(), L"が");
+        EXPECT_EQ_W(grammatical[2].Selected(), L"する");
+    }
+    const auto noDictionary = bunsetsu::SplitMecab(L"たんまつ", *mecab, nullptr);
+    EXPECT_TRUE(noDictionary.size() == 3);
+}
+
+TEST(context_prediction_requires_sufficient_field_context)
+{
+    EXPECT_TRUE(!contextprediction::HasContext(39, 3));
+    EXPECT_TRUE(contextprediction::HasContext(40, 3));
+    EXPECT_TRUE(!contextprediction::HasContext(40, 2));
+    EXPECT_TRUE(!contextprediction::HasContext(0, 100));
+    EXPECT_TRUE(contextprediction::ContextLength(std::wstring(39, L'あ') + L"〔入力位置〕", L"") == 39);
+    EXPECT_TRUE(contextprediction::ContextLength(L"〔入力位置〕", std::wstring(40, L'あ')) == 40);
+}
+
+TEST(context_prediction_ranking_preserves_reading_indices_and_unscored_tail)
+{
+    EXPECT_TRUE(contextprediction::Order(4, {-12, -8, -6}, {1, 2, 1}) == std::vector<size_t>({1, 2, 0, 3}));
+    EXPECT_TRUE(contextprediction::Order(3, {-4, -8}, {1, 2}) == std::vector<size_t>({0, 1, 2}));
+    EXPECT_TRUE(contextprediction::Order(3, {}, {}) == std::vector<size_t>({0, 1, 2}));
+    EXPECT_TRUE(contextprediction::Order(3, {-4, -1}, {1, 0}) == std::vector<size_t>({0, 1, 2}));
+    EXPECT_TRUE(contextprediction::Order(3, {-4, std::numeric_limits<double>::quiet_NaN()}, {1, 1}) == std::vector<size_t>({0, 1, 2}));
+    EXPECT_TRUE(contextprediction::Order(1, {-4, -1}, {1, 1}) == std::vector<size_t>({0}));
+}
+
+TEST(misconversion_eq_inflected_verbs_keep_their_endings_and_nominal_alternatives)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    const std::pair<std::wstring, std::wstring> cases[] = {
+        {L"だかず", L"抱かず"}, {L"ためられるか", L"溜められるか"},
+        {L"つかってよい", L"使って良い"}, {L"おきちゃう", L"起きちゃう"}
+    };
+    for (const auto& [reading, expected] : cases)
+    {
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+        const auto merged = bunsetsu::MergeMecabVerbForms(reading, *m, d->Lookup(reading), d);
+        EXPECT_TRUE(!merged.empty());
+        if (!merged.empty()) EXPECT_EQ_W(merged.front(), expected);
+    }
+    const auto noun = bunsetsu::MakeBunsetsuFromReading(L"ため", m, d);
+    EXPECT_TRUE(std::find(noun.candidates.begin(), noun.candidates.end(), L"為") != noun.candidates.end());
+    const auto verb = bunsetsu::SplitMecab(L"ためられるか", *m, d);
+    EXPECT_TRUE(std::find(verb.front().candidates.begin(), verb.front().candidates.end(), L"為") != verb.front().candidates.end());
+}
+
+TEST(misconversion_dt_attached_auxiliaries_preserve_kana_and_isolated_nouns)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    const std::pair<std::wstring, std::wstring> cases[] = {
+        {L"たべちゃう", L"食べちゃう"}, {L"はる", L"春"},
+        {L"といています", L"解いています"}, {L"といていて", L"解いていて"},
+        {L"にねても", L"に寝ても"}
+    };
+    for (const auto& [reading, expected] : cases)
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), expected);
+        std::wstring covered;
+        for (const auto& p : parts) covered += p.reading;
+        EXPECT_EQ_W(covered, reading);
+    }
+}
+
+TEST(misconversion_st_commands_recover_verb_stems_without_rewriting_bare_particles)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"ねなさい", L"寝なさい"}, {L"たべなさい", L"食べなさい"}, {L"しなさい", L"しなさい"}})
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"ね", *m, d)), L"ね");
+    EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(L"のみ", *m, d)), L"のみ");
+    const auto drinking = bunsetsu::SplitMecab(L"のみなさい", *m, d);
+    EXPECT_TRUE(std::find(drinking.front().candidates.begin(), drinking.front().candidates.end(), L"飲み") != drinking.front().candidates.end());
+    EXPECT_EQ_W(drinking.back().Selected(), L"なさい");
+}
+
+TEST(misconversion_er_loanwords_cover_suffixes_beyond_three_morphemes)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"ですくとっぷあぷりけーしょん", L"デスクトップアプリケーション"},
+        {L"あぷりけーしょん", L"アプリケーション"},
+        {L"せきゅあてくのろじーず", L"セキュアテクノロジーズ"},
+        {L"ふぉーす", L"フォース"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), expected);
+        std::wstring covered;
+        for (const auto& p : parts) covered += p.reading;
+        EXPECT_EQ_W(covered, reading);
+    }
+    const auto desktop = bunsetsu::SplitMecab(L"ですくとっぷあぷりけーしょん", *m, d);
+    EXPECT_TRUE(desktop.size() == 2);
+    if (desktop.size() == 2) EXPECT_EQ_W(desktop[1].reading, L"あぷりけーしょん");
+}
+
+TEST(misconversion_bv_lexical_recovery_keeps_grammatical_boundaries)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(bunsetsu::SplitMecab(L"", *m, d).empty());
+    const auto grammar = bunsetsu::SplitMecab(L"きがする", *m, d);
+    EXPECT_TRUE(grammar.size() == 3);
+    if (grammar.size() == 3)
+    {
+        EXPECT_EQ_W(grammar[0].reading, L"き");
+        EXPECT_EQ_W(grammar[1].Selected(), L"が");
+        EXPECT_EQ_W(grammar[2].Selected(), L"する");
+    }
+    const auto whole = bunsetsu::MergeMecabVerbForms(L"きがする", *m, d->Lookup(L"きがする"), d);
+    EXPECT_TRUE(!whole.empty());
+    if (!whole.empty()) EXPECT_EQ_W(whole.front(), L"気がする");
+    const auto parts = bunsetsu::SplitMecab(L"わたしのあぷりけーしょん", *m, d);
+    EXPECT_EQ_W(bunsetsu::JoinSelected(parts), L"私のアプリケーション");
+    EXPECT_TRUE(parts.size() == 3);
+    if (parts.size() == 3) EXPECT_EQ_W(parts[1].reading, L"の");
+    const auto noDictionary = bunsetsu::SplitMecab(L"ねなさい", *m, nullptr);
+    std::wstring covered;
+    for (const auto& p : noDictionary) covered += p.reading;
+    EXPECT_EQ_W(covered, L"ねなさい");
+}
+
+TEST(misconversion_20261202_auxiliaries_and_kana_expressions)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    if (!m || !m->IsReady() || !d || !d->IsLoaded()) return;
+
+    const std::pair<std::wstring, std::wstring> splitCases[] = {
+        // Auxiliary verbs after て/で
+        {L"はいってしまう", L"入ってしまう"},
+        {L"たっしてしまったため", L"達してしまったため"},
+        {L"からんでくる", L"絡んでくる"},
+        {L"といてみました", L"解いてみました"},
+        {L"おいてあって", L"置いてあって"},
+        {L"させていただきました", L"させていただきました"},
+        // 様態・伝聞「そう」と接尾辞「やすい」「やすく」
+        {L"できそう", L"出来そう"},
+        {L"さわれそう", L"触れそう"},
+        {L"うれそう", L"売れそう"},
+        {L"があったそうです", L"があったそうです"},
+        {L"なぐられそうに", L"殴られそうに"},
+        {L"はりやすい", L"張りやすい"},
+        {L"よみやすく", L"読みやすく"},
+        // かな優先・難読漢字回避
+        {L"やっとつよく", L"やっと強く"},
+        {L"どこでできるんだろう", L"どこで出来るんだろう"},
+        {L"やらせたい", L"やらせたい"},
+        {L"やっていました", L"やっていました"},
+        {L"べつぺーじ", L"別ページ"},
+        // 文脈依存の「ほう」と動詞+た/副詞+動詞の境界保護
+        {L"したほうが", L"した方が"},
+        {L"のほうにある", L"の方にある"},
+        {L"おなかすいたな", L"お腹空いたな"},
+        {L"これみたかんじ", L"これ見た感じ"},
+        {L"こうかいていました", L"こう書いていました"},
+    };
+    for (const auto& [reading, expected] : splitCases)
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), expected);
+    }
+
+    // Whole-reading MergeMecabVerbForms must not corrupt やすく -> 易い or らっしゅ -> 拉しゅ
+    const auto yomi = bunsetsu::MergeMecabVerbForms(L"よみやすく", *m, d->Lookup(L"よみやすく"), d);
+    EXPECT_TRUE(!yomi.empty() && yomi.front() == L"読みやすく");
+    const auto rush = bunsetsu::MergeMecabVerbForms(L"らっしゅ", *m, d->Lookup(L"らっしゅ"), d);
+    EXPECT_TRUE(!rush.empty() && rush.front() == L"ラッシュ");
+}
+
+TEST(misconversion_20261202_numeric_counters_and_curated_heads)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    if (!m || !m->IsReady() || !d || !d->IsLoaded()) return;
+
+    const std::pair<std::wstring, std::wstring> counterCases[] = {
+        {L"1えん", L"1円"},
+        {L"1けん", L"1件"},
+        {L"1びょう", L"1秒"},
+        {L"2びょう", L"2秒"},
+        {L"1きゅう", L"1級"},
+        {L"5きゅう", L"5級"},
+        {L"1こう", L"1項"},
+        {L"2こう", L"2項"},
+        {L"21じょう", L"21条"},
+    };
+    for (const auto& [reading, expected] : counterCases)
+    {
+        const auto skkHits = d->Lookup(reading);
+        EXPECT_TRUE(!skkHits.empty() && skkHits.front() == expected);
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_TRUE(!parts.empty());
+        // Check counter morpheme in SplitMecab picks the counter kanji (e.g. 円/秒/件/級/項/条)
+        EXPECT_EQ_W(parts.back().Selected(), expected.substr(expected.size() - 1));
+    }
+
+    const std::pair<std::wstring, std::wstring> curatedHeads[] = {
+        {L"おれんじ", L"オレンジ"},
+        {L"りろーど", L"リロード"},
+        {L"まいなす", L"マイナス"},
+        {L"らっしゅ", L"ラッシュ"},
+        {L"ろっく", L"ロック"},
+        {L"しながら", L"しながら"},
+        {L"または", L"または"},
+        {L"うどん", L"うどん"},
+        {L"たくさん", L"たくさん"},
+        {L"きょうの", L"今日の"},
+        {L"すいせんする", L"推薦する"},
+        {L"さくじょちゅう", L"削除中"},
+        {L"ていしゅつじ", L"提出時"},
+        {L"しぼうどうきらん", L"志望動機欄"},
+        {L"じっこうこうい", L"実行行為"},
+        {L"ぼうえいこうい", L"防衛行為"},
+        {L"むれいじょう", L"無令状"},
+        {L"ざいしょういんめつ", L"罪証隠滅"},
+        {L"そきゃくじゆう", L"阻却事由"},
+        {L"しんもんけん", L"審問権"},
+        {L"こうりゅうちゅう", L"勾留中"},
+    };
+    for (const auto& [reading, expected] : curatedHeads)
+    {
+        const auto hits = d->Lookup(reading);
+        EXPECT_TRUE(!hits.empty() && hits.front() == expected);
+    }
+    // Verify alternates are preserved
+    const auto kyouno = d->Lookup(L"きょうの");
+    EXPECT_TRUE(std::find(kyouno.begin(), kyouno.end(), L"京野") != kyouno.end());
+    const auto udon = d->Lookup(L"うどん");
+    EXPECT_TRUE(std::find(udon.begin(), udon.end(), L"饂飩") != udon.end());
 }

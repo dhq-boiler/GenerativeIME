@@ -109,3 +109,7 @@ third_party/sentencepiece/
 # Legacy IPADIC (pre-DeBERTa MeCab experimentation). Not referenced by
 # the current build; kept locally for anyone who wants to compare.
 third_party/mecab/ipadic-utf8/
+tests/committed-context-models/
+tests/committed-context-python/
+
+third_party/skk/sources/

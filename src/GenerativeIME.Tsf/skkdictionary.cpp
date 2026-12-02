@@ -95,6 +95,9 @@ SkkDictionary* SkkDictionary::GetGlobal()
 HRESULT SkkDictionary::Load(const std::wstring& path)
 {
     m_entries.clear();
+    m_supplemental.clear();
+    m_inflectionStems.clear();
+    m_inflectionEndings.clear();
     m_loaded = false;
     if (path.empty()) return E_INVALIDARG;
 
@@ -152,6 +155,16 @@ HRESULT SkkDictionary::Load(const std::wstring& path)
     HRESULT hr = ParseFile(path, deferredOkuri);
     if (FAILED(hr)) return hr;
 
+    if (!dir.empty())
+    {
+        // Candidate additions cannot turn an old non-direct reading into an
+        // authoritative word boundary or suppress MeCab's regular verb forms.
+        ParseFile(dir + L"SKK-JISYO.coverage.utf8", deferredOkuri, false, true);
+        ParseFile(dir + L"SKK-JISYO.mined.utf8", deferredOkuri, false, true);
+        ParseFile(dir + L"SKK-JISYO.public.utf8", deferredOkuri, false, true);
+        LoadParadigms(dir + L"coverage-paradigms.tsv");
+    }
+
     // Generated companion dictionaries (scripts/mine/fetch_emoji_dict.ps1 /
     // fetch_loanword_dict.ps1) ride along from the same directory when
     // present. Parsed AFTER the main dict so their candidates merge onto
@@ -175,6 +188,8 @@ HRESULT SkkDictionary::Load(const std::wstring& path)
         static const wchar_t* kCompanions[] = {
             L"SKK-JISYO.propernouns.utf8",
             L"SKK-JISYO.geography.utf8",
+            L"SKK-JISYO.phrases.utf8",
+            L"SKK-JISYO.legal.utf8",
             L"SKK-JISYO.loanwords.utf8",
             L"SKK-JISYO.emoji.utf8",
         };
@@ -189,7 +204,7 @@ HRESULT SkkDictionary::Load(const std::wstring& path)
 HRESULT SkkDictionary::ParseFile(
     const std::wstring& path,
     std::unordered_map<std::wstring, std::vector<std::wstring>>& deferredOkuri,
-    bool userDict)
+    bool userDict, bool supplemental)
 {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
@@ -220,7 +235,12 @@ HRESULT SkkDictionary::ParseFile(
         // as a separate (hiragana) bunsetsu. Without this, common forms like
         // 赤い / 青い / 明るい / 送る are completely missing from the dictionary.
         wchar_t back = reading.back();
-        bool okuriAri = (back < 128 && iswalpha(static_cast<wint_t>(back)));
+        // Latin abbreviation keys such as wa are not okuri stems: stripping
+        // them aliases Washington to w and truncates its English candidate.
+        bool okuriAri = back < 128 && iswalpha(static_cast<wint_t>(back)) &&
+            std::any_of(reading.begin(), reading.end() - 1, [](wchar_t c) {
+                return c >= 0x3041 && c <= 0x3096;
+            });
         wchar_t okuriCode = okuriAri ? back : L'\0';
         if (okuriAri) reading.pop_back();
         if (reading.empty()) continue;
@@ -255,6 +275,14 @@ HRESULT SkkDictionary::ParseFile(
 
         if (cands.empty()) continue;
 
+        if (okuriAri)
+        {
+            auto& typed = m_okuriByCode[reading + okuriCode];
+            for (const auto& c : cands)
+                if (std::find(typed.begin(), typed.end(), c) == typed.end())
+                    typed.push_back(c);
+        }
+
         // For i-adjective stems (okuri code 'i'), synthesize the 終止形 form
         // and front-prepend it to m_entries["<stem>い"]. Without this, a
         // lookup of "あかい" matches the okuri-nashi entry "あかい /赤井/"
@@ -285,13 +313,14 @@ HRESULT SkkDictionary::ParseFile(
         // dict-maintainer-explicit entries from okuri-ari flatten-through.
         // Called before the slot merge below so we mark the reading even
         // when candidate dedup drops the actual new candidate.
-        if (!okuriAri) m_directReadings[reading] = 1;
+        if (!okuriAri && !supplemental) m_directReadings[reading] = 1;
         if (!okuriAri && userDict) m_userDictReadings[reading] = 1;
 
         // okuri-nashi entries merge directly into m_entries. okuri-ari
         // stems get held in deferredOkuri so they end up at the TAIL of
         // their candidate lists rather than the head.
-        auto& slot = okuriAri ? deferredOkuri[reading] : m_entries[reading];
+        auto& slot = supplemental ? m_supplemental[reading] :
+            (okuriAri ? deferredOkuri[reading] : m_entries[reading]);
         for (auto& c : cands)
         {
             if (std::find(slot.begin(), slot.end(), c) == slot.end())
@@ -391,6 +420,12 @@ std::vector<SkkDictionary::Prediction> SkkDictionary::PredictCompletions(
     return out;
 }
 
+std::vector<std::wstring> SkkDictionary::LookupOkuri(const std::wstring& stemReading, wchar_t code) const
+{
+    auto it = m_okuriByCode.find(stemReading + code);
+    return it == m_okuriByCode.end() ? std::vector<std::wstring>{} : it->second;
+}
+
 std::vector<std::wstring> SkkDictionary::LookupOkuri(const std::wstring& stemReading) const
 {
     auto it = m_okuri.find(stemReading);
@@ -414,12 +449,93 @@ namespace
         while (d < s.size() && s[d] >= L'0' && s[d] <= L'9') ++d;
         return d;
     }
+
+    std::wstring PreferredNumericCounter(const std::wstring& tail)
+    {
+        static constexpr std::pair<std::wstring_view, std::wstring_view> kCounters[] = {
+            {L"えん", L"円"}, {L"びょう", L"秒"}, {L"けん", L"件"},
+            {L"きゅう", L"級"}, {L"こう", L"項"}, {L"じょう", L"条"},
+            {L"かい", L"回"}, {L"にん", L"人"}, {L"ねん", L"年"},
+            {L"がつ", L"月"}, {L"にち", L"日"}, {L"じ", L"時"},
+            {L"ふん", L"分"}, {L"ぷん", L"分"}, {L"ほん", L"本"},
+            {L"ぼん", L"本"}, {L"ぽん", L"本"}, {L"まい", L"枚"},
+            {L"だい", L"台"}, {L"こ", L"個"}, {L"ひき", L"匹"},
+            {L"びき", L"匹"}, {L"ぴき", L"匹"}, {L"さつ", L"冊"},
+            {L"ばん", L"番"}, {L"ごう", L"号"}, {L"めい", L"名"},
+            {L"てん", L"点"}, {L"ど", L"度"}, {L"わり", L"割"},
+            {L"ばい", L"倍"}, {L"しゅう", L"週"}, {L"かげつ", L"か月"},
+        };
+        for (const auto& [reading, kanji] : kCounters)
+            if (tail == reading) return std::wstring(kanji);
+        return {};
+    }
+}
+
+void SkkDictionary::LoadParadigms(const std::wstring& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    std::string raw;
+    while (std::getline(f, raw))
+    {
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        if (raw.empty() || raw[0] == '#') continue;
+        const auto first = raw.find('\t');
+        const auto second = raw.find('\t', first + 1);
+        const auto third = raw.find('\t', second + 1);
+        if (first != 1 || second == std::string::npos || third == std::string::npos) continue;
+        try
+        {
+            const int rule = std::stoi(raw.substr(first + 1, second - first - 1));
+            if (rule < 0) continue;
+            auto key = FromUtf8(raw.substr(second + 1, third - second - 1));
+            auto text = FromUtf8(raw.substr(third + 1));
+            if (raw[0] == 'R') m_inflectionEndings[key].push_back({rule, std::move(text)});
+            else if (raw[0] == 'V') m_inflectionStems[key].push_back({rule, std::move(text)});
+        }
+        catch (const std::exception&)
+        {
+            OutputDebugStringW(L"[GenerativeIME] Invalid coverage paradigm rule id\n");
+        }
+    }
+}
+
+std::vector<std::wstring> SkkDictionary::LookupSupplemental(const std::wstring& reading) const
+{
+    std::vector<std::wstring> result;
+    auto direct = m_supplemental.find(reading);
+    if (direct != m_supplemental.end()) result = direct->second;
+    for (size_t split = 0; split <= reading.size(); ++split)
+    {
+        auto stems = m_inflectionStems.find(reading.substr(0, split));
+        if (stems == m_inflectionStems.end()) continue;
+        auto endings = m_inflectionEndings.find(reading.substr(split));
+        if (endings == m_inflectionEndings.end()) continue;
+        for (const auto& stem : stems->second)
+            for (const auto& ending : endings->second)
+                if (stem.rule == ending.rule)
+                {
+                    auto word = stem.text + ending.text;
+                    if (!word.empty() && std::find(result.begin(), result.end(), word) == result.end())
+                        result.push_back(std::move(word));
+                }
+    }
+    return result;
+}
+
+bool SkkDictionary::IsSupplementalCandidate(const std::wstring& reading, const std::wstring& candidate) const
+{
+    const auto words = LookupSupplemental(reading);
+    return std::find(words.begin(), words.end(), candidate) != words.end();
 }
 
 std::vector<std::wstring> SkkDictionary::Lookup(const std::wstring& reading) const
 {
     auto it = m_entries.find(reading);
-    if (it != m_entries.end()) return it->second;
+    auto result = it != m_entries.end() ? it->second : std::vector<std::wstring>{};
+    for (auto& word : LookupSupplemental(reading))
+        if (std::find(result.begin(), result.end(), word) == result.end())
+            result.push_back(std::move(word));
+    if (!result.empty()) return result;
 
     // Digit-prefixed counter fallback (see DigitPrefixLen). Only kicks in
     // when the tail (post-digits) has an entry AND at least one digit was
@@ -427,13 +543,22 @@ std::vector<std::wstring> SkkDictionary::Lookup(const std::wstring& reading) con
     size_t d = DigitPrefixLen(reading);
     if (d > 0 && d < reading.size())
     {
-        auto tailIt = m_entries.find(reading.substr(d));
+        const std::wstring tail = reading.substr(d);
+        auto tailIt = m_entries.find(tail);
         if (tailIt != m_entries.end())
         {
             std::wstring prefix = reading.substr(0, d);
             std::vector<std::wstring> out;
-            out.reserve(tailIt->second.size());
-            for (const auto& c : tailIt->second) out.push_back(prefix + c);
+            out.reserve(tailIt->second.size() + 1);
+            const std::wstring preferredCounter = PreferredNumericCounter(tail);
+            if (!preferredCounter.empty())
+                out.push_back(prefix + preferredCounter);
+            for (const auto& c : tailIt->second)
+            {
+                std::wstring candidate = prefix + c;
+                if (std::find(out.begin(), out.end(), candidate) == out.end())
+                    out.push_back(std::move(candidate));
+            }
             return out;
         }
     }

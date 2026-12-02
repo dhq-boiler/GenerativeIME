@@ -1,4 +1,5 @@
 #include "romajitokana.h"
+#include <algorithm>
 #include <unordered_map>
 #include <cwctype>
 
@@ -116,6 +117,11 @@ namespace
 
     wchar_t ToLower(wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); }
 
+    bool IsTrailingLaughter(std::wstring_view input, size_t start)
+    {
+        return start > 0 && std::all_of(input.begin() + start, input.end(), [](wchar_t c) { return c == L'w'; });
+    }
+
     bool IsSokuonConsonant(wchar_t c)
     {
         // Sokuon triggers on a doubled ROMAJI consonant only ("kk" → っk,
@@ -141,6 +147,9 @@ namespace romaji
         size_t i = 0;
         while (i < romaji.size())
         {
+            // A trailing laugh suffix must not consume one w as sokuon.
+            // A following vowel still permits ordinary forms such as wwa.
+            if (IsTrailingLaughter(romaji, i)) return {hira, std::wstring(romaji.substr(i))};
             bool matched = false;
             const size_t maxLen = (std::min)(static_cast<size_t>(kMaxKey), romaji.size() - i);
             for (size_t len = maxLen; len >= 1; --len)
@@ -249,6 +258,7 @@ namespace romaji
         size_t lastStart = 0;
         while (i < romaji.size())
         {
+            if (IsTrailingLaughter(romaji, i)) break;
             bool matched = false;
             const size_t maxLen = (std::min)(static_cast<size_t>(kMaxKey), romaji.size() - i);
             for (size_t len = maxLen; len >= 1; --len)

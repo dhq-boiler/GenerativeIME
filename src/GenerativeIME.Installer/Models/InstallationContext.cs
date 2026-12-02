@@ -1,4 +1,4 @@
-namespace GenerativeIME.Installer.Models;
+﻿namespace GenerativeIME.Installer.Models;
 
 /// <summary>
 ///     State shared across wizard pages. The mode selected on ModeSelectPage
@@ -15,8 +15,8 @@ public sealed class InstallationContext
 public enum UpgradeMode
 {
     /// <summary>
-    ///     Nothing terminated. If a DLL is locked, install fails cleanly and the
-    ///     user is told which app is holding it — they close it and retry.
+    ///     No processes terminated. Mapped old files are relocated while new
+    ///     files are installed. Existing hosts adopt the update on next launch.
     /// </summary>
     Safe = 0,
 

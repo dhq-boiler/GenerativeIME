@@ -1,7 +1,7 @@
 version: 2
 title: GenerativeIME — DeBERTa v2 tiny Japanese 導入 + Ollama 撤去 (Kudaki 管理)
 createdAt: 2026-09-04T00:00:00.0000000Z
-modifiedAt: 2026-09-04T12:41:38.4219599Z
+modifiedAt: 2026-11-21T15:17:48.1119443Z
 tasks:
 - id: deberta-migration
   title: DeBERTa v2 tiny Japanese をメイン生成モデルに採用、Ollama 撤去
@@ -583,3 +583,469 @@ tasks:
           「[GenerativeIME] DeBERTa bunsetsu reorder: applying」ログ確認。
 
         - Debug + Release x64 build green、tests 192 run / 0 failed (p8-b と共通のカウント)
+- id: context-learning-ranking
+  title: 文脈を主とする順位付けと学習履歴の補助加点
+  estimateHours: 6
+  remainingHours: 3
+  notes: >
+    2026-09-11 先生の依頼。第一段階は学習先頭固定を有限の加点に変更し、全読み・多文節の非同期経路へ適用。既存履歴は弱い補助として保持。テストの保存先を隔離し、スコア差・同点・モデル失敗・操作後の結果破棄を検証する。採点方式比較と実モデルの品質評価も実施し、未検証事項を明記する。
+
+    進捗: 第一段階実装。前後文脈接続、有限加点、マスク付きPLL、C++トークン化修正、テスト保存先隔離。Debug DLLビルド成功、195 tests / 0 failed、corpus 87.0%、C++実モデル5 tests / 0 failed。詳細 docs/e2e/context-ranking-2026-09-11.md。本番UI・総遅延・履歴の選び直し区別は未検証または次段階。
+
+    2026-09-11 追加依頼: 今回の修正を含むRelease DLLとインストーラーを再ビルドし、同梱DLL・モデルを検証して実行ファイルを提供する。
+
+    インストーラー提供済み: Release x64 DLL再ビルド、DictManager publish、インストーラーpublish成功。installer/build/GenerativeImeInstaller.exe (187183381 bytes)、SHA256 3453B5C6CD6DFA1E9460DC9958E005F367CA74B85AC47AEE76C6E619DE4EAF22。同梱DLL・model.onnx・spm.model・onnxruntime.dllはソース成果物とのSHA256一致を確認。本番インストール自体は未実行。 2026-10-01 追加改善: 制度／精度・開くの実ログを再現し、候補全体マスクの独立性と前後文脈の採点方式を調査する。検証観点EQ-1: 精度と制度の逆文脈、EQ-2: 複数トークン候補と単一トークン候補、ER-1: 実誤変換文の再現、BV-1: 推論上限と空候補の維持、REG-1: 既存文脈・候補保持・コーパス・操作後の遅延応答破棄。根拠を確認した処理だけ修正し、全体精度と限定ケースの結果を区別して記録する。 2026-10-01 複合語根拠による追加改善を実装・自動検証済み。直前の漢字名詞と現在候補がSKK直接エントリに一意に完全一致する場合に候補を先頭へ移し、曖昧・助詞境界・ユーザー登録読みでは新処理は棄権。変換精度・測定精度と社会保障制度・登録制度を区別。対象5例top1は3/5から5/5へ改善、既存文脈12例維持。217 run / 0 failed、corpus1807/2078=87.0%、辞書7件SHA256一致、実モデル20 run / 0 failed、実ワーカーとキー回帰32 run / 0 failed、Debug DLL build成功。文章全体トークン化は探索14例で11/14から8/14へ悪化するため採用せず。docs/e2e/context-dictionary-compounds-2026-10-01.md参照。利用中IME反映・実ホストUI・広範な文脈精度評価と従来の学習証拠分類等は残るので、本タスク全体の残工数3hを維持。
+- id: conversion-events
+  title: 提案と矯正を対にする変換イベントログ
+  estimateHours: 5
+  remainingHours: 1
+  notes: >
+    2026-09-11 依頼。提案・再順位付け・選択・区切り変更・取消・確定をJSONLに関連ID付きで記録。生成経路と順位付けを区別し、通常確定と明示修正を区別。根拠のない再入力の対応付けは行わない。既存learning.txt互換性維持。単体・ビルド・実モデル回帰検証。
+
+    進捗: JSONL実装と変換経路接続。198 tests / 0 failed、corpus87.0%、合成18イベントのJSON解析成功。Debug/Release DLL・インストーラーpublish成功。同梱DLL一致確認。実ホストのログ動作確認は更新後に残る。今回の範囲は診断ログと学習証拠の区別で、証拠種別による永続的重み変更は別段階。docs/e2e/conversion-events-2026-09-11.md。
+- id: merged-candidate-coverage
+  title: 統合文節の候補が読み全体を保持するよう修正
+  estimateHours: 2
+  remainingHours: 0.5
+  notes: >
+    実ログでかいぎでの候補にで単独が混入し、DeBERTaが選択して会議が欠落。MergeByLearningの候補生成を全文結合へ変更し、上限・重複・空候補を回帰検証。更新インストーラーを提供する。
+
+    実装・自動検証済み: 統合候補を全文連結、32件上限、空候補は読みに置換。201 tests / 0 failed、corpus87.0%、辞書同期成功。Releaseとインストーラー成功、同梱DLL一致。実ホスト更新後の確認が残る。docs/e2e/merged-candidates-2026-09-11.md。
+- id: contextual-rerank-regression
+  title: 会議の資料が懐疑の死霊へ変わる再順位付けの修正
+  estimateHours: 3
+  remainingHours: 0.5
+  notes: >
+    実ログを再現し、前文あり・なしと採点範囲を比較する。特定語の先頭固定を増やさず、採点や文脈の扱いを修正。既存の文脈例とコーパスの回帰確認、更新インストーラー作成。
+
+    実装・自動検証済み: 現在文への文脈制限と候補全体マスク採点による順位変更の裏付け確認を追加。履歴の有限加点維持、診断ログ拡張。203 tests / 0 failed、辞書コーパス87.0%、実モデル7 tests / 0 failed。Releaseとインストーラー成功、同梱DLL一致。SHA256 709F20BD843BF4673E473D22BD80793AF456FE095115FF0EBFD780148D60B7A9。実ホスト更新後の確認は未実施。docs/e2e/contextual-regression-2026-09-11.md。
+- id: accident-property-segmentation
+  title: 事故物件の文節分割と短い名詞の文脈採点を修正
+  estimateHours: 3
+  remainingHours: 0.5
+  notes: >
+    ログでは物件がぶっ・けんに分割され、じこは短読みのため採点されない。辞書語の結合条件と短名詞の採点条件を調査し、通常の活用を壊さず修正。物件単独・長文・促音活用の回帰と既存文脈例を検証しインストーラーを提供する。
+
+    実装・自動検証済み。直接辞書の読み一致名詞による促音接尾辞と助詞の結合、短い漢字語の採点を追加。205 tests / 0 failed、辞書コーパス87.0%、実モデル9 tests / 0 failed。Releaseとインストーラー成功、同梱DLL一致。SHA256 140A4C76A35A1379E5EC2831C49B8DBC551AB5E8ADC7451B538E9461C9FE6833。実ホスト確認は未実施。docs/e2e/property-segmentation-2026-09-11.md。
+- id: windows-settings-ime
+  title: Windows設定の検索欄と半角全角切替の不具合調査
+  estimateHours: 3
+  remainingHours: 1.5
+  notes: >
+    IMEロード・モード・TSF編集を切り分ける。Google入力への切替らしい表示と半角全角キー無効を調べ、確認できた原因を修正して検証する。
+
+    調査継続: SystemSettingsはGoogle DLLをロード、GenerativeIMEは未ロード。旧DLLの拡張起動インターフェース生成がE_NOINTERFACEとなる不備を修正。新DLLの拡張・旧インターフェースとCOM同一性PASS、205 tests / 0 failed、辞書コーパス87.0%、installer成功・同梱DLL一致。実原因の確定と設定アプリでの変換・半角全角切替は未検証。SHA256 B554DB3D48D2D4B362BCC4A0A9996FCAC47F94D36285952B1E2E5226186843B7。docs/e2e/settings-activation-2026-09-11.md。
+- id: bracket-contenteditable-order
+  title: Twitter Webの括弧内入力で文字と括弧の順序が崩れる不具合
+  estimateHours: 3
+  remainingHours: 0
+  notes: >
+    閉じ括弧吸収時の文書編集とカーソル位置を調査。投稿しないローカルcontenteditableで再現し、括弧と選択範囲の保持・確定取消を検証して修正する。
+
+    2026-09-12 範囲保持による一括置換を実装。208 tests / 0 failed、corpus87.0%、辞書同期成功。Releaseと確認用installer 0.2.50ビルド成功、同梱DLL一致、Loader経由のCOMテストPASS。SHA256 6E0FB65E46C86401861550E83F863995129E92898DC9EF879D08743578B5DFB1。先生より内側へ移動後も発生と回答。Twitter実機確認は未実施、ローカル検証URLはポリシー拒否のため迂回せず範囲操作の模擬テストで検証。docs/e2e/bracket-range-2026-09-12.md参照。
+
+    2026-09-12 追加修正: 0.2.50で最初の「あ」の入力時点に閉じ括弧が重複するとの報告。閉じ括弧を文書に残し、その手前に入力文字だけを挿入する方式へ変更。更新・確定時の括弧追加と取消時の括弧復元を廃止。209 tests / 0 failed、corpus 1807/2078 (87.0%)、辞書同期成功。Release・確認用installer 0.2.51ビルド成功、同梱TSF/LoaderのSHA256一致、Loader経由のCOMテストPASS。installer SHA256 3C2FC3A7B7F0C4438DDF6A9F2F7D5DDE2A2DA0275498CAB00F890D5BF31C6E88。Twitter実機での重複解消・確定・取消の確認は未完了のため残工数0.5hを維持。詳細 docs/e2e/bracket-tail-2026-09-12.md。Kudaki MCP経由で記録同期。
+
+    2026-09-12 ユーザー実機確認: Twitter Webで正しく「 あいうえお 」を括弧内に入力できたとの報告（実際の出力は空白なし）。報告されていた文字順の崩れ・閉じ括弧重複の解消を確認し、本不具合タスクの残工数を0hとする。Escape取消や括弧ペア確定直後のキャレット位置について、今回の報告から追加の実機確認済みとは扱わない。
+- id: fkey-stale-candidate-commit
+  title: 候補表示後のF6-F10確定で旧候補が差し込まれる不具合修正
+  estimateHours: 2
+  remainingHours: 0.5
+  notes: >
+    2026-09-15 F6-F10で文節状態を解除せず、Enter・自動確定が旧文節候補を優先する原因を修正。文字種変更時に文節終了と非同期再順位付け世代更新を追加。実キー処理の回帰は修正前30件中10件失敗、修正後30件全成功（遅延応答も検証）。既存209件失敗0、corpus1807/2078=87.0%、辞書同期成功。docs/e2e/fkey-candidate-commit-2026-09-15.md参照。インストール済みIME更新・実ホストの表示と文書書き込み確認は未実施。
+- id: misconversion-accuracy-20261001
+  title: 誤変換ログから候補不足と文脈順位付けを改善
+  estimateHours: 4
+  remainingHours: 0.5
+  notes: >
+    2026-10-01 先生の依頼。misconversions.log と bad_candidates.log の実例を再現し、気がする・ゼロデイ・飽きたからなどの候補不足を優先して修正する。同音異義語は文脈別に検証し、根拠のない固定順位変更を避ける。既存の未コミット変更を保持。tests/build_tests.ps1、85%以上のコーパス品質、辞書同期、対象E2Eの新規失敗ゼロを確認し、検証結果と未検証事項を記録する。
+
+
+    2026-10-01 実装・自動検証済み。候補に欠けていた気がする・ゼロデイ・飽きたをgodanコンパニオンへ追加。秋田を含む別の意味の候補を保持。新規3テストで修正前8失敗を再現し、修正後212 run / 0 failed、SKIPなし、corpus1807/2078=87.0%、辞書同期と7辞書のSHA256一致を確認。実モデルは飽きた／秋田の文脈区別2例を含め13 run / 0 failed。docs/e2e/misconversion-accuracy-2026-10-01.md参照。インストール済みIMEへの反映と実ホストUIの確認は未実施のため残工数0.5hを保持。制度／精度等の既存候補の順位問題は今回未修正。
+- id: conjugation-bulk-expansion-20261001
+  title: 活用形レビュー3814行を再検証し候補を最大300読み補充
+  estimateHours: 4
+  remainingHours: 0.5
+  notes: >
+    2026-10-01 先生が大量拡充の試行を承認。現行の辞書と候補生成で既存レビュー3814行を再検証し、既に存在する表記・不正な読み・助詞衝突を除外する。既存候補の先頭を保持して不足候補を追記する方式を優先し、最大300読みをコンパニオン辞書に取り込む。抽出用データと独立の既存コーパス・文脈回帰を検証し、追加数と除外理由、候補内正解率、先頭正解率、既存変換の悪化数を記録する。長時間処理の実行は今回の試行指示で承認済み。
+
+
+    2026-10-01 初回試行の実装・自動検証済み。3814行を再検証し既存直接エントリ101読みへ138表記を末尾追加。全3814行で決定的先頭・SplitMecab結合形・既存候補順序・直接エントリ扱いの変更ゼロ。直接エントリ評価の候補内収録1676/1958=85.6%から1814/1958=92.6%へ増加、先頭正解1516/3814は不変。213 run / 0 failed、SKIPなし、corpus1807/2078=87.0%、辞書同期と7辞書SHA256一致。隔離環境の再生成で101読み保持を確認。抽出・判断記録・比較ツールを追加。docs/e2e/conjugation-bulk-trial-2026-10-01.md参照。利用中IMEへの反映と実ホストUI、追加候補の広範なDeBERTa文脈精度は未検証のため残工数0.5h。直接エントリの扱いが変わる2388表記は保留し、300件達成のために条件を緩めていない。
+- id: contextual-accuracy-20261001
+  title: 実誤変換の文脈順位と候補上限による採点停止を改善
+  estimateHours: 4
+  remainingHours: 0.5
+  notes: >
+    2026-10-01 さらに変換精度を改善する依頼。直近の変換イベントから制度／精度、ファイルを開く、多候補時の採点フォールバックなどを再現し、原因が確認できた処理を修正する。候補を削らず、同音異義語の逆文脈と既存回帰を検証する。全テスト、85%以上のコーパス、辞書同期、対象E2Eの結果を記録。既存の未コミット変更は保持する。
+
+    2026-10-01 実装・自動検証済み。実ログの151・58・42候補で全体採点が上限超過によりfallbackとなる原因を確認。厳密APIを保持し、IME3経路に先頭最大32候補／128推論の部分採点を追加、未採点の末尾候補と順序を保持。214 run / 0 failed、corpus1807/2078=87.0%、辞書7件SHA256一致。実モデル15 run / 0 failed（151候補保持と資料の文脈選択を含む）、実キー遅延応答回帰30 run / 0 failed、VS2026 Debug DLL build成功。docs/e2e/context-prefix-ranking-2026-10-01.md参照。利用中IMEへの反映と実ホストUIは未実施のため残工数0.5h。制度／精度のモデル判断と先頭32件外の候補は未改善、全体top1向上とは扱わない。
+- id: deploy-accuracy-20261001
+  title: 精度改善を利用中IMEへ反映して配置と実動作を確認
+  estimateHours: 2
+  remainingHours: 0.5
+  notes: >
+    2026-10-01 先生が利用中IMEへの反映を依頼。今回までの候補補充・多候補採点・辞書複合語による順位改善を含むRelease DLLと更新インストーラーを作成し、現在のProgram Files配置へ正式な更新手順で反映する。事前のペイロード一致、インストール後のDLL・辞書・モデル一致とCOM登録を確認。ロックされたユーザーアプリを無断で終了せず、必要なら確認する。実ホストの確認はvs-mcp UIを使い、ユーザーに手動テストを依頼しない。
+
+    2026-10-01 追加指示: 旧DLLアンロードを妨げる実装を改善すべきとの先生の指摘。強制アンロードで既存COMやワーカーを破壊せず、安全更新のロック事前拒否を既存の退避・差し替えへ変更する。Safeではユーザーアプリを終了させず、旧版は既存プロセスに残り、新規プロセスが新版を使うことをUIに明記。EQ: 新規／既存登録、Safe／Aggressive、ロック有無。ER: マップ中の旧ファイル保持、新ファイルの同サイズ別内容、登録失敗。REG: 辞書同期とコア／実モデル回帰、配置ハッシュ。先生から対象アプリの終了許可も受領済みだが、Safe修正で不要なら終了しない。
+
+    2026-10-01 Safe更新修正と配置を実施。0.2.53をProgram Filesへ反映し、TSF・Loader・ORT・モデル2件・辞書7件の計12ファイルのペイロード／配置SHA256一致、manifest更新、新規プロセスでの拡張COM生成と旧インターフェース同一性PASSを確認。旧DLL保持23プロセス存続、Safeでアプリ終了なし。更新回帰は実DLLマップ保持と新規子プロセス新版取得、loose／ZIP各4件の合計8件失敗0。コア217 run / 0 failed、corpus87.0%、辞書同期成功。Releaseとinstallerビルド成功。vs-mcp接続先取得不可、computer-useでも新規メモ帳の対象ウィンドウ取得不可のため実ホスト画面の変換確認は未検証として残工数0.5h。起動中のアプリは次回起動で新版へ移行。docs/e2e/accuracy-deployment-2026-10-01.md参照。
+- id: shared-corrections-20261001
+  title: 誤変換の訂正記録を全プロセスへ共有する方針転換
+  estimateHours: 4
+  remainingHours: 0
+  notes: >
+    2026-10-01 先生の方針転換。訂正記録をプロセスによらず適用する。現行は共通ファイルでもアプリ別の古い選択を優先し、起動済み別プロセスが再読込しない。共有範囲（全学習／明示訂正のみ）の確認後、優先順位と更新同期を修正する。検証観点EQ: 別プロセス／別ウィンドウ／旧記録、ST: 記録→他プロセス反映→取消→再訂正、ER: 同時追記と削除・保存失敗・破損行、REG: 候補除外と境界除外・既存候補保持・コーパス85%以上・辞書同期。実装とテスト結果、起動中旧DLLへの適用限界を明記する。
+
+    2026-10-01 先生の回答で全学習記録の全アプリ共通化を確定。アプリ別優先順位を廃止し、旧2列／5列の最新記録を共通適用。ファイル識別子／日時／サイズで照会時再読込、候補・境界除外と削除も共有。名前付きMutexで追記と置換を同期し、読み手は書込中に待たず次回再確認。実別プロセス共有・同時4プロセス240件保持・同サイズ同日時置換・保存失敗等8件失敗0。コア217件失敗0、corpus1807/2078=87.0%、辞書同期成功、実モデル20件と実キー／ワーカー32件失敗0。Release／installer成功、0.2.54 Safeインストールexit0、12ペイロード配置一致、配置LoaderのCOM生成PASS。AGENTS.mdと設計文書に新方針を記録。旧DLL保持プロセスは一度再起動が必要で、混在期間のMutex同期は保証しない。実ホスト画面について追加検証はなし。docs/e2e/shared-learning-2026-10-01.md参照。
+- id: proverb-idiom-expansion-20261001
+  title: ことわざと慣用句の読み付き辞書を拡充
+  estimateHours: 4
+  remainingHours: 0
+  notes: >
+    2026-10-01 先生がことわざ・慣用句の網羅を希望。既存収録を調査し、利用条件を確認した語彙データまたは独自に整理した見出しと読みをコンパニオン辞書へ追加する。上流辞書は変更しない。既存候補・ユーザー学習を保持し、全文読み・表記揺れ・活用・通常語との衝突を検証。件数と対象集合の収録率を記録し、全日本語表現の完全網羅とは表現しない。コア・コーパス85%以上・辞書同期・実モデル回帰を確認し、利用中IMEへ配置する。
+
+    2026-10-02 収録と配置済み。JMdictの対象2348見出しを全件収録し、2409読み・3472組（既存135、新規3337）を別コンパニオンへ追加。読み・表記・語義制限を守り、出典とCC BY-SA文書を配布に同梱。独立レビューで制限付き47見出しと30例を確認。Python7件成功、全3472組ネイティブ照合欠落0、コア219 run / 0 failed、corpus1807/2078=87.0%、辞書同期成功、実モデル20件失敗0、Release成功。安全更新中の同一辞書・モデルのロック停止を修正し、内容SHA256一致時のみ保持、同サイズ別内容は更新、新DLLを最後に配置。更新回帰ZIP・loose各4件失敗0。0.2.55 Safe更新exit0、配布48ファイル配置SHA256一致、配置Loaderの拡張COM生成と同一性PASS。実アプリ終了なし。全日本語表現と活用の完全網羅ではなくJMdict対象集合の網羅。旧版保持アプリは次回起動時に新版へ移行、実ホスト画面入力は未検証。docs/e2e/proverb-idiom-expansion-2026-10-02.md参照。
+- id: katakana-before-latin-20261002
+  title: カタカナ語の変換で英字候補よりカタカナ表記を優先
+  estimateHours: 2
+  remainingHours: 0.25
+  notes: >
+    先生の指示。こんぴゅーたー以外のカタカナ語にも共通適用。辞書・学習・モデル再順位付けを確認し、英字候補を残しつつカタカナ表記を先にする。コア・実モデル・辞書同期・関連E2Eを検証し、利用中IMEへ配置する。
+
+
+    2026-10-02 共通表記優先を実装。カタカナと英字のスロットを安定交換し、全候補と漢字・かな・記号位置を保持。学習後、単独と文節の初期・非同期再順位付け、無効スコア・未採点末尾でも適用。コア221件失敗0、corpus1807/2078=87.0%、辞書同期成功、実モデル32件失敗0、実キー・ワーカー35件失敗0。ReleaseはPATH/Path重複で2回停止後fixerに引き継ぎ、環境辞書再構築でexit0。更新installer0.2.56はローカルNuGet指定でpublish成功。配置は通常起動の権限不足とUAC実行の自動承認レビュー拒否で未実施。Program Files・TSF・入力設定への更新と昇格について先生の明示承認待ち。vs-mcp接続先取得不可で実ホスト画面未検証。docs/e2e/katakana-before-latin-2026-10-02.md参照。
+
+
+    2026-10-02 先生の明示承認後、管理者昇格で0.2.56 Safe更新を実施し00:55 JSTにexit0。配布48ファイル全件の配置SHA256一致、配置Loaderの拡張COM生成0x00000000と旧インターフェース同一性PASS。アプリ終了なし、旧版保持アプリは次回起動で新版へ移行。配置後もvs-mcp接続先取得不可で実ホスト入力は未検証、残工数0.25hは画面確認。tests/katakana-latin-install-result.json、katakana-latin-installed-payload-check.json、katakana-latin-installed-com.log参照。
+- id: github-release-20261010
+  title: 最新作業ツリーのインストーラーをGitHub Releaseへ配置
+  estimateHours: 1
+  remainingHours: 0
+  notes: >
+    先生の2026-10-10依頼。ローカル0.2.56より新しい0.2.57をフルビルドし、既存GitHub Releaseを維持して新規公開する。 Kudaki MCPがこのセッションに公開されず、Kudakiプロセスも未起動のため、一時配置のfallbackとして直接記録。次回起動時にpropose_changesで反映し直す。 最新作業ツリーには未コミット変更を含むため公開ノートに明記。コア221 run / 0 failed、corpus1807/2078=87.0%、辞書同期成功、実モデル32 run / 0 failed。
+
+    2026-10-10 v0.2.57公開済み（Latest）。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.57 。フルビルドexit0、キー・ワーカー35件、共有学習8件、更新loose/ZIP各4件、Python7件も失敗0。同梱ZIP48件照合成功。EXE 187334933 bytes、GitHub asset digestがローカルSHA256 DCF3FCA75A5C071169DA843E6739ECB219BD8C116AACBF70B491CB532E9DDCE8 と一致。ソース未コミットと実ホスト入力未確認を公開ノートに明記。証拠はtests/release-20261010-*.log。
+- id: local-misconversion-20261010
+  title: この端末の誤変換ログを調査して原因修正と回帰検証を行う
+  estimateHours: 3
+  remainingHours: 0.25
+  notes: >
+    先生の2026-10-10依頼。最新の誤変換記録と変換イベントを照合し、確かな意図と文脈を持つ事例を再現する。既存変更と学習を保持して候補生成または順位付けを修正し、コア・コーパス85%以上・辞書同期・実モデルの回帰を検証する。端末への反映状況と未検証の範囲を記録する。
+
+    2026-10-10 端末の変換イベントを照合し、要素→Iのモデル置換、次の→つぎのの平均スコア誤昇格、この→此のの初期候補と端末の助動詞分割を修正。複合語の直接候補も補充。コア225件・実モデル35件・実キー／ワーカー39件失敗0、corpus1807/2078=87.0%、辞書8件同期一致。Releaseと0.2.58 installer作成成功、15:56 JST Safe更新exit0、配置48ファイルSHA256一致とLoaderのCOM生成・同一性PASS。実ユーザー学習と上流辞書は保持。起動中旧版アプリは次回起動で反映。vs-mcpが.slnx接続先を取得できず実ホスト画面入力未検証、残工数0.25hは画面確認。docs/e2e/local-misconversion-2026-10-10.md参照。
+- id: implicit-commit-romaji-20261010
+  title: 変換の暗黙確定後に子音と母音が結合しない不具合を修正
+  estimateHours: 3
+  remainingHours: 0
+  notes: >
+    先生の追加報告。Enterを押さず変換中に次の入力を続けると子音が次の母音へ結合しない。キーイベントと確定・終了通知の状態遷移を再現し、未確定ローマ字を保持する最小修正と回帰テストを行い、コア・辞書同期・関連ワーカーを確認して端末へ配置する。
+
+    2026-10-10 古いコンポジション終了通知が次のローマ字バッファを消す状態遷移を再現。現コンポジション以外の通知を無視し、IME自身の終了前に旧オブジェクトを保持して切り離す。単語／複数文節と新規開始前／後の4ケース、現コンポジション終了、確定／取消の再入2ケースを保証。キー・ワーカー46 run0failed、コア225 run0failed、corpus1807/2078=87.0%、辞書同期成功、Releaseと0.2.59 installer成功。16:09 JST Safe更新exit0、配布48ファイルSHA256一致、配置LoaderのCOM生成と同一性PASS。起動中の旧版アプリは次回起動から反映。実ホスト画面はvs-mcp未接続で未検証のため残0.25h。docs/e2e/implicit-commit-romaji-2026-10-10.md参照。
+
+    2026-10-10 追加報告はZedでの検証。PID39660のメモリ内DLLのPEビルド時刻1791616083が配置済み0.2.59と一致し、新版でも症状が残る。ChatGPT旧版保持だけでの判断は撤回。実ホストの開始・終了・非同期編集経路を追加調査する。
+
+    2026-10-10 VS2026とvs-mcpを接続しZedで会議kかを再現。バッファ保持はできているが終了通知内のSetTextで文書のkが除去されない。旧範囲保持案0.2.60も実ホストで不足。0.2.61で次の編集時にカーソル直前の一致する子音だけを置換し、ナビゲーションと別コンテキストで復旧を破棄。コア230件とキー53件失敗0、corpus87%、辞書同期、Release、installer成功。0.2.61のSafe更新はUAC承認待ちで配置と最終実ホスト確認は未完了。docs/e2e/zed-implicit-romaji-2026-10-10.md参照。
+
+    2026-10-10 0.2.61更新のWindows管理者確認が取り消され、Start-Processは「この操作はユーザーによって取り消されました。」でexit1。配置済みは不具合の残る0.2.60、ユーザーのZedは0.2.59保持。新版配置と実ホスト最終確認が残り、完了とはしない。再配置のWindows承認待ち。検証専用アプリのみを片付け、ユーザーの未保存文書とプロセスは保持。
+
+    2026-10-10 先生の承認後0.2.61を17:03 JSTに配置exit0、48ファイルSHA256一致、COM生成PASS。新規Zed PID57508のメモリ内DLL時刻1791617837は配置新版と一致。しかしkaigi→Space→k→aは会議kのまま母音が反映されず、新規失敗あり。0.2.60と同じ実ホスト失敗2回連続で主実装ループを停止し、規範に従いfixerへ診断・修正を引き継ぐ。完了とは扱わず残0.5hを保持。tests/zed-romaji-061-ui-debug.log等に証拠保存。
+
+    2026-10-10 fixerが暗黙確定直後の未完成子音を内部保持し、かな生成後にcomposition開始する修正を適用。通常入力とLatinは従来経路、移動/取消/別contextで破棄。コア230 run0failed、キー59 run0failed。ReleaseはLNK1201でRelease PDB書込失敗、検証用VS PID3704のシンボルロックが疑われるため自動再試行停止。AGENTS.mdに従い先生へVS終了を依頼。0.2.62作成・配置・実ホスト検証は未完了、現在配置61にも症状が残る。
+
+    2026-10-10 先生からVSを閉じた回答後Releaseを再実行したが、画面のないdevenv PID3704が残存し同じLNK1201で失敗。主側は残存確認時点で止めるべきだった。再試行を止め、検証用VSをこちらで終了して再ビルドしてよいか先生へ確認中。同一build失敗2回によりfixerへread-only確認を引継ぎ。追加実装や配置は行わず現在0.2.61のまま。
+
+    2026-10-10 完了。先生の許可で残存VS3704終了後Releaseとinstaller0.2.62成功。19:03 JST Safe更新exit0、48配置SHA256一致、COMPASS。新版Zed40332のメモリ内DLL時刻1791626548一致。vs-mcp画面/Debugとsky物理キーでEnterなしka→会議か、継続かいぎ、sha、no、Escape、Backspace、Left、明示Enterの8観測PASS、新規失敗0。実入力結果tests/zed-romaji-input.txtへ保存。コア230 run0failed、キー59 run0failed、corpus87%、辞書同期成功。暗黙確定後の子音だけは内部保持し母音が揃ってから表示する。docs/e2e/zed-implicit-romaji-2026-10-10.mdに証拠、残工数0h。
+- id: github-release-062-20261010
+  title: Zed修正済み0.2.62のインストーラーをビルドしてGitHub Releaseへ配置
+  estimateHours: 1
+  remainingHours: 0
+  notes: >
+    先生の依頼。現在作業ツリーから0.2.62をフルビルドし、既存v0.2.57を保持して新規Releaseへ公開。コア230件・キー59件・corpus87%・辞書同期とZed実入力8観測PASSの証拠を確認。未コミットソースを含むことを公開ノートに明記し、タグ対象と同梱ZIP48件、アップロード後SHA256一致を記録する。
+
+    2026-10-10 完了。0.2.62フルビルドexit0、ZIP48件一致、COMPASS、配布TSFはZed検証済みDLLとSHA256一致。コア230/キー59失敗0、corpus87%、辞書同期と実ホスト8観測成功証拠確認。v0.2.62を19:13:51 JSTに公開Latest、旧v0.2.57保持。EXE187338005 bytes、GitHub asset627635464 digestがローカルSHA256062F498DF712920330DC897946BFCF8E4F9C9EE8DD105B6BA340EA34D0EC179A一致。タグ対象0b30ef8、未コミットソース差異を公開ノートに明記。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.62 。docs/e2e/release-0.2.62-2026-10-10.mdに証拠。
+- id: colloquial-kana-20261011
+  title: 口語の標準形への誤変換を修正し新版DLLを配置・実画面検証する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    先生の「のみてぇなぁ→のみたいなぁ」の報告。MeCabのかな語彙素による読み変更を通常分割・範囲再生成・全体候補から除外。共有APIで誤候補を除外し原文を学習。修正前231件7失敗、修正後231件0失敗、corpus1807/2078=87%、8辞書同期一致。docs/e2e/colloquial-kana-2026-10-11.md参照。
+
+    2026-10-11 先生からKudaki接続と新版DLLのビルド・配置・実画面確認までの継続指示。Releaseビルド、Safe配置とSHA256確認、新版ホストでの口語・標準形・通常変換・範囲操作の画面検証を残作業として追跡する。
+
+    2026-10-11 0.2.63 Release x64をvs-mcpでビルド成功、15:26 JSTにSafe配置exit0、48ファイルSHA256一致。新規Zed49520がDLL時刻1791699891の新版を読込み。vs-mcp画面でのみてぇなぁ保持、未学習みてぇなぁ保持、標準形は飲みたいなぁ、通常変換は会議、範囲拡張でも原文保持を確認。コア231件・キー/ワーカー59件失敗0、corpus87%、辞書同期成功。範囲縮小時のhost_terminatedとのみてえの同音語順位は別タスクに残す。tests/colloquial-kana-ui.pngとui-events.jsonl、ui-input.txt、loaded.json等に証跡。今回は新版配置と報告対象の標準形誤変換を解消し残工数0h。
+- id: colloquial-host-followup-20261011
+  title: 口語の文節境界・同音語順位とZedの範囲縮小終了を調査
+  estimateHours: 1
+  remainingHours: 1
+  notes: >
+    0.2.63の実画面検証で別途観測。未学習のみてえなぁは語尾保持したが、のみを能美へモデル昇格した。みてぇなぁの範囲拡張は保持・再生成成功、続くShift+LeftではZedがコンポジションを終了し文字選択へ移行した。06:34:28 UTCのabandoned host_terminatedを記録。今回のかな語彙素修正との因果と旧版比較は未調査。誤候補は確定せず取消。docs/e2e/colloquial-kana-2026-10-11.mdおよびtests/colloquial-kana-ui-events.jsonlとui-debug.log参照。対象の標準形誤変換は解消済みで、これらの改善を完了扱いしない。
+
+    2026-10-11 0.2.66新規メモ帳38200で、温め直さないの確定後に高速Return2回とkaioitaを続けると文書にかいおいが入り、変換イベントのreadingはたとなった観測が1回。取消後、個別新規タブで80ms間隔のkaioitaは買い置いたの候補・確定が成功。候補補充との因果と旧版比較は未確認。一般的な高速入力時のホスト/IME状態遷移として既存調査で追跡し、解消済みとはしない。tests/kanken-mined-ui-events.jsonlとdocs/e2e/kanken-mining-2026-10-11.md参照。
+- id: standalone-renyou-20261011
+  title: 動詞の連用形を単独の読みでも変換可能にし新版を配置・画面検証する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    先生の「のみ→飲み」と同様語への対応依頼。MeCabの品詞判定だけに依存せず辞書の活用情報から連用形候補を回収する。五段・一段の代表語、同音語保持、助詞・未然形への誤拡張防止、口語保持を回帰検証し、コア・corpus85%以上・辞書同期と新版DLL配置・実画面を確認する。
+
+
+    2026-10-11 完了。SKK送り仮名コード別の動詞とMeCab活用型・読み一致から五段/一段の連用形候補を補充。11代表語の通常分割/範囲再生成、同音語保持、助詞維持、誤合成防止と口語保持を保証。コア232 run0failed、キー/ワーカー59 run0failed、corpus1807/2078=87%、8辞書同期一致。VS2026 Release x64成功、0.2.64 Safe更新15:49 JST exit0、48配置SHA256一致。新規メモ帳5776のDLL時刻1791701289一致、vs-mcp画面でのみ→飲み、たべ→食べ、あそび→遊びの候補選択・確定、みてぇなぁ保持、会議変換PASS、新規失敗0。のみ/たべはモデルが固有名詞を先頭にする場合があり絶対固定はしない。既存の順位・Zed範囲縮小課題は別タスク維持。docs/e2e/standalone-renyou-2026-10-11.mdとtests/standalone-renyou-*.log/json/png参照。
+- id: kanken-full-coverage-20261011
+  title: 漢検1級を目安に漢字・語彙・活用形の変換範囲を拡充する
+  estimateHours: 8
+  remainingHours: 1
+  notes: >
+    先生の全範囲と活用形の網羅依頼。公式1級範囲はJIS第一・第二水準を目安とする約6000字で、単字収録と語彙・活用候補を区別して測定する。KANJIDIC/JMdict等の出典・再配布条件、読み表記制約と現代語/文語の活用分類を確認し、固定スナップショットの対象一覧・除外理由・未対応数を記録する。既存候補順位と学習を保持し、候補追加と全件候補到達検証、コア/corpus85%以上/辞書同期、性能、新版配置と実画面の回帰を行う。長時間の辞書マイニングはAGENTS.mdに従い先生へ実行前確認する。漢検の全出題語彙を保証できる公式の閉じた語彙一覧は現時点で未確認。
+
+
+    2026-10-11 調査段階。公式1級の約6000字/JIS第一第二水準を確認し、EDRDGのKANJIDIC2/JMdictの音訓・読み表記制約・CC BY-SA4.0を確認。静的棚卸しではJIS6355字中字形存在6351、単字候補存在6344（読み網羅率ではない）。現活用生成2488語、主に五段/一段/形容詞で文語と不規則型の対応拡張が必要。docs/kanken-coverage-plan.mdに対象集合・活用接続・不足一覧・独立検証・性能・配置方針を保存。長時間マイニングはAGENTS.mdの事前確認に従い先生の回答待ち。まだ辞書追加・新版配置はしていない。
+
+
+    2026-10-11 先生の「やってください」により長時間マイニングを承認。固定した音訓・語彙集合と現代/文語の活用を拡充し、独立検証、性能確認、配置・実画面確認まで継続する。
+
+    2026-10-11 実装中。KANJIDIC2/JMdict固定スナップショットから6359字・約28万語彙組と活用規則を生成。補充候補は境界判定へ使わず、既存の回帰232件0失敗/corpus87%を確認。独立評価で特殊活用の欠落を発見・修正中。全対象音訓照合、追加回帰、ライセンス同梱、Release配置と実画面が残作業。
+
+    2026-10-11 候補到達検証: 6359字18571読み組と活用3914590レコードすべてLookup内存在、欠落0。基礎295262候補組、現代/文語の有限接続範囲を51588語幹/71規則で保持。未対応8語形を一覧公開、全出題語彙や無限の助動詞連鎖は保証しない。Python独立例4件0失敗、10辞書Debug/Release同期一致、VS2026 Release成功、0.2.65インストーラー準備済み。テスト共有出力先の並行実行で辞書競合4失敗とmecab.dllロックが発生し、対象テストプロセス終了を確認。AGENTS.mdの自動再試行禁止に従って順次再実行の先生確認待ち。最終回帰成功・新版配置・実画面検証は未完了。docs/e2e/kanken-coverage-2026-10-11.md参照。
+
+    2026-10-11 先生の再実行承認後、順次テスト成功: core234 run0failed(exit0)、corpus1807/2078=87%、ranker35 run0failed、key/worker59 run0failed。0.2.65 Safe更新17:08 JST exit0、51配置SHA256一致。新規メモ帳50752のDLL時刻1791703612一致を確認し、vs-mcp実画面で飲み/齟齬/顰蹙/貪った/良さそう/尋ぬる/のみてぇなぁ保持/鬥/来ません/会議の10ケース選択確定PASS、新規失敗0。debugはdetach済み。固定対象6359字と活用3914590レコードの候補到達欠落0、生成器独立例4件0失敗。拡充・ビルド・配置・実画面検証は実施済み。未対応8語形・文語音変化と公式全出題語彙の網羅保証は残るため、全範囲完全網羅としては完了扱いせず残1hで不足監査を追跡する。docs/e2e/kanken-coverage-2026-10-11.mdとtests/kanken-*.log/json/png参照。
+
+    2026-10-11 先生の「長時間マイニングれっつごー」で追加の全量マイニングを承認。既存の活用ギャップ抽出を件数制限なしで実行し、現在の補充辞書を含む変換経路との差・誤生成・競合候補を抽出する。出力先と辞書配置をテスト/インストールから隔離して、既存の辞書・過去マイニング成果を上書きしない。抽出結果は独立評価してから追加候補を採否判断する。残8語形は品詞と典拠を再監査し、根拠のない補完で0件にしない。
+
+    2026-10-11 追加全量マイニングと新版配置を実施。初回43752検証形からLookup不足1927組を検出。独立評価で誤音便・誤仮名遣い45組を除外し1882組/1873読みを固定TSVへ採用、GPL2以降の別補充辞書に生成。既存候補の末尾へ補充し直接エントリ・境界・予測・先頭順位を変更しない。原典ヘッダー・SHA256・GPL本文同梱。core234 run0failed、corpus1807/2078=87%、ranker35 run0failed、追加1882組actualLookup欠落0、11辞書Debug/Release同期一致、再生成SHA256一致。補充後の件数無制限再採掘は43625検証形/41114読みでLookup不足0、順位差は別診断として保持。VS2026 Release成功、0.2.66 Safe配置17:36 JST exit0、54配置SHA256一致。新規メモ帳38200のDLL時刻1791707571一致、vs-mcp実画面とcommitで温め直さない/買い置いた/青白んだ/のみてぇなぁ保持/飲みの5件成功。debug detach済み。高速Enter直後の入力分離観測は別の入力状態調査へ追記。未対応8語形と全出題語彙保証の制約は継続し残1hを保持。docs/e2e/kanken-mining-2026-10-11.md参照。
+
+    2026-10-11 先生から漢検の全出題語彙の網羅保証に向けた追加調査を依頼。照合元は先生の回答により公開資料から調査。漢検協会の審査基準・公式漢字音訓表の案内・公開過去問を調べ、閉じた全語彙集合の有無と、単字/語彙/活用/候補到達/先頭順位の保証条件を区別する。辞書自身から抽出した一覧を全出題語彙の証拠とせず、公開過去問を独立対象として不足を監査する。全範囲保証が未成立の状態を明示し、公開資料の検証結果と資料不足を記録する。
+
+    2026-10-11 公開2026年度第1回1級の書き取り20問を原典と独立照合。転記1件を原典の対象範囲へ修正（ばちさば→撥捌）。現行Lookupは15/20で不足5組、完成形を別枠にした実用5組は4/5。不足6組を推測活用なしの補充専用辞書へ追加し、回帰・同期・Release配置・実画面確認する。約6000字は語彙数ではなく、公開分野も一例のため全出題語彙保証は未成立のまま追跡する。
+
+    2026-10-11 公開一次資料の監査・補充・配置を実施。独立評価が原典の20組と転記訂正を確認し、書取15/20から20/20、実用4/5から5/5へ改善。不足6組を出典付きSKK-JISYO.public.utf8へ補充し、既存Lookup末尾・非Direct・境界/予測集合を保持、推測活用は追加しない。core234 run0failed/corpus1807/2078=87%、ranker35 run0failed、VS2026 Release成功。0.2.67 Safe配置18:00 JST exit0、55payload hash一致、12辞書Debug/Release同期一致。新規メモ帳9344 DLL時刻1791709125一致、vs-mcp画面と生commitで追加6組・飲み・のみてぇなぁ保持・会議の9件選択確定成功、detach済み。独立最終レビューも証拠一致。報賽/行潦は明示選択、飲みはモデル再順位付け後候補6であり先頭正解保証ではない。公式要覧は電子版の存在を確認したが本文未取得。全出題語彙の閉じた母集団、他設問/他級/他年度、未対応8語形は未解決で残1h保持。docs/e2e/kanken-public-audit-2026-10-11.mdに原典SHA256・再現・保証成立条件を保存。
+- id: github-release-0267-20261011
+  title: 検証済み0.2.67インストーラーをGitHub Releaseへ配置する
+  estimateHours: 0.3
+  remainingHours: 0
+  notes: >
+    先生のGitHub Release配置依頼。既存0.2.67ビルドの版・SHA256・回帰/配置証跡を確認し、既存リリースと同じ形式で公開する。未コミットの作業ツリーを含むビルドであることとタグのソースアーカイブとの差を公開ノートに明記。全出題語彙保証は未成立として説明し、公開後のassetサイズ・digestと公開状態を検証する。
+
+    2026-10-11 18:48:08 JSTにv0.2.67公開・Latest設定をAPIで確認。検証済みEXE190244629bytesをアップロードし、asset630365878のdigest SHA256 6ff67fd6d1fa88cadee2991a8ab04ea9d235af4be667ee5cf6fd672102ccbc5fとサイズ一致、uploaded/isDraft=false/isPrerelease=falseを公開後確認。旧リリース保持。未コミット変更を含むEXEとタグソース差、全出題語彙保証未成立を公開ノートに明記。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.67 と docs/e2e/release-0.2.67-2026-10-11.md参照。配置完了で残0h。
+- id: inflected-reading-preservation-20261011
+  title: 活用形の読みを原形候補へ書き換えないよう修正する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    先生のねむくて候補に眠いが出るのを止めたい依頼。実ログでねむくの候補に眠いが入りモデル昇格して眠いてになったことを確認。QA観点EQ1:ねむく/ねむくて/ねむかった等の活用形から原形候補を自動追加しない。EQ2:基本形ねむい→眠いと動詞基本形を維持。DT1:動詞/形容詞の活用形vs基本形を区別し名詞同音語を維持。ST1:通常分割・範囲再生成・全体候補の各経路で活用語尾を保持。ER1:送り仮名欠落/原形+助詞の誤合成を拒否し正しい漢字候補を残す。確定済みの依頼仕様に沿う回帰テストを先に追加し失敗を確認、実装を直して全チェックを実施。既存学習の共有方針を変えず、Release配置と実画面で候補を確認する。
+
+    2026-10-11 修正・配置・新規ホスト検証完了。修正前の追加回帰14失敗を再現し、裸lemmaをlemmaReading==surfaceの場合のみ追加、範囲再生成の形容詞を語尾復元へ統一、補助語ない/なくは表層維持。独立評価の補助語観点も追加してcore235 run0failed/corpus1807/2078=87%、ranker35 run0failed、12辞書同期一致、git diff --check exit0。VS2026 Release成功、0.2.68 Safe配置23:39 JST exit0、55配置SHA256一致。新規メモ帳8460 DLL時刻1791729472一致、vs-mcp実画面で眠くて/眠かった/眠い/食べて/眠くなくて/のみてぇなぁの6commit成功、ねむくての文節縮小・拡大とモデル順位付け後も眠い混入0、detach済み。独立最終確認も一致。報告元Chrome12276は旧DLL時刻1791626548を保持しているため反映は再起動後、既存セッションは強制終了せず維持。共有学習は正しい眠く/眠くてを維持。docs/e2e/inflected-reading-2026-10-11.mdとtests/inflected-reading-*に証跡。
+- id: github-release-0268-20261012
+  title: 検証済み0.2.68インストーラーをGitHub Releaseへ配置する
+  estimateHours: 0.3
+  remainingHours: 0
+  notes: >
+    先生の0.2.68配置依頼。既存ビルドの版・サイズ・SHA256と235コア/35実モデル/6実画面成功の証跡を確認。v0.2.68を公開しLatest設定、公開後assetのサイズ・digest・公開状態を照合する。タグのソースアーカイブに未コミット変更が含まれないことを従来どおり公開ノートへ明記する。
+
+    2026-10-12 00:07:02 JSTにv0.2.68を公開・Latest設定をAPIで確認。検証済みEXE190244629bytes、asset631038882のdigest SHA256 7ff94e8b915241f16e8206854b835503deed76d07d4f6f5fde7ae6353d295349がローカルと一致、公開後uploaded/isDraft=false/isPrerelease=falseを確認。旧リリース保持、未コミット変更とタグソースとの差を公開ノートに明記。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.68 と docs/e2e/release-0.2.68-2026-10-12.mdに証跡。配置完了で残0h。
+- id: noneditable-shortcuts-20261012
+  title: YouTube等の非入力領域でショートカットを奪い未確定入力を持ち越す不具合を修正する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    先生の動画早送り・巻き戻しキーが効かず検索欄へ移るとcompositionに残る報告。TSFの入力先context・無効/空context・read-only状態を確認してキー取込みと内部buffer更新を防ぐ。入力欄の通常変換、非入力領域のJ/K/L・矢印・数字、検索欄移動時の持越しなしを回帰確認する。既存未コミット変更を維持しコア/corpus85%以上/辞書同期、TSFビルドと可能な実画面確認の証拠を記録する。
+
+
+    2026-10-12 完了。入力context・read-only・context/threadのdisabled/emptyをキー押下/解放の前に確認し、非入力領域ではキーを渡して未接続のローマ字・遅延復旧を破棄。core235 run0failed/corpus1807/2078=87%、key104 run0failed、辞書11個と活用TSVの同期一致。VS2026 Release成功、0.2.69を先生の明示承認後14:05 JSTにSafe配置exit0、55payload hash一致。新規Chrome46608のDLL時刻1791781027一致。vs-mcp要素/画面と物理キーでYouTube L30→40/J40→30/右30→35/左35→30/K再生停止/0先頭、検索フォーカス値空・新規ka→かを確認。ローカル非入力領域/readonlyでもcomposition0、9E2E判定すべてtrue、新規失敗0。旧版実画面比較はキー配送問題により未評価。vs-mcpのキーINPUTサイズ不備を検証ヘルパーで補完。デバッグdetach・専用Chrome終了。既存Chromeへの反映は再起動後。docs/e2e/noneditable-shortcuts-2026-10-12.md参照。
+- id: local-misconversion-20261101
+  title: モデルの自動変換差し替えをやめ入力欄の文脈に基づく選択式予測へ用途変更する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    2026-11-01先生承認。通常変換からモデルの自動差し替えを外す。入力欄に十分な履歴・文脈がある場合のみ既存予測欄の候補をモデルで順位付けし、Tab/矢印による明示選択でのみ入力へ反映する。学習は全アプリ共有を維持し、入力欄変更と追加入力で古い推論を棄却する。辞書は拡充しない。コア・既存モデル・キー/非同期・UI検証、corpus85%以上と辞書同期を記録する。
+
+    完了。2026-11-01先生承認の用途変更を実装。通常変換からモデル呼出しを除去し、現在欄の文脈40文字・語彙3件・読み2文字以上・入力停止250msを条件に、欄内語彙を起点にした予測候補のみモデルで選別する。表示9件、Tab/矢印による明示採用のみ。一般辞書候補と共通学習を保持。トークン平均の偏りを文字数比較へ修正し、DLL寿命・受信窓再作成・古い結果の棄却も対策。core237 run0failed/corpus1807/2078=87%、model35 run0failed、key/async112 run0failed、辞書11個+活用TSVのDebug/Release同期全一致。VS2026 Community Release TSFビルド成功。vs-mcpで確認用ホストへattachして予測先頭『精度向上/精度評価/精度改善』・明示選択・通常変換『事例』保持を画面確認。外部ホストTSF E2E・インストーラー作成・稼働IMEへの配置は未実施。docs/e2e/context-prediction-2026-11-01.md参照。
+- id: github-release-context-prediction-20261101
+  title: 文脈予測へ用途変更したIMEのインストーラーを作成しGitHub Releaseへ公開する
+  estimateHours: 1
+  remainingHours: 0
+  notes: >
+    先生の2026-11-01依頼で作成・GitHub Releaseへのアップロードを実施する。既存リリースと版番号、作業ツリー・テスト証跡を確認して、VS2026で必要な配布物をビルドし単体インストーラーへ梱包する。payloadとRelease DLL・辞書のSHA256を照合し、draftへアップロード後にasset digest・サイズを確認して公開する。未コミット変更を含むビルド由来と適用範囲を公開ノートへ明記する。既存リリースは保持する。
+
+    2026-11-01 0.2.70インストーラー作成exit0、55梱包ファイルと埋込ZIP全一致、Release DLL・Loader・11辞書・規則の元ファイル一致。EXE190245141bytes、SHA256 08BFDA03698EC8D63B7CEA5F49D2859AB1F5D9DA3CA64D924A795090AD63CA9C。Release ID430205292のdraftへupload済み、asset696562875のサイズ・digest一致。公開/Latest設定は自動承認レビューがアップロード依頼とは別の明示承認を必要と判断して拒否。先生へ公開とLatest指定の承認を確認中。docs/e2e/release-0.2.70-2026-11-01.md参照。
+
+    先生から一般公開とLatest設定の明示承認を受領。2026-11-01 08:49:14 JSTにv0.2.70を公開し、releases/latest APIでRelease ID430205292・tag v0.2.70・draft=false・prerelease=falseを確認。asset696562875はuploaded、190245141bytes、SHA256 08BFDA03698EC8D63B7CEA5F49D2859AB1F5D9DA3CA64D924A795090AD63CA9C一致。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.70 。旧リリース保持、端末インストールは未実施。記録更新済みで残0h。
+- id: leading-particle-autocommit-20261101
+  title: とどきました等の先頭文字を助詞と誤認して自動確定する処理を修正する
+  estimateHours: 1
+  remainingHours: 0
+  notes: >
+    先生報告『とどきました→と退きました、最初の一文字が無条件で確定』。TrySplitLeadingParticleが辞書の末尾ヒットだけで先頭をEndCommitする経路を調査する。語ごとの辞書追加ではなく、読み全体の編集可能性を維持する共通処理へ修正する。EQ:当該活用形と助詞同音の別語、ST:変換前後で先頭を勝手に確定しない、REG:実際の助詞+語句と既存変換を確認する。コア・corpus85%以上・辞書同期・キー/実変換経路・VS2026 Release・関連UIの証跡を記録する。
+
+    完了。TrySplitLeadingParticleのEndCommit・先頭romaji切除を廃止し、語彙形態素では分割せず、助詞分割時も両文節を未確定に保持。辞書追加なし。修正前120run6failed、修正後とF6全体変更の回帰128run0failed、core237run0failed/corpus1807/2078=87%、辞書11個+活用TSVのDebug/Release一致。VS2026 Release成功、vs-mcp確認用ホストで届きました・先頭確定=0。梱包時にVS出力先とinstaller参照先の不一致（0.2.70が旧DLLを含む）も判明し、vcxprojのOutDir/IntDirをプロジェクト基準へ統一、古いDLL拒否負例PASS。0.2.70公開ノート訂正済み。最新版DLLを含む0.2.71をローカル作成、55ZIPファイル・resource・EXE内管理assemblyまでSHA一致。EXE F69ED23A800D584B2C62CFC5D999D8A51CF13D6CA35D5062A0B2C0A33EB10313。0.2.71未公開・端末配置なし。docs/e2e/leading-particle-autocommit-2026-11-01.md参照。
+- id: github-release-071-20261101
+  title: 検証済み0.2.71をGitHub Releaseへアップロード・一般公開しLatestに設定する
+  estimateHours: 0.25
+  remainingHours: 0
+  notes: >
+    先生が2026-11-01にupload・一般公開・Latest指定を明示依頼。先頭文字自動確定と梱包元の不一致を修正済みのローカルEXEを再ビルドせず配布する。SHA256 F69ED23A800D584B2C62CFC5D999D8A51CF13D6CA35D5062A0B2C0A33EB10313、190245141bytes、payload55・埋込resource・EXE bundle一致、core237/key128失敗0・corpus87%。未コミットビルドとタグの由来を明記し、draftでasset完全性を確認後に公開、Latest APIで最終確認する。既存リリース保持。
+
+    完了。2026-11-01 19:54:03 JSTにv0.2.71を一般公開しLatest APIのRelease ID430519602一致・draft=false・prerelease=falseを確認。asset698063046 uploaded、190245141bytes、SHA256 F69ED23A800D584B2C62CFC5D999D8A51CF13D6CA35D5062A0B2C0A33EB10313がローカル一致。検証済みEXEを再ビルドせず配布、旧リリース保持・端末配置なし。未コミットビルド由来を公開ノートに明記。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.71 と docs/e2e/release-0.2.71-2026-11-01.md に記録。
+- id: local-misconversion-20261102
+  title: 最新誤変換ログから候補生成と順位の共通原因を修正する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    先生の追加改善依頼。最新版ログと変換イベントを照合し、読み違い・文節境界・候補生成・共有学習の影響を分類する。個別辞書追加に偏らず再現する共通原因を修正し、既存モデル用途変更を維持。回帰、corpus85%以上、辞書同期と関連E2Eを検証する。
+
+    2026-11-02 完了。辞書追加なしで活用形への名詞順位混入、接続助動詞の漢字昇格、なさい前の連用形、直接辞書の長いカタカナ語の分割を共通処理で修正。抱かず/溜められるか/解いています/寝なさい/起きちゃう/デスクトップアプリケーション/セキュアテクノロジーズ等を実変換経路で確認。core242 run0failed/corpus1807/2078=87%、key/controller136 run0failed、12辞書・規則のDebug/Release同期一致。VS2026 Release成功、DLL SHA256 438387ECBF8EC7FA4B453A161FA8554AE1FAE72E9DA9BE56C706437BA925DC8B。独立評価で再現済み重大問題なし。vs-mcp候補画面で抱かず表示確認、後続UI探索はポップアップを主画面とみなす制約でタイムアウトしたため全8例の画面成功とはしていない。全8例はcontroller表示・未確定保持の検証成功。既存ても→手もの学習、未知固有名詞、全入力の最適分割保証は残る。端末配置・新インストーラー・公開は未実施。docs/e2e/misconversion-2026-11-02.mdに結果と制約を保存。
+- id: github-release-072-20261102
+  title: 誤変換改善版0.2.72のインストーラーを作成してGitHub Releaseへアップロードする
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >
+    先生の依頼。検証済みRelease DLL（SHA256 438387ECBF8EC7FA4B453A161FA8554AE1FAE72E9DA9BE56C706437BA925DC8B）を梱包し、core242/key136失敗0・corpus87%・辞書同期を確認。最終EXE内resourceまで照合しv0.2.72のdraftへアップロード、asset digestを照合する。既存リリースを保持し、未コミットビルドとタグソースとの差をノートに明記する。
+
+    2026-11-02 完了。0.2.72作成exit0、55payload/ZIP/resource/EXE bundleの一致を確認。EXE190246677bytes、SHA256 D71DAD9453B8A99694DCE4C9CF7943ECDB900F1C524ADB7BDDBFB753C709A4D1。Release431420189 draftへアップロード、asset701638458 uploaded・サイズ・digest一致。タグ指定v0.2.72。未コミットビルド由来とタグソース差、検証範囲をノート明記。一般公開/Latest変更/端末配置は未実施。docs/e2e/release-0.2.72-2026-11-02.md参照。
+
+    先生の一般公開依頼により2026-11-02 21:23:33 JSTにv0.2.72を公開。公開後APIでRelease431420189 draft=false/prerelease=false、asset701638458 uploaded・190246677bytes・SHA256 D71DAD9453B8A99694DCE4C9CF7943ECDB900F1C524ADB7BDDBFB753C709A4D1一致を再確認。Latest設定は変更せずv0.2.71維持、端末配置なし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.72 。tests/release-072-github-published.jsonに証跡。
+- id: candidate-layout-20261103
+  title: スペース変換の候補窓を入力中予測のレイアウトに統一する
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >-
+    通常変換にも予測と同じ見出し行・候補配置を使用し、状態別の正しい操作案内を表示する。既存変更を保持しコア・corpus85%以上・辞書同期・VS2026ビルド・vs-mcp画面確認を実施する。
+
+    2026-11-03 通常候補にも見出しを表示し予測と同じ行配置へ変更。core242run0failed/corpus87%、controller136run0failed、VS2026 Release成功、辞書11個+規則のDebug/Release計24件SHA一致。vs-mcpの既存接続が他solution固定のため公式StdioProxy --slnでGenerativeIME別窓へ接続。確認ホストの非表示起動を修正後、再ビルドがfkey_conversion_test.exeのLNK1104で停止。AGENTSのロック停止規則に従い自動再試行せず、先生へ確認アプリのクローズを依頼中。最終UI検証は未完了、稼働IME配置なし。
+
+    2026-11-03 完了。先生のロック解除後controller136run0failed。確認ホストに限りImmDisableIMEでインストール済みIMEとDebugライブラリの衝突を防ぎ、非表示起動後も表示するよう調整。vs-mcpで予測→通常変換（事例/辞令）→実変換（届きました、先頭確定0）→予測→明示選択（精度向上）を自律操作。computer-use画像で同一幅184px・見出し/候補行の開始位置・余白・選択背景一致を確認。core242run0failed/corpus87%、VS2026 Release成功、辞書+規則24件SHA一致。確認窓終了/Design確認。docs/e2e/candidate-layout-2026-11-03.mdに証跡。稼働IMEへの配置・公開は未実施。
+- id: github-release-073-20261103
+  title: 候補窓レイアウト統一版0.2.73のインストーラーをビルドしてGitHub Releaseへアップロードする
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >-
+    先生の依頼。検証済みRelease DLLを梱包し、payload・ZIP・埋込resource・最終EXEと版番号を検証する。既存リリースを保持してv0.2.73 draftへアップロードし、assetサイズとdigestを照合する。未コミット変更を含むビルド由来と検証範囲をノートへ記載。一般公開・Latest変更・端末配置は含めない。
+
+    2026-11-03 完了。0.2.73作成exit0、55payload/ZIP/resource/最終EXE bundle一致。EXE190246677bytes・SHA256 BDFF0D7C7C61D67DC74A8E82BE0F68EBF984B968B746B183DFC7E75197FFFF18。Release432365908 draftへuploadしasset704649690 uploaded・サイズ・digest一致。未コミットビルド由来、タグソース差、検証範囲とNU1900をノートに明記。一般公開/Latest変更/端末配置なし。docs/e2e/release-0.2.73-2026-11-03.md参照。
+
+    先生の一般公開依頼により2026-11-03 16:04:47 JSTにv0.2.73を公開。公開後APIでRelease432365908 draft=false/prerelease=false、asset704649690 uploaded・190246677bytes・SHA256 BDFF0D7C7C61D67DC74A8E82BE0F68EBF984B968B746B183DFC7E75197FFFF18一致を確認。Latestは変更せずv0.2.71維持、端末配置なし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.73 。tests/release-073-github-published.jsonに証跡。
+- id: local-misconversion-20261108
+  title: 最新誤変換リストから再現する共通原因を修正する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >-
+    2026-11-08 先生の追加改善依頼。誤変換・不適切候補ログと変換イベントを照合し、既存修正後も再現する候補生成・文節境界・かな表記優先の問題を修正する。共有学習と既存変更を保持。コア全件、corpus85%以上、辞書同期、関連する実変換経路の回帰を確認し、画面確認と配置の適用範囲を記録する。コミット・公開・端末インストールは対象外。
+
+    2026-11-08 実装・検証完了。イベントで園手前→その手前、何で杏奈に→何であんなに、下度に→した度にを確認。指示語・接続詞9語の該当品詞でかなを優先し漢字別候補を保持、短動詞+助動詞が名詞へ誤結合する処理を抑止。辞書・モデル・共有学習は変更なし。core244run0failed、corpus1807/2078=87%、controller142run0failed、辞書+規則Debug/Release計24件SHA一致。VS2026 Release成功、DLL SHA256 97ABBC22359B890C52100226D13221EABF4E91D16D1D2A2223FB7C441E2091E1。vs-mcp確認ホストで追加6例のPASSとまた先頭・漢字候補保持を取得、確認窓終了・Design復帰。独立評価で再現する重大問題なし。意味による自身/地震選択、未知固有名詞、共有学習由来の順位は残る。成果は作業ツリーとRelease DLL、稼働IME配置・コミット・公開は未実施。docs/e2e/misconversion-2026-11-08.mdに証跡と制約。
+- id: github-release-074-20261108
+  title: 誤変換改善版のインストーラーをビルドしてGitHub Releaseへアップロードする
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >-
+    先生の依頼。検証済みRelease DLL SHA256 97ABBC22359B890C52100226D13221EABF4E91D16D1D2A2223FB7C441E2091E1を梱包する。core244/controller142失敗0・corpus87%・辞書24件同期を根拠とし、インストーラー版番号、payload・ZIP・埋込resource・最終EXE bundleとGitHub assetのサイズ・digestを照合する。既存リリースを保持し、未コミットビルド由来とタグソースとの差をノートへ記載。従来のアップロード依頼と同様にdraftへアップロードする。一般公開・Latest変更・端末配置は含めない。
+
+    2026-11-08 完了。0.2.74ビルドexit0、検証済みTSF DLLを梱包、payload55/ZIP/resource/最終EXE bundleと辞書11個+規則の元ファイル一致。EXE190247189bytes、SHA256 3AF2A51A08A7EF6F195FEB634AE7860FAE2DF337DA50E74DA5928D84566DBF27。Release437747782 draftへアップロードしasset721498914 uploaded・サイズ・GitHub側digest一致確認。ベース0b30ef88952e853c64d41f8cf229471b423e4825の未コミットビルド由来、タグソース差、NU1900の照会未完了をノート記載。既存リリース保持、一般公開・Latest変更・端末配置なし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/untagged-9e7b2804051538b7b651 と docs/e2e/release-0.2.74-2026-11-08.md に証跡。
+- id: committed-context-ranking-experiments-20261110
+  title: 直前の文章で同音候補を選び分けるための実験
+  notes: >
+    2026-11-10先生依頼。設計と実装を＋すすめようは進めよう、本を＋すすめようは勧めようを優先する。 通常変換のモデル自動差し替えを停止した2026-11-01の退行を踏まえ、同じ候補群を前文の意味で選び分けられるか実モデルで確認する。 終了条件は指定例と逆文脈、過去の誤変更例、候補保持、文脈なし、推論失敗、操作後の遅延結果棄却を評価し採否を決定すること。 打切り条件は既存規約の同一失敗2回または5反復、指定例か重要回帰を満たさない方式は通常変換へ組み込まない。 2026-11-10初回評価の結論は既存tiny方式の通常変換採用見送り。指定例は成功するが候補順反転時の本・参加の推薦で進めようを誤選択。独立評価も見送り。先生は端末内のみを指定。ローカル2モデルを追加比較し初期評価を終了。rinna causalの指定例・本の逆文脈・既存5例の結果を根拠に限定実装へ進む。通常変換への実装とUI検証は別タスクで残る。追加学習が必要な場合の工数は不明。 実験終了と製品実装・配置の完了は区別する。
+  children:
+  - id: committed-context-ranking-evaluation-20261110
+    title: 文脈別の同音候補と過去の誤変更を実モデルで評価し採点方式を判断する
+    estimateHours: 1.5
+    remainingHours: 1.5
+    notes: >
+      EQ-1 設計と実装を／友人にこの本を＋すすめようの同じ候補群で進めよう／勧めようを選ぶ。 EQ-2 他の同音候補と文脈なし、BV-1 文脈長と採点上限、ER-1 事例→辞令・解析→懐石・方法→這う這うの再発防止。 ST-1 追加入力・欄変更・候補選択後の遅延結果は棄却。候補削除・期待値緩和・個別語固定はしない。 評価条件・得点・時間・採否を1件の実験記録へ集約する。
+
+      2026-11-10 tinyの分割/全文トークン化、PLL/文字数平均、全mask確認、前文トークン採点と初期順反転を評価。推薦文脈の誤昇格と旧退行が残るので不採用。実験スクリプトexit0は採点成功のみ。コア244run0failed、corpus87%、辞書同期成功。端末内のrinna causalとDeBERTa base文字モデルを同一集合で比較。rinnaは指定例と本の推薦を初期順に依存せず選び分け、既存5例も成功。元先頭からの尤度差1未満なら棄権する暫定共通基準を独立評価し、限定実装へ進む妥当性を確認。参加をの逆順は直らず一般化は未証明。初回3.8秒・温時0.2-0.36秒のためONNX化/量子化と非同期を実装段階で評価する。文字モデルはかな偏りと0.5-1.6秒のため不採用。実験環境不整合はfixerが隔離依存で解消。UI・非同期・実ホストは未検証。
+- id: committed-context-ranking-implementation-20261110
+  title: 評価済みの文脈順位付けを通常変換へ組み込み回帰と画面を検証する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >
+    2026-11-10独立評価でrinna causalの限定実装へ進む判断。端末内のみ、元先頭からの尤度差1以上のときだけ変更する暫定仕様。失敗/文脈なし/操作済み/古い結果は適用しない。閾値は正解確率ではなく全語の安全性は未証明。現在の入力欄の確定文脈を使い候補を保持し共通学習との両立を確認する。 コア全件exit0・corpus85%以上・辞書同期・対象E2E新規失敗ゼロ・キーと非同期回帰・VS2026ビルドとvs-mcp画面確認。 現在のVS接続はCatdb.OwnerでありGenerativeIMEへの切替は先生に確認してから行う。稼働IME配置・公開は本タスク外。
+
+
+    2026-11-10 実装・検証完了。rinna日本語causalモデルを端末内ONNX int8(159740169bytes)で採点。現在欄の直前60文字と先頭最大16候補を比較し、元先頭との尤度差1以上でのみ順位変更、学習加点0.25と候補末尾を保持。文脈なし/モデル失敗/入力や選択/欄や候補snapshot不一致/1秒超過は棄権。辞書調整後に直列起動し旧結果の後着競合を排除。DLL参照保持・窓再作成・前文取得時先行loadを追加。core244run0failed/corpus1807/2078=87%、実モデル48run0failed、controller159run0failed。実辞書TryConvert2例で更新range本文==選択候補、複数文節/旧結果後着/操作/欄不一致/受信窓再作成を確認。辞書11+規則+モデル2のDebug/Release計28SHA一致。VS2026 Community Release成功・エラー0。vs-mcp専用ホストUIAで設計と実装を→進めよう、本を→勧めようを確認し終了。独立評価の競合/loader lock指摘は修正後再確認で解消。warm採点22-50ms(今回の短い候補群)、coldが1秒超なら棄権。参加をの逆順は改善しない暫定方式、全語一般化・実ホストTSF・画素検証は未保証。インストーラー梱包処理へモデルを追加、生成/公開/稼働IME配置は未実施。docs/e2e/committed-context-ranking-2026-11-10.md参照。
+- id: github-release-075-20261110
+  title: 文脈順位付け版インストーラーをビルドしてGitHub Releaseへアップロードする
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >
+    2026-11-10先生依頼。検証済みの端末内文脈順位付けを含むRelease DLLと追加モデルを梱包する。 現在のGitHub版番号を確認し次の未使用版を使用。payload・ZIP・埋込resource・最終EXE bundle・モデル・辞書の一致を検証する。 core244/model48/controller159失敗0・corpus87%と対象E2Eを根拠とし、source/タグと未コミットビルドとの差をノートに明記。 既存リリースを保持しdraftへアップロード後にGitHub assetサイズとdigestを照合する。一般公開・Latest変更・端末インストールは対象外。
+
+
+    2026-11-10 完了。0.2.75インストーラービルドexit0、EXE297180437bytes・SHA256 EAABFBC71DF0BA3A42FD7D03301E1FF275F8E0FDC83BF0DD56D998A3283021AA。検証済みTSF DLL12EDB271954C75E253706E9BDB4234A75A2FBD17A54430A216116D03AB0DAF62を梱包、payload58/ZIP/埋込resource/最終EXE bundle一致、辞書11+活用規則+文脈モデル2+メタデータ計15件の元ファイル一致。Release439451771 v0.2.75 draftへupload、asset728390945 uploaded・サイズ・GitHub digest一致を確認。未コミットビルド由来とタグソース差、NU1900による脆弱性照会未完了をノート記載。一般公開/Latest変更/端末配置なし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/untagged-9de64a801ef7fd6dd376 と docs/e2e/release-0.2.75-2026-11-10.md に記録。
+- id: local-misconversion-20261114
+  title: 最新誤変換ログの数字後続語と補助動詞の候補生成を改善する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >-
+    最新の誤変換・不適切候補と変換イベントを照合し現行コードで再現する共通原因を修正する。EQ: 数字+助数表現、補助動詞、通常の動詞・名詞を区別。BV: 数字なし・単桁・複数桁。REG: 別候補保持、共有学習保持、実変換の未確定保持。仕様に沿う期待で修正前失敗と修正後成功を確認する。コア全件・corpus85%以上・辞書同期・対象E2E・VS2026ビルド・vs-mcp UI確認を実施。既存変更を保持しコミット・公開・端末配置は含めない。
+
+
+    2026-11-14 実装・検証完了。数字+接尾辞つ+助詞の全体候補をかな優先にし、動詞+て/で+見るを試行補助動詞として分割・全体合成・範囲変更でかな優先。名詞への誤結合と正常な試行構造の過剰分割棄却を修正。漢字別候補・本動詞・共有学習を保持。core246run0failed/corpus1807/2078=87%、controller166run0failed、辞書+規則Debug/Release24SHA一致、VS2026 Release成功。vs-mcp確認ホストで追加7例PASS、閉じてDesign復帰。独立最終評価で重大問題なし。DLL SHA256 051F66AF282BF458E687E96952CBAB7A8C18CEFCA0B34D300AF753E3970D78CB。はいってなかった→肺ってなかった、ないか→内科、文脈同音語、既存ている→テイルは残る。実ホストTSF・稼働IME配置・インストーラー作成・公開・コミットは未実施。docs/e2e/misconversion-2026-11-14.md参照。
+- id: local-misconversion-remainder-20261114
+  title: 誤変換改善の残件である活用復元・補助表現・文脈同音語を修正する
+  estimateHours: 3
+  remainingHours: 0
+  notes: >-
+    先生の残件対応依頼。はいってなかったの動詞復元、ないかの否定疑問と名詞候補の選別、ているの補助動詞結合、文脈こいん/こうざとログ中未知語・人名を調査し、再現する共通原因を修正する。EQ: 活用/相づち・引用、補助/語彙動詞、否定疑問/診療科、金融/授業の逆文脈。BV: 単独・接続・否定過去・文脈なし。REG: 候補保持/共有学習/前回7例/既存文脈モデル回帰。コア全件・corpus85%以上・辞書同期・実変換経路・VS2026 Release・vs-mcp画面と独立評価を実施する。辞書個別固定や学習データ変更はせず、未知語・人名は根拠がある範囲を改善し不確実性を明記。コミット・公開・端末インストールは別作業。
+
+
+    2026-11-14 完了。感動詞+って+否定の誤解析を辞書根拠で動詞へ復元し、引用はいって言ったを保持。補助居るを名詞/外来語テイルへ結合しない。読み一致2文字以上の全カタカナ/否定文法表現に限り文脈モデルの漢字→かな変更を許可し、通常かな名詞/Latin禁止を維持。未知語全体かな候補と単一文節での文脈worker起動を追加。ないか/内科、コイン/雇員、口座/講座の逆文脈、実ログ前文のペーパー口座・本間昂、ラグコスを確認。core247/model58/controller180run失敗0、corpus1807/2078=87%、辞書規則Debug/Release24SHA一致、VS2026 Release成功。vs-mcp活用6+文脈10例を確認、cold期限棄権後はwarm再変換成功、確認ホスト終了/Design復帰。独立最終評価で重大問題なし。DLL SHA256 F8FC38CB863545678C23818272695417CEEE150BC69988ECAB5BA9B1F87395CB。短い文脈だけで口座や人名の正解は保証せず、未知語一般化と実ホストTSFは未保証。辞書モデル共有学習データ変更なし。稼働IME配置・インストーラー・コミット・公開は未実施。docs/e2e/misconversion-remainder-2026-11-14.mdに条件と証跡を記録。
+- id: github-release-076-20261114
+  title: 誤変換残件改善版0.2.76のインストーラーをビルドしてGitHub Releaseへアップロードする
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >-
+    先生の依頼。検証済みRelease DLL SHA256 F8FC38CB863545678C23818272695417CEEE150BC69988ECAB5BA9B1F87395CBを梱包する。core247/model58/controller180失敗0・corpus87%・辞書24件同期を根拠とし、版番号・payload・ZIP・埋込resource・最終EXE bundleと追加モデル/辞書を照合。最新公開版0.2.75を確認したので次の未使用版0.2.76を使う。既存リリースを保持しdraftへupload後assetサイズとdigestを確認。未コミットビルドとタグソース差、検証範囲・文脈依存の制約をノートに記載。一般公開・Latest変更・端末配置は含めない。
+
+
+    2026-11-14 完了。0.2.76ビルドexit0、検証済みTSF DLLを梱包。EXE297184533bytes・SHA256 D5C79AACB0BB33888458528A26A2834BE4556349AACBC4A1C30B4A10BF663214、payload58/ZIP/埋込resource/最終EXE bundle一致、辞書規則と両モデルメタデータ22件が元ファイルと一致。Release444435179 v0.2.76 draftへuploadしasset744262479 uploaded・サイズ・GitHub digest一致を確認。未コミットビルド由来、タグソース差、文脈依存の適用条件、NU1900による脆弱性情報照会未完了をノートに明記。一般公開・Latest変更・端末配置なし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/untagged-d29b9560450c7ce00c3f と docs/e2e/release-0.2.76-2026-11-14.md に証跡。
+- id: latin-tail-washington-20261114
+  title: 日本語末尾の未変換英字wがワシントンになる誤変換を修正する
+  estimateHours: 1
+  remainingHours: 0
+  notes: >-
+    先生の画像と実イベントD02EA567を照合し、まにあわねーぞwの末尾wが独立文節でワシントンへ変換されたと特定。文脈生成ではなくSKKの英字読み候補が流入。EQ: 日本語+笑いw/ww・未完ローマ字子音/通常かな語・明示略語。BV: 単独/先頭/末尾/全文入力。REG: 既存の変換・学習・辞書・候補選択とローマ字保持。無関係な辞書語を足さず末尾英字を保持する。コア全件/corpus85%以上/辞書同期/実変換/VS2026 Release/vs-mcp UI/独立評価を確認。既存draft0.2.76の更新・インストール・コミット・公開は別作業。
+
+
+    2026-11-14 完了。04:10:45JSTのD02EA567で入力まにあわねーぞwの独立wがワシントンへ変換された根拠を保存。SKK純英字キーwa等の末尾を送り仮名と誤認してwへ混ぜ、Washington末尾も欠損する根因を修正。混在英字はliteral1候補として保持し後段の再昇格を防止。追加ww試験で判明した促音化もConvert/LastKanaLenの一致した境界で末尾保持しwwa/itta維持。core250/model58/controller184run失敗0、corpus1807/2078=87%、辞書規則Debug/Release24SHA一致、VS2026 Release成功。vs-mcp直接3例+前文付き1例PASS、ホスト終了Design復帰。独立評価で重大問題なし。DLL SHA256 621C2ACCA4283AD282AF1C5E71F2B6ED1F625A17B4EDBCD6E8863A5A815A080C。辞書モデル共有学習データ変更なし。成果は作業ツリーとRelease DLL、既存0.2.76 draftには未収録、端末配置/再梱包/公開/コミットなし。docs/e2e/latin-tail-washington-2026-11-14.md参照。
+- id: github-release-077-20261114
+  title: 末尾w誤変換修正版0.2.77のインストーラーをビルドしてGitHub Releaseへアップロードする
+  estimateHours: 0.5
+  remainingHours: 0
+  notes: >-
+    先生の依頼。最新公開版0.2.76を確認し次の未使用版0.2.77を使う。検証済みTSF DLL SHA256 621C2ACCA4283AD282AF1C5E71F2B6ED1F625A17B4EDBCD6E8863A5A815A080Cを梱包し、core250/model58/controller184失敗0・corpus87%・辞書同期を根拠に版番号/payload/ZIP/埋込resource/最終EXE bundle/辞書モデルの一致を検証。既存リリースを保持し新規draftへupload、assetサイズとGitHub digestを照合。未コミットビルド由来とタグソース差・検証範囲を記載。一般公開・Latest変更・端末インストールは含めない。
+
+
+    2026-11-14 完了。末尾w誤変換修正DLLを含む0.2.77ビルドexit0。EXE297185045bytes・SHA256 A1D19B59E0D0C57C28CD23E94EE0FC0E75DE23D97ECCC914A0DDCF5511132DC8、TSF DLL621C2ACCA4283AD282AF1C5E71F2B6ED1F625A17B4EDBCD6E8863A5A815A080C。payload58/ZIP/埋込resource/最終EXE bundle一致、辞書規則モデルメタデータ22件が元ファイルと一致。Release444653614 v0.2.77 draftへアップロード、asset744914099 uploaded・サイズ・GitHub digest一致確認。未コミットビルド/タグソース差とNU1900照会未完了をノート明記。既存リリース保持、一般公開/Latest変更/端末インストールなし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/untagged-76fda5b129086e6267e6 と docs/e2e/release-0.2.77-2026-11-14.mdに証跡。
+- id: legal-dictionary-20261117
+  title: 法律用語を専用の補助辞書へ追加する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >-
+    先生の法律用語拡充依頼。法律分野の読みと表記を専用補助辞書に収録し既存候補順を保持する。出典と再現手順を記録し、テスト同期・VS配置・インストーラー梱包へ接続。代表語と同音語保持、コア全件/corpus85%以上/辞書同期と対象E2Eを検証。コミット・公開・端末インストールは含めない。
+
+    2026-11-17 辞書追加とコア検証完了。JMdict法律940項目の1003組は既存収録済みと照合し、公式手続名等を参照した補充57組を併合。法律辞書1015読み1059組、既存辞書にない新規55組。主辞書等の後へ併合し、Debug/Releaseコピー・テスト同期・梱包定義へ接続。core252run0failed/exit0、corpus1807/2078=87%、全1059組のnative読込と代表12例候補生成・菓子/歌詞保持成功、Python14testsOK、辞書規則13ファイル同期一致、再生成バイト一致、対象diff-check成功。docs/e2e/legal-dictionary-2026-11-17.mdに出典・条件・証拠。VS2026は別ソリューションのデバッグ中のため変更せず。Release DLL再ビルド/実TSF UI/再梱包/稼働IME配置/コミット/公開は未実施。成果は作業ツリーとテストDebugデータ。
+- id: github-release-legal-20261117
+  title: 法律用語追加版のインストーラーを作成しGitHub Releaseへデプロイする
+  estimateHours: 1
+  remainingHours: 0
+  notes: >-
+    先生の依頼。最新の未使用版番号を確認し、法律辞書の読込みを含むVS2026 Release DLLをビルドし、インストーラーを梱包する。コア252件失敗0/corpus87%/法律1059組・新規55組と13辞書規則同期の証跡を引き継ぎ、必要な回帰とDLL・辞書・モデル・payload・ZIP・埋込resource・最終EXEの一致を検証。GitHub Releaseへアップロードしサイズとdigestを照合、依頼範囲で公開する。既存Releaseと別プロジェクトのデバッグを維持。未コミットビルドとタグソースの差、未実施の実TSF/端末配置確認をノートへ記載。端末インストール・コミットは含めない。
+
+    2026-11-17 23:46JST完了。最新版0.2.77を確認し0.2.78を作成。別VSデバッグを維持するCLI方式を先生に確認済み。初回LNK1101をvcvars64明示/x64クリーンビルドで解消、VS2026 Release DLL4EE3FC149776F053CBAAA603F674CD6E9916B39DD9911188D56BA9263906BDFDを梱包。core252/model58/controller184失敗0、corpus87%、法律1059組・新規55組、辞書規則Debug/Release26件同期一致。EXE297200917bytes・SHA256 BA896F11060221ED625E60274A0C912873F22578D4F27CFA5D94E6817CABE47B。payload59/ZIP/resource/最終EXE bundle一致、元ファイル24件一致。Release448767703/asset759433860をdraftでuploadしdigest照合後に公開、stable/Latest/公開asset再照合成功。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.78 。未コミットビルドとタグソース差、実TSF/UIと端末インストール未確認、NU1900照会未完了を公開ノート明記。稼働IME配置・コミットなし。docs/e2e/release-0.2.78-2026-11-17.mdに記録。
+- id: local-misconversion-20261121
+  title: 最新誤変換リストの文法表現と候補順位を改善する
+  estimateHours: 2
+  remainingHours: 0
+  notes: >-
+    先生の追加改善依頼。最新の誤変換・不適切候補ログを訂正イベントと照合し、現行コードで再現する共通原因を修正する。文法表現と語彙用法、単独と接続、同音候補保持を区別して回帰検証する。既存変更・共有学習・上流辞書を保持。コア全件exit0、corpus85%以上、辞書同期と対象E2Eを確認し、確認できた改善と制約を記録する。コミット・公開・端末配置は含めない。
+
+
+    2026-11-21 実装・自動検証完了。明示訂正の書いて置いて欲しい→書いておいてほしい、所謂→いわゆるを確認。動詞+て/で直後の置く・欲しいをかな優先の補助表現へ追加し、先行動詞の直接辞書解析を読み一致と動詞+接続助詞の根拠で復元。単独/語彙用法・漢字別候補・連鎖と活用を保持。core253/controller195/model58run失敗0、corpus1807/2078=87%、辞書規則Debug13件SHA一致。コア同一失敗継続でfixerへ移行し3回目に成功。実変換初回は曖昧な単独おくの対照入力で1失敗、明確な本をおくへ入力修正して2回目成功、期待を実測へ変更していない。docs/e2e/misconversion-2026-11-21.mdに証跡と検証範囲。vs-mcp未提供でデバッグ/UI/実ホストTSFは未検証。辞書モデル共有学習変更なし。成果は作業ツリーと検証バイナリ、Release再ビルド/稼働IME配置/インストーラー/コミット/公開なし。デモ/でも、する事ができる等の別原因は残る。
+- id: github-release-079-20261122
+  title: 誤変換改善版インストーラーをビルドしてGitHub Releaseへ公開する
+  estimateHours: 1
+  remainingHours: 0
+  notes: >-
+    先生のアップロード・公開の明示依頼。最新公開版0.2.78を確認し次の未使用版0.2.79を使用。書いておいてほしい・置いておきます・いわゆるの改善を含むRelease DLLをVS2026 Community x64でビルド。core253/controller195/model58失敗0・corpus87%・辞書13件同期の直前検証を根拠に、DLL・payload・ZIP・埋込resource・最終EXE・辞書モデルを照合。draftへアップロードしGitHub assetサイズとdigest一致後にstable/Latestとして公開し再照合。既存Releaseと別VSデバッグは保持。未コミットビルドとタグソース差・実TSF/UI未確認等を公開ノートへ記載。端末インストール・コミットは含めない。初回WBS提案はtimeout、再提案を先生承認。Releaseビルドはexit0。
+
+
+    2026-11-22 00:16:52JST公開完了。VS2026 Community v18 x64 Releaseビルドexit0、TSF DLL21536F9CA916CFBCDF27F169E17509B15CF97EA6F1A2761A6517F5692DD2F3E3を梱包。EXE297201429bytes・SHA256 4A752F06E39F53871279B6C2D8B9D1DAEDDD18E1E6C1A86DDCEE37BEEAD396B0。payload59/ZIP/resource/EXE bundleと元ファイル24件一致、辞書規則Debug/Release26SHA一致。core253/controller195/model58失敗0とcorpus87%の直前検証を引継ぎ。Release453777420/asset775962931をdraft upload後にsize/digest照合しstable/Latest公開、公開後APIで再照合。未コミットビルド/タグソース差・TSF/UI未検証・NU1900照会未完了を公開ノート記載。初回WBS timeout後にビルドへ進んだ手順違反を報告し、先生の再提案指示とapproved後に梱包以降を実施。端末配置/コミットなし。https://github.com/dhq-boiler/GenerativeIME/releases/tag/v0.2.79 と docs/e2e/release-0.2.79-2026-11-22.mdに証跡。

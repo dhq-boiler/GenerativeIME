@@ -25,6 +25,7 @@ public:
     HWND GetHwnd() const { return m_hwnd; }
 
     void SetCandidates(const std::vector<std::wstring>& candidates);
+    void SetPredictionLabel(bool contextual);
     void ShowAt(POINT screenPos);
     void Hide();
     bool IsVisible() const;
@@ -73,6 +74,7 @@ private:
     int m_rowHeight;
     int m_width;
     std::vector<std::wstring> m_candidates;
+    std::wstring m_headerLabel;
     int m_selected;
     int m_pageStart; // index of first candidate currently rendered
 

@@ -237,12 +237,21 @@ float CCandidateWindow::MeasureAnnotationWidth(const std::wstring& text)
 
 void CCandidateWindow::SetCandidates(const std::vector<std::wstring>& candidates)
 {
+    m_headerLabel = L"変換候補 · Space / ↓ で選択";
     m_candidates = candidates;
     m_selected = 0;
     m_pageStart = 0;
     Resize();
     if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, TRUE);
     RefreshUiaTitle();
+}
+
+void CCandidateWindow::SetPredictionLabel(bool contextual)
+{
+    m_headerLabel = contextual ? L"文脈からの予測 · Tab / ↓ で選択" : L"予測候補 · Tab / ↓ で選択";
+    Resize();
+    RefreshUiaTitle();
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
 }
 
 // Encode the current candidate list + selection into the window title so
@@ -264,6 +273,7 @@ void CCandidateWindow::RefreshUiaTitle()
         title.push_back(L'|');
         title += c;
     }
+    if (!m_headerLabel.empty()) title += L"|" + m_headerLabel;
     SetWindowTextW(m_hwnd, title.c_str());
 }
 
@@ -272,6 +282,7 @@ void CCandidateWindow::Resize()
     if (!m_hwnd) return;
 
     int widest = kMinWidth;
+    widest = (std::max)(widest, static_cast<int>(MeasureAnnotationWidth(m_headerLabel) + 0.5f));
     // Emoji rows carry a right-edge "(emoji)" tag; reserve its width so
     // the annotation never overlaps a long candidate.
     const int annotSpan = static_cast<int>(MeasureAnnotationWidth(kEmojiAnnot) + 0.5f) + kAnnotGap;
@@ -287,7 +298,7 @@ void CCandidateWindow::Resize()
 
     int rows = static_cast<int>((std::min)((size_t)kMaxRows, m_candidates.size()));
     if (rows < 1) rows = 1;
-    int height = rows * m_rowHeight + kPaddingY * 2;
+    int height = (rows + 1) * m_rowHeight + kPaddingY * 2;
     SetWindowPos(m_hwnd, nullptr, 0, 0, m_width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     ApplyRoundedRegion();
     if (m_pRT) m_pRT->Resize(D2D1::SizeU(m_width, height));
@@ -462,6 +473,9 @@ void CCandidateWindow::Paint()
     m_pRT->DrawRoundedRectangle(frame, m_pBrush, 1.0f);
 
     int y = kPaddingY;
+    DrawAnnotation(m_headerLabel, D2D1::RectF(static_cast<float>(kPaddingX), static_cast<float>(y),
+        rc.right - kPaddingX, static_cast<float>(y + m_rowHeight)), kTextColor);
+    y += m_rowHeight;
     int total = static_cast<int>(m_candidates.size());
     int rowsThisPage = (std::min)(kMaxRows, total - m_pageStart);
     for (int row = 0; row < rowsThisPage; ++row)

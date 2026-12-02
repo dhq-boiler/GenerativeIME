@@ -1,3 +1,5 @@
+#include "bracketedit.h"
+#include "romajirecovery.h"
 #include "editsession.h"
 #include "textservice.h"
 #include <stdio.h>
@@ -113,6 +115,8 @@ CEditSession::CEditSession(CTextService* pService, ITfContext* pContext, EditAct
 
 CEditSession::~CEditSession()
 {
+    if (m_recoveryRange) m_recoveryRange->Release();
+    if (m_startRange) m_startRange->Release();
     conversionevents::Session::Complete(m_conversionEvent, E_ABORT);
     if (m_pContext) m_pContext->Release();
     InterlockedDecrement(&g_cRefDll);
@@ -177,6 +181,10 @@ HRESULT CEditSession::DoStartAndUpdate(TfEditCookie ec)
     ITfComposition* pOld = m_pService->GetComposition();
     if (pOld)
     {
+        // EndComposition and host selection handlers can reenter the sink;
+        // retaining and detaching first prevents them from resetting new input.
+        pOld->AddRef();
+        m_pService->SetComposition(nullptr);
         OutputDebugStringW(L"[GenerativeIME] DoStartAndUpdate: found leftover composition, ending it first\n");
         ITfRange* pOldRange = nullptr;
         if (SUCCEEDED(pOld->GetRange(&pOldRange)) && pOldRange)
@@ -190,18 +198,54 @@ HRESULT CEditSession::DoStartAndUpdate(TfEditCookie ec)
             pOldRange->Release();
         }
         pOld->EndComposition(ec);
-        m_pService->SetComposition(nullptr);
+        pOld->Release();
     }
 
-    ITfInsertAtSelection* pInsertAtSelection = nullptr;
-    HRESULT hr = m_pContext->QueryInterface(IID_ITfInsertAtSelection, (void**)&pInsertAtSelection);
-    if (FAILED(hr)) return hr;
-
     ITfRange* pRangeInsert = nullptr;
-    hr = pInsertAtSelection->InsertTextAtSelection(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()),
-                                                   &pRangeInsert);
-    pInsertAtSelection->Release();
-    if (FAILED(hr) || !pRangeInsert) return hr;
+    HRESULT hr;
+    if (m_recoveryRange)
+    {
+        // The ended composition range can collapse in Zed. Read the current
+        // caret instead, and never erase a selection or unrelated text.
+        TF_SELECTION selection{};
+        ULONG fetched = 0;
+        hr = m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+        if (FAILED(hr) || !fetched || !selection.range) return FAILED(hr) ? hr : E_FAIL;
+        romajirecovery::CaptureTrace trace;
+        pRangeInsert = romajirecovery::Capture(selection.range, ec, m_recoveryText, &trace);
+        wchar_t recoveryLog[512];
+        swprintf_s(recoveryLog,
+            L"[GenerativeIME] Romaji recovery capture expected=[%s] emptyHr=0x%08X empty=%d cloneHr=0x%08X shiftHr=0x%08X shifted=%ld readHr=0x%08X got=%lu current=[%s]\n",
+            m_recoveryText.c_str(), static_cast<unsigned>(trace.emptyResult), trace.empty,
+            static_cast<unsigned>(trace.cloneResult), static_cast<unsigned>(trace.shiftResult),
+            trace.shifted, static_cast<unsigned>(trace.readResult), trace.got, trace.current.c_str());
+        OutputDebugStringW(recoveryLog);
+        selection.range->Release();
+        if (!pRangeInsert) return TF_E_DISCONNECTED;
+        hr = romajirecovery::Replace(pRangeInsert, ec, m_recoveryText, m_text);
+        swprintf_s(recoveryLog, L"[GenerativeIME] Romaji recovery replace hr=0x%08X text=[%s]\n",
+                   static_cast<unsigned>(hr), m_text.c_str());
+        OutputDebugStringW(recoveryLog);
+        if (FAILED(hr)) { pRangeInsert->Release(); return hr; }
+    }
+    else if (m_startRange)
+    {
+        // Insert only the input text before the bracket. Its original character
+        // stays outside the composition during update, commit, and cancel.
+        hr = bracketedit::InsertBefore(m_startRange, ec, m_startClosing, m_text);
+        if (FAILED(hr)) return hr;
+        pRangeInsert = m_startRange;
+        pRangeInsert->AddRef();
+    }
+    else
+    {
+        ITfInsertAtSelection* pInsertAtSelection = nullptr;
+        hr = m_pContext->QueryInterface(IID_ITfInsertAtSelection, (void**)&pInsertAtSelection);
+        if (FAILED(hr)) return hr;
+        hr = pInsertAtSelection->InsertTextAtSelection(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()), &pRangeInsert);
+        pInsertAtSelection->Release();
+        if (FAILED(hr) || !pRangeInsert) return hr;
+    }
 
     ITfContextComposition* pContextComposition = nullptr;
     hr = m_pContext->QueryInterface(IID_ITfContextComposition, (void**)&pContextComposition);
@@ -213,6 +257,13 @@ HRESULT CEditSession::DoStartAndUpdate(TfEditCookie ec)
 
     ITfComposition* pComposition = nullptr;
     hr = pContextComposition->StartComposition(ec, pRangeInsert, m_pService, &pComposition);
+    if (!m_recoveryText.empty())
+    {
+        wchar_t buf[200];
+        swprintf_s(buf, L"[GenerativeIME] Romaji recovery StartComposition hr=0x%08X composition=%p\n",
+                   static_cast<unsigned>(hr), pComposition);
+        OutputDebugStringW(buf);
+    }
     pContextComposition->Release();
     pRangeInsert->Release();
     if (FAILED(hr) || !pComposition) return hr;
@@ -483,6 +534,11 @@ HRESULT CEditSession::DoEnd(TfEditCookie ec, bool cancel)
     ITfComposition* pComposition = m_pService->GetComposition();
     if (!pComposition) return S_OK;
 
+    // Host callbacks during this explicit ending belong to the old input,
+    // even when the following consonant has already entered the buffer.
+    pComposition->AddRef();
+    m_pService->SetComposition(nullptr);
+
     ITfRange* pRange = nullptr;
     if (SUCCEEDED(pComposition->GetRange(&pRange)) && pRange)
     {
@@ -556,7 +612,7 @@ HRESULT CEditSession::DoEnd(TfEditCookie ec, bool cancel)
         pComposition->EndComposition(ec);
     }
 
-    m_pService->SetComposition(nullptr);
+    pComposition->Release();
     return S_OK;
 }
 

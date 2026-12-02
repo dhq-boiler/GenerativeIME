@@ -7,10 +7,10 @@
 // ロジックでプローブして、誤変換になる読みを洗い出す。
 //
 // 出力:
-//   <outdir>/conj_auto.utf8   — 自動追加して安全なギャップ (SKK 形式行)。
+//   <outdir>/conj_auto.utf8   — かな等を先頭に持つ順位差 (SKK 形式行)。
 //                               現在の出力がかな素通し / LooksSuspect /
 //                               ReadsAs 不成立 (=読みが一致しないガベージ)
-//                               のものだけ。
+//                               のものだけ。採用には独立評価が必要。
 //   <outdir>/conj_review.tsv  — 要レビュー (現在の出力も正当な競合解釈)。
 //                               bucket \t reading \t current \t expected...
 //   stdout                    — 統計サマリ。
@@ -118,7 +118,15 @@ std::vector<OkuriEntry> LoadOkuriAri(const std::wstring& path)
             if (b == std::string::npos) break;
             std::string cand = body.substr(a + 1, b - a - 1);
             size_t semi = cand.find(';');
-            if (semi != std::string::npos) cand.resize(semi);
+            if (semi != std::string::npos)
+            {
+                if (FromUtf8(cand.substr(semi + 1)).find(L"仮名遣い") != std::wstring::npos)
+                {
+                    pos = b;
+                    continue;
+                }
+                cand.resize(semi);
+            }
             std::wstring w = FromUtf8(cand);
             bool clean = !w.empty();
             for (wchar_t c : w)
@@ -181,7 +189,7 @@ const GodanRow* RowOf(wchar_t termKana)
 {
     static const GodanRow rows[] = {
         { L'う', L'わ', L'い', L'え', L'お', L"った" },
-        { L'く', L'か', L'き', L'け', L'こ', L"いた" },   // 行く だけ促音便 → 両方生成し検証で絞る
+        { L'く', L'か', L'き', L'け', L'こ', L"いた" },
         { L'ぐ', L'が', L'ぎ', L'げ', L'ご', L"いだ" },
         { L'す', L'さ', L'し', L'せ', L'そ', L"した" },
         { L'つ', L'た', L'ち', L'て', L'と', L"った" },
@@ -227,16 +235,33 @@ std::vector<GenForm> GenerateForms(const Verb& v)
         if (!r) return out;
         std::wstring A(1, r->a), I(1, r->i), E(1, r->e), O(1, r->o);
         std::wstring ta = r->onbinTa;
+        if (v.endKana == L'う')
+        {
+            static const std::pair<std::wstring, std::wstring> special[] = {
+                {L"問う", L"とう"}, {L"訪う", L"とう"}, {L"恋う", L"こう"},
+                {L"乞う", L"こう"}, {L"請う", L"こう"}, {L"厭う", L"いとう"},
+                {L"給う", L"たもう"}, {L"賜う", L"たもう"},
+                {L"揺蕩う", L"たゆとう"}, {L"猶予う", L"たゆとう"},
+            };
+            for (const auto& [ending, readingEnding] : special)
+                if (v.terminal.size() >= ending.size() &&
+                    v.terminal.compare(v.terminal.size() - ending.size(), ending.size(), ending) == 0 &&
+                    v.terminalReading.size() >= readingEnding.size() &&
+                    v.terminalReading.compare(v.terminalReading.size() - readingEnding.size(), readingEnding.size(), readingEnding) == 0)
+                {
+                    ta = L"うた";
+                    break;
+                }
+        }
+        if (v.endKana == L'く' && v.terminal.size() >= 2)
+        {
+            const auto ending = v.terminal.substr(v.terminal.size() - 2);
+            if (ending == L"行く" || ending == L"逝く" || ending == L"往く")
+                ta = L"った";
+        }
         add(ta,             ta,             v.terminal, L"past");
         add(ta2te(ta),      ta2te(ta),      v.terminal, L"te");
         add(ta + L"ら",     ta + L"ら",     v.terminal, L"tara");
-        if (v.endKana == L'く')
-        {
-            // 行く / 逝く の促音便。書く 等は「書った」が検証で落ちる。
-            add(L"った",  L"った",  v.terminal, L"past");
-            add(L"って",  L"って",  v.terminal, L"te");
-            add(L"ったら", L"ったら", v.terminal, L"tara");
-        }
         add(A + L"ない",     A + L"ない",     v.terminal, L"nai");
         add(A + L"なかった", A + L"なかった", v.terminal, L"nakatta");
         add(I + L"ます",     I + L"ます",     v.terminal, L"masu");
@@ -308,13 +333,13 @@ std::wstring DeterministicTop(const std::wstring& reading,
     {
         std::vector<std::wstring> clean;
         for (auto& c : hits)
-            if (bunsetsu::ReadsAs(c, reading, mecab)) clean.push_back(std::move(c));
+            if (skk->IsSupplementalCandidate(reading, c) || bunsetsu::ReadsAs(c, reading, mecab)) clean.push_back(std::move(c));
         hits = std::move(clean);
     }
     hits = modernranking::PromoteToTop(reading, std::move(hits));
     if (!hits.empty())
     {
-        hits = bunsetsu::MergeMecabVerbForms(reading, mecab, hits);
+        hits = bunsetsu::MergeMecabVerbForms(reading, mecab, hits, skk);
         return hits.empty() ? reading : hits[0];
     }
     auto parts = bunsetsu::SplitMecab(reading, mecab, skk);
@@ -350,6 +375,7 @@ std::map<std::wstring, long long> LoadCorpusCounts(const std::wstring& path)
 
 int main(int argc, char** argv)
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetConsoleOutputCP(CP_UTF8);
     if (argc < 3)
     {
@@ -501,12 +527,29 @@ verbsDone:
     // --- 4. プローブ + 分類 ---
     std::ofstream fAuto(ToUtf8(outDir + L"\\conj_auto.utf8").c_str(), std::ios::binary);
     std::ofstream fReview(ToUtf8(outDir + L"\\conj_review.tsv").c_str(), std::ios::binary);
+    std::ofstream fMissing(ToUtf8(outDir + L"\\missing_candidates.tsv").c_str(), std::ios::binary);
+    if (!fAuto || !fReview || !fMissing)
+    {
+        std::fprintf(stderr, "Cannot open mining output files\n");
+        return 1;
+    }
+    fMissing << "reading\tword\tlemma\n";
+    size_t missingPairs = 0;
     size_t nOk = 0, nRank = 0, nAuto = 0, nReview = 0, done = 0;
     for (const auto& [reading, ex] : byReading)
     {
         if (++done % 5000 == 0)
             std::printf("  probed %zu/%zu...\n", done, byReading.size());
 
+        const auto candidates = skk->Lookup(reading);
+        for (const auto& surface : ex.surfaces)
+        {
+            if (std::find(candidates.begin(), candidates.end(), surface.surface) == candidates.end())
+            {
+                fMissing << ToUtf8(reading + L"\t" + surface.surface + L"\t" + surface.terminal + L"\n");
+                ++missingPairs;
+            }
+        }
         std::wstring top = DeterministicTop(reading, *mecab, skk);
         if (top == ex.surfaces[0].surface) { ++nOk; continue; }
         bool inExpected = false;
@@ -542,5 +585,6 @@ verbsDone:
     }
     std::printf("probe result: OK=%zu RANK=%zu AUTO=%zu REVIEW=%zu\n",
                 nOk, nRank, nAuto, nReview);
+    std::printf("dictionary candidate gaps: %zu pairs\n", missingPairs);
     return 0;
 }

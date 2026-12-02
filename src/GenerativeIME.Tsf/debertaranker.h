@@ -40,14 +40,46 @@ public:
         std::vector<double>* maskedSpanScores = nullptr,
         std::vector<size_t>* tokenCounts = nullptr);
 
+    // Explicitly allow a scored prefix (at most 32 candidates / 128 passes).
+    // The returned score count identifies that prefix. Callers must preserve
+    // the unscored suffix; scores are never assigned to unexamined candidates.
+    std::vector<double> ScoreCandidatePrefix(
+        const std::wstring& prevContext,
+        const std::vector<std::wstring>& candidates,
+        const std::wstring& nextContext,
+        std::vector<double>* maskedSpanScores = nullptr,
+        std::vector<size_t>* tokenCounts = nullptr);
+
     // Non-copyable, non-movable.
     DebertaRanker(const DebertaRanker&) = delete;
     DebertaRanker& operator=(const DebertaRanker&) = delete;
 
 private:
+    friend class ContinuationRanker;
     DebertaRanker();
     ~DebertaRanker();
 
+    std::vector<double> ScoreBounded(
+        const std::wstring& prevContext, const std::vector<std::wstring>& candidates,
+        const std::wstring& nextContext, std::vector<double>* maskedSpanScores,
+        std::vector<size_t>* tokenCounts, bool allowPrefix);
+
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+class ContinuationRanker
+{
+public:
+    static void Warmup();
+    static ContinuationRanker* GetGlobal();
+    bool IsReady() const;
+    std::vector<double> ScorePrefix(const std::wstring& previous,
+                                    const std::vector<std::wstring>& candidates);
+
+private:
+    ContinuationRanker();
+    ~ContinuationRanker();
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

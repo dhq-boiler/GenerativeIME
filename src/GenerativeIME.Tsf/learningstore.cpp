@@ -4,6 +4,7 @@
 #include <psapi.h>
 #include <fstream>
 #include <sstream>
+#include <cwctype>
 
 #pragma comment(lib, "shell32.lib")
 
@@ -64,25 +65,29 @@ AppContext AppContext::Capture(HWND hwnd)
 
 namespace
 {
-    // Serialize an AppContext + reading into a lookup key. Uses RS (0x1E)
-    // as the separator since real titles / class names / process names
-    // never contain it (we sanitize titles at capture time).
-    std::wstring MakeCtxKey(const std::wstring& proc,
-                            const std::wstring& cls,
-                            const std::wstring& title,
-                            const std::wstring& reading)
+    // Stable path-derived name, shared by every process using this user store.
+    // Readers and writers take the same mutex, including compact/replace.
+    class StoreLock
     {
-        std::wstring k;
-        k.reserve(proc.size() + cls.size() + title.size() + reading.size() + 4);
-        k += proc;
-        k.push_back(L'\x1E');
-        k += cls;
-        k.push_back(L'\x1E');
-        k += title;
-        k.push_back(L'\x1E');
-        k += reading;
-        return k;
-    }
+        HANDLE m_handle = nullptr;
+        bool m_owned = false;
+    public:
+        explicit StoreLock(const std::wstring& path, DWORD timeout = 1000)
+        {
+            unsigned long long hash = 14695981039346656037ULL;
+            for (wchar_t c : path) { hash ^= towupper(c); hash *= 1099511628211ULL; }
+            auto name = L"Local\\GenerativeIME-Learning-" + std::to_wstring(hash);
+            m_handle = CreateMutexW(nullptr, FALSE, name.c_str());
+            if (m_handle) {
+                DWORD wait = WaitForSingleObject(m_handle, timeout);
+                m_owned = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+            }
+        }
+        ~StoreLock() { if (m_owned) ReleaseMutex(m_handle); if (m_handle) CloseHandle(m_handle); }
+        explicit operator bool() const { return m_owned; }
+        StoreLock(const StoreLock&) = delete;
+        StoreLock& operator=(const StoreLock&) = delete;
+    };
 }
 
 namespace
@@ -125,8 +130,20 @@ static std::wstring TestStorePath(const wchar_t* name)
 }
 #endif
 
+LearningStore::LearningStore(std::wstring directory) : m_directory(std::move(directory))
+{
+    // Resolve the profile once, rather than calling the shell on each query.
+    if (m_directory.empty()) {
+        auto path = StorePath();
+        auto slash = path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) m_directory = path.substr(0, slash);
+    }
+}
+
 std::wstring LearningStore::StorePath() const
 {
+    if (!m_mainOverride.empty()) return m_mainOverride;
+    if (!m_directory.empty()) return m_directory + L"\\learning.txt";
 #ifdef GENERATIVEIME_TEST_STORE
     return TestStorePath(L"learning.txt");
 #else
@@ -145,6 +162,7 @@ std::wstring LearningStore::StorePath() const
 
 std::wstring LearningStore::BlacklistPath() const
 {
+    if (!m_directory.empty()) return m_directory + L"\\blacklist.txt";
 #ifdef GENERATIVEIME_TEST_STORE
     return TestStorePath(L"blacklist.txt");
 #else
@@ -161,6 +179,7 @@ std::wstring LearningStore::BlacklistPath() const
 
 std::wstring LearningStore::BoundaryBlacklistPath() const
 {
+    if (!m_directory.empty()) return m_directory + L"\\boundary_blacklist.txt";
 #ifdef GENERATIVEIME_TEST_STORE
     return TestStorePath(L"boundary_blacklist.txt");
 #else
@@ -189,10 +208,9 @@ namespace
     }
 }
 
-HRESULT LearningStore::LoadFromFile(const std::wstring& mainStorePath)
+HRESULT LearningStore::LoadMainFileUnlocked(const std::wstring& mainStorePath) const
 {
     m_lastPicked.clear();
-    m_ctxPicked.clear();
 
     if (!mainStorePath.empty())
     {
@@ -228,52 +246,34 @@ HRESULT LearningStore::LoadFromFile(const std::wstring& mainStorePath)
                 std::wstring picked = FromUtf8(parts[1]);
                 if (reading.empty() || picked.empty()) continue;
 
-                if (parts.size() == 2)
-                {
-                    // Legacy row → global map.
-                    m_lastPicked[reading] = picked;
-                }
-                else // parts.size() == 5
-                {
-                    std::wstring proc = FromUtf8(parts[2]);
-                    std::wstring cls = FromUtf8(parts[3]);
-                    std::wstring title = FromUtf8(parts[4]);
-                    if (proc.empty() && cls.empty() && title.empty())
-                    {
-                        // 5-field with empty ctx: an explicit global record.
-                        m_lastPicked[reading] = picked;
-                    }
-                    else
-                    {
-                        // Scoped record. Mirror Record's cascade seeding:
-                        // Record populates (proc, cls, title), (proc, cls),
-                        // (proc), and m_lastPicked in one call so the
-                        // GetFav cascade has something to hit at every
-                        // level. Load MUST do the same, or the cascade
-                        // dies after an IME restart or when learning.txt
-                        // is carried to another machine — the in-memory
-                        // seeding is lost and cross-ctx lookups fall
-                        // through to a never-populated m_lastPicked.
-                        // (Prior "disjoint on Load" design was the
-                        // asymmetric half of the 2026-07-02 Record rework.)
-                        m_ctxPicked[MakeCtxKey(proc, cls, title, reading)] = picked;
-                        m_ctxPicked[MakeCtxKey(proc, cls, L"", reading)] = picked;
-                        m_ctxPicked[MakeCtxKey(proc, L"", L"", reading)] = picked;
-                        m_lastPicked[reading] = picked;
-                    }
-                }
+                // Both legacy and contextual rows now share one last-write-wins map.
+                // Context columns remain readable provenance, never lookup priority.
+                m_lastPicked[reading] = picked;
             }
         }
     }
     return S_OK;
 }
 
-HRESULT LearningStore::Load()
+HRESULT LearningStore::LoadUnlocked() const
 {
+    // A transient sharing/access failure must not erase the last good cache.
+    for (const auto& path : {StorePath(), BlacklistPath(), BoundaryBlacklistPath()})
+    {
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE)
+        {
+            DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                return HRESULT_FROM_WIN32(error);
+        }
+        else CloseHandle(f);
+    }
     // Split for testability: LoadFromFile handles the main store (which
     // tests can point at a temp file) and Load layers on the two blacklist
     // files, whose paths stay fixed to %APPDATA%.
-    HRESULT hr = LoadFromFile(StorePath());
+    HRESULT hr = LoadMainFileUnlocked(StorePath());
     if (FAILED(hr)) return hr;
 
     m_blacklist.clear();
@@ -332,55 +332,37 @@ HRESULT LearningStore::Record(const std::wstring& reading, const std::wstring& p
                               const AppContext& ctx)
 {
     if (reading.empty() || picked.empty()) return E_INVALIDARG;
-    // Populate every scope-level entry so GetFav's narrower→broader cascade
-    // has data to hit at each stop. Storing only at the exact (proc, cls,
-    // title) key meant the (proc, cls) and (proc) lookups always missed
-    // and cascade fell straight through to a never-populated m_lastPicked.
-    // Concrete effect: reopening the same app under a different window
-    // title lost every learning. Now the newest commit "seeds" all
-    // broader scopes too, but the narrower entry always wins the cascade
-    // so specific contexts still override.
-    if (ctx.Empty())
-    {
-        m_lastPicked[reading] = picked;
-    }
-    else
-    {
-        m_ctxPicked[MakeCtxKey(ctx.procName, ctx.windowClass, ctx.titleNorm, reading)] = picked;
-        m_ctxPicked[MakeCtxKey(ctx.procName, ctx.windowClass, L"", reading)] = picked;
-        m_ctxPicked[MakeCtxKey(ctx.procName, L"", L"", reading)] = picked;
-        m_lastPicked[reading] = picked;
-    }
-
-    std::wstring path = StorePath();
-    if (path.empty()) return E_FAIL;
-
-    // Append-only: fast, crash-tolerant. Compaction (dedupe by reading) is
-    // a future enhancement when the file gets unwieldy.
-    std::ofstream f(path, std::ios::binary | std::ios::app);
+    StoreLock lock(StorePath());
+    if (!lock) return E_FAIL;
+    std::ofstream f(StorePath(), std::ios::binary | std::ios::app);
     if (!f.is_open()) return E_FAIL;
-    // 5-field format even for empty ctx — always the same column count
-    // simplifies grepping / awking, and a Load() picks up either.
-    f << ToUtf8(reading) << '\t'
-        << ToUtf8(picked) << '\t'
-        << ToUtf8(ctx.procName) << '\t'
-        << ToUtf8(ctx.windowClass) << '\t'
-        << ToUtf8(ctx.titleNorm) << '\n';
+    // Retain the five-column format for compatibility and provenance.
+    f << ToUtf8(reading) << '\t' << ToUtf8(picked) << '\t'
+      << ToUtf8(ctx.procName) << '\t' << ToUtf8(ctx.windowClass) << '\t'
+      << ToUtf8(ctx.titleNorm) << '\n';
+    f.flush();
+    if (!f) return E_FAIL;
+    f.close();
+    m_loaded = false;
+    RefreshUnlocked();
     return S_OK;
 }
 
 HRESULT LearningStore::Blacklist(const std::wstring& reading, const std::wstring& word)
 {
     if (reading.empty() || word.empty()) return E_INVALIDARG;
-
-    auto& set = m_blacklist[reading];
-    if (!set.insert(word).second) return S_OK; // already blacklisted
-
-    std::wstring path = BlacklistPath();
-    if (path.empty()) return E_FAIL;
-    std::ofstream f(path, std::ios::binary | std::ios::app);
+    StoreLock lock(StorePath());
+    if (!lock) return E_FAIL;
+    RefreshUnlocked();
+    if (m_blacklist[reading].contains(word)) return S_OK;
+    std::ofstream f(BlacklistPath(), std::ios::binary | std::ios::app);
     if (!f.is_open()) return E_FAIL;
     f << ToUtf8(reading) << '\t' << ToUtf8(word) << '\n';
+    f.flush();
+    if (!f) return E_FAIL;
+    f.close();
+    m_loaded = false;
+    RefreshUnlocked();
     return S_OK;
 }
 
@@ -388,27 +370,9 @@ HRESULT LearningStore::ForgetReading(const std::wstring& reading)
 {
     if (reading.empty()) return E_INVALIDARG;
 
-    // In-memory wipe: global + every scoped variant. The context maps use
-    // MakeCtxKey which puts `reading` at the tail after 3 RS separators;
-    // a suffix match is enough to catch every (proc, class, title, reading)
-    // slot regardless of what the ctx prefix looked like.
-    m_lastPicked.erase(reading);
-    for (auto it = m_ctxPicked.begin(); it != m_ctxPicked.end();)
-    {
-        // Suffix check with RS boundary — the reading always sits after the
-        // third RS. Comparing against "\x1E" + reading rules out false
-        // positives where `reading` happens to appear inside a title.
-        std::wstring tail = std::wstring(1, L'\x1E') + reading;
-        if (it->first.size() >= tail.size()
-            && it->first.compare(it->first.size() - tail.size(), tail.size(), tail) == 0)
-        {
-            it = m_ctxPicked.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
+    StoreLock lock(StorePath());
+    if (!lock) return E_FAIL;
+    RefreshUnlocked();
 
     // Disk compact: rewrite learning.txt without any row for this reading.
     // Streaming read into memory, filter, atomic replace. The file is
@@ -421,8 +385,7 @@ HRESULT LearningStore::ForgetReading(const std::wstring& reading)
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open())
     {
-        // No file yet is fine (in-memory clear above was still work).
-        return S_OK;
+        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? S_OK : E_FAIL;
     }
 
     std::vector<std::string> keep;
@@ -448,12 +411,17 @@ HRESULT LearningStore::ForgetReading(const std::wstring& reading)
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return E_FAIL;
         for (const auto& row : keep) out << row << '\n';
+        out.flush();
+        if (!out) return E_FAIL;
     }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
     {
+        DWORD error = GetLastError();
         DeleteFileW(tmp.c_str());
-        return HRESULT_FROM_WIN32(GetLastError());
+        return HRESULT_FROM_WIN32(error);
     }
+    m_loaded = false;
+    RefreshUnlocked();
     return S_OK;
 }
 
@@ -461,22 +429,27 @@ HRESULT LearningStore::BlacklistBoundary(const std::wstring& reading,
                                          const std::vector<size_t>& endOffsets)
 {
     if (reading.empty()) return E_INVALIDARG;
-
+    StoreLock lock(StorePath());
+    if (!lock) return E_FAIL;
+    RefreshUnlocked();
     std::wstring joined = JoinBoundary(endOffsets);
-    auto& set = m_boundaryBlacklist[reading];
-    if (!set.insert(joined).second) return S_OK; // already
-
-    std::wstring path = BoundaryBlacklistPath();
-    if (path.empty()) return E_FAIL;
-    std::ofstream f(path, std::ios::binary | std::ios::app);
+    if (m_boundaryBlacklist[reading].contains(joined)) return S_OK;
+    std::ofstream f(BoundaryBlacklistPath(), std::ios::binary | std::ios::app);
     if (!f.is_open()) return E_FAIL;
     f << ToUtf8(reading) << '\t' << ToUtf8(joined) << '\n';
+    f.flush();
+    if (!f) return E_FAIL;
+    f.close();
+    m_loaded = false;
+    RefreshUnlocked();
     return S_OK;
 }
 
 bool LearningStore::IsBoundaryBlacklisted(const std::wstring& reading,
                                           const std::vector<size_t>& endOffsets) const
 {
+    StoreLock lock(StorePath(), 0);
+    if (lock) RefreshUnlocked();
     auto it = m_boundaryBlacklist.find(reading);
     if (it == m_boundaryBlacklist.end()) return false;
     return it->second.contains(JoinBoundary(endOffsets));
@@ -484,40 +457,13 @@ bool LearningStore::IsBoundaryBlacklisted(const std::wstring& reading,
 
 std::wstring LearningStore::GetFav(const std::wstring& reading, const AppContext& ctx) const
 {
-    // Cascade: full (proc, class, title) → (proc, class) → proc → global.
-    // Each narrower scope wins if it has a match; falls back to the
-    // wider scope otherwise. Blacklist is applied at every stage —
-    // opting out a fav in one context shouldn't resurface it because
-    // a broader-scope entry happened to survive.
-    auto blHit = [&](const std::wstring& picked) -> bool
-    {
-        auto blIt = m_blacklist.find(reading);
-        return blIt != m_blacklist.end() && blIt->second.contains(picked);
-    };
-    auto tryLookup = [&](const std::wstring& proc,
-                         const std::wstring& cls,
-                         const std::wstring& title) -> std::wstring
-    {
-        if (proc.empty() && cls.empty() && title.empty()) return {};
-        auto it = m_ctxPicked.find(MakeCtxKey(proc, cls, title, reading));
-        if (it == m_ctxPicked.end()) return {};
-        if (blHit(it->second)) return {};
-        return it->second;
-    };
-
-    if (!ctx.Empty())
-    {
-        if (auto r = tryLookup(ctx.procName, ctx.windowClass, ctx.titleNorm); !r.empty())
-            return r;
-        if (auto r = tryLookup(ctx.procName, ctx.windowClass, L""); !r.empty())
-            return r;
-        if (auto r = tryLookup(ctx.procName, L"", L""); !r.empty())
-            return r;
-    }
-
+    (void)ctx; // All learning is shared across apps, windows, and processes.
+    StoreLock lock(StorePath(), 0);
+    if (lock) RefreshUnlocked();
     auto it = m_lastPicked.find(reading);
     if (it == m_lastPicked.end()) return {};
-    if (blHit(it->second)) return {};
+    auto bl = m_blacklist.find(reading);
+    if (bl != m_blacklist.end() && bl->second.contains(it->second)) return {};
     return it->second;
 }
 
@@ -526,6 +472,8 @@ std::vector<std::wstring> LearningStore::Reorder(
     const std::vector<std::wstring>& candidates) const
 {
     if (candidates.empty()) return candidates;
+    StoreLock lock(StorePath(), 0);
+    if (lock) RefreshUnlocked();
 
     // Blacklist filter first. If the reading has no blacklist entry,
     // the original list passes through unchanged. If filtering would
@@ -575,4 +523,46 @@ std::vector<std::wstring> LearningStore::Reorder(
     }
     out.insert(out.begin(), fav);
     return out;
+}
+
+std::vector<unsigned long long> LearningStore::DiskStamp() const
+{
+    std::vector<unsigned long long> stamp;
+    for (const auto& path : {StorePath(), BlacklistPath(), BoundaryBlacklistPath()}) {
+        HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        bool ok = file != INVALID_HANDLE_VALUE && GetFileInformationByHandle(file, &info);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        stamp.push_back(ok);
+        stamp.push_back((static_cast<unsigned long long>(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+        stamp.push_back((static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
+        stamp.push_back((static_cast<unsigned long long>(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
+    }
+    return stamp;
+}
+
+void LearningStore::RefreshUnlocked() const
+{
+    auto stamp = DiskStamp();
+    if (m_loaded && stamp == m_diskStamp) return;
+    if (SUCCEEDED(LoadUnlocked())) {
+        m_diskStamp = std::move(stamp);
+        m_loaded = true;
+    }
+}
+
+HRESULT LearningStore::Load()
+{
+    StoreLock lock(StorePath());
+    if (!lock) return E_FAIL;
+    HRESULT hr = LoadUnlocked();
+    if (SUCCEEDED(hr)) { m_diskStamp = DiskStamp(); m_loaded = true; }
+    return hr;
+}
+
+HRESULT LearningStore::LoadFromFile(const std::wstring& mainStorePath)
+{
+    m_mainOverride = mainStorePath;
+    return Load();
 }

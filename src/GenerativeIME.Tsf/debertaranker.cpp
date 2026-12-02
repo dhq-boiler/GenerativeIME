@@ -1,6 +1,7 @@
 #include "debertaranker.h"
 
 #include "globals.h"
+#include "continuationranking.h"
 
 #include <windows.h>
 #include <shlwapi.h>
@@ -51,13 +52,13 @@ namespace
     }
 
     // <dll_dir>\models\deberta-v2-tiny-ja
-    std::wstring ResolveModelDir()
+    std::wstring ResolveModelDir(bool continuation = false)
     {
         wchar_t dllPath[MAX_PATH] = {};
         if (::GetModuleFileNameW(g_hInst, dllPath, MAX_PATH) == 0) return {};
         ::PathRemoveFileSpecW(dllPath);
         std::wstring d = dllPath;
-        d += L"\\models\\deberta-v2-tiny-ja";
+        d += continuation ? L"\\models\\continuation-ja" : L"\\models\\deberta-v2-tiny-ja";
         return d;
     }
 }
@@ -80,9 +81,9 @@ struct DebertaRanker::Impl
     bool ready = false;
     bool needsTokenTypeIds = false;
 
-    Impl()
+    explicit Impl(bool continuation = false)
     {
-        const std::wstring dir = ResolveModelDir();
+        const std::wstring dir = ResolveModelDir(continuation);
         if (dir.empty())
         {
             ::OutputDebugStringW(L"[GenerativeIME] DebertaRanker: cannot resolve DLL directory\n");
@@ -304,6 +305,96 @@ struct DebertaRanker::Impl
     }
 };
 
+struct ContinuationRanker::Impl
+{
+    DebertaRanker::Impl runtime{true};
+    std::mutex mutex;
+};
+
+ContinuationRanker::ContinuationRanker() : m_impl(std::make_unique<Impl>()) {}
+ContinuationRanker::~ContinuationRanker() = default;
+ContinuationRanker* ContinuationRanker::GetGlobal()
+{
+    // Static destruction would shut ORT down under the DLL loader lock.
+    static auto* instance = new ContinuationRanker();
+    return instance;
+}
+namespace
+{
+DWORD WINAPI WarmContinuationRanker(void* parameter)
+{
+    const auto module = static_cast<HMODULE>(parameter);
+    try { ContinuationRanker::GetGlobal(); }
+    catch (...) { OutputDebugStringW(L"[GenerativeIME] continuation warmup unavailable\n"); }
+    FreeLibraryAndExitThread(module, 0);
+}
+}
+void ContinuationRanker::Warmup()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&WarmContinuationRanker), &module)) return;
+        HANDLE thread = CreateThread(nullptr, 0, WarmContinuationRanker, module, 0, nullptr);
+        if (thread) CloseHandle(thread);
+        else FreeLibrary(module);
+    });
+}
+bool ContinuationRanker::IsReady() const { return m_impl && m_impl->runtime.ready; }
+
+std::vector<double> ContinuationRanker::ScorePrefix(
+    const std::wstring& previous, const std::vector<std::wstring>& candidates)
+{
+    if (!IsReady() || previous.empty() || previous.size() > 60 || candidates.size() < 2) return {};
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    try
+    {
+        auto& runtime = m_impl->runtime;
+        std::vector<std::vector<int>> rows;
+        size_t width = 0;
+        for (const auto& word : candidates)
+        {
+            if (rows.size() == continuationranking::kCandidateLimit) break;
+            if (word.empty()) return {};
+            if (word.size() > 128) break;
+            std::vector<int> ids;
+            const auto status = runtime.sp.Encode(ToUtf8(previous + word), &ids);
+            if (!status.ok() || ids.empty() || ids.size() + 1 > 128) break;
+            ids.insert(ids.begin(), 2);
+            width = (std::max)(width, ids.size());
+            rows.push_back(std::move(ids));
+        }
+        if (rows.size() < 2) return {};
+        std::vector<int64_t> ids(rows.size() * width, 0), mask(ids.size(), 0);
+        for (size_t i = 0; i < rows.size(); ++i)
+            for (size_t j = 0; j < rows[i].size(); ++j)
+            {
+                ids[i * width + j] = rows[i][j];
+                mask[i * width + j] = 1;
+            }
+        const int64_t shape[] = {static_cast<int64_t>(rows.size()), static_cast<int64_t>(width)};
+        std::vector<Ort::Value> inputs;
+        inputs.emplace_back(Ort::Value::CreateTensor<int64_t>(*runtime.memInfo, ids.data(), ids.size(), shape, 2));
+        inputs.emplace_back(Ort::Value::CreateTensor<int64_t>(*runtime.memInfo, mask.data(), mask.size(), shape, 2));
+        const char* names[] = {"input_ids", "attention_mask"};
+        const char* outputs[] = {"scores"};
+        auto result = runtime.session->Run(Ort::RunOptions{nullptr}, names, inputs.data(), 2, outputs, 1);
+        const auto dimensions = result[0].GetTensorTypeAndShapeInfo().GetShape();
+        if (dimensions.size() != 1 || dimensions[0] != static_cast<int64_t>(rows.size())) return {};
+        const float* values = result[0].GetTensorData<float>();
+        std::vector<double> scores(values, values + rows.size());
+        if (!std::all_of(scores.begin(), scores.end(), [](double s) { return std::isfinite(s); })) return {};
+        // The prefix probability is shared; omitting its subtraction preserves the order.
+        return scores;
+    }
+    catch (const Ort::Exception&)
+    {
+        OutputDebugStringW(L"[GenerativeIME] continuation ranking unavailable; keeping candidate order\n");
+        return {};
+    }
+}
+
 DebertaRanker::DebertaRanker() : m_impl(std::make_unique<Impl>()) {}
 DebertaRanker::~DebertaRanker() = default;
 
@@ -326,6 +417,22 @@ std::vector<double> DebertaRanker::ScoreCandidates(
     const std::wstring& nextContext, std::vector<double>* maskedSpanScores,
     std::vector<size_t>* tokenCounts)
 {
+    return ScoreBounded(prevContext, candidates, nextContext, maskedSpanScores, tokenCounts, false);
+}
+
+std::vector<double> DebertaRanker::ScoreCandidatePrefix(
+    const std::wstring& prevContext, const std::vector<std::wstring>& candidates,
+    const std::wstring& nextContext, std::vector<double>* maskedSpanScores,
+    std::vector<size_t>* tokenCounts)
+{
+    return ScoreBounded(prevContext, candidates, nextContext, maskedSpanScores, tokenCounts, true);
+}
+
+std::vector<double> DebertaRanker::ScoreBounded(
+    const std::wstring& prevContext, const std::vector<std::wstring>& candidates,
+    const std::wstring& nextContext, std::vector<double>* maskedSpanScores,
+    std::vector<size_t>* tokenCounts, bool allowPrefix)
+{
     if (maskedSpanScores) maskedSpanScores->clear();
     if (tokenCounts) tokenCounts->clear();
     if (!IsReady() || candidates.empty()) return {};
@@ -338,12 +445,16 @@ std::vector<double> DebertaRanker::ScoreCandidates(
         size_t passes = 0;
         for (const auto& cand : candidates)
         {
+            if (allowPrefix && encoded.size() >= 32) break;
             auto ids = m_impl->EncodeSegment(cand);
-            passes += ids.size() + (maskedSpanScores ? 1 : 0);
-            // Bound work for large dictionaries / learned sentences. No partial
-            // scoring: callers preserve the entire original order on fallback.
-            if (ids.empty() || passes > 128 || prevIds.size() + ids.size() + nextIds.size() + 2 > 256)
+            if (ids.empty()) return {};
+            const size_t nextPasses = passes + ids.size() + (maskedSpanScores ? 1 : 0);
+            if (nextPasses > 128 || prevIds.size() + ids.size() + nextIds.size() + 2 > 256)
+            {
+                if (allowPrefix) break;
                 return {};
+            }
+            passes = nextPasses;
             encoded.push_back(std::move(ids));
         }
         std::vector<double> spanResults;

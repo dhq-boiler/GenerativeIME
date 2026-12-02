@@ -69,6 +69,7 @@ public:
     // like "ふる" can offer 振る / 触る / 降る even though SKK's "ふる"
     // okuri-nashi entry only carries "古".
     std::vector<std::wstring> LookupOkuri(const std::wstring& stemReading) const;
+    std::vector<std::wstring> LookupOkuri(const std::wstring& stemReading, wchar_t code) const;
 
     // True iff `reading` was seen as an okuri-NASHI entry in SKK-JISYO.
     // Not merely present in m_entries (which also includes okuri-ari
@@ -88,6 +89,9 @@ public:
     // verb-form reconstruction, which would otherwise prepend a spurious
     // 「振ろった」 above it. Only okuri-nashi (direct) readings are tracked.
     bool IsUserDictReading(const std::wstring& reading) const;
+    bool IsSupplementalCandidate(const std::wstring& reading, const std::wstring& candidate) const;
+    bool HasBaseEntry(const std::wstring& reading) const { return m_entries.contains(reading); }
+    std::vector<std::wstring> LookupSupplemental(const std::wstring& reading) const;
 
     // User-dictionary directory: %APPDATA%\GenerativeIME\dict\. Created if
     // absent. This is where the user drops additional SKK-format .utf8
@@ -120,7 +124,8 @@ private:
     // pipeline can treat them as authoritative (see IsUserDictReading).
     HRESULT ParseFile(const std::wstring& path,
                       std::unordered_map<std::wstring, std::vector<std::wstring>>& deferredOkuri,
-                      bool userDict = false);
+                      bool userDict = false, bool supplemental = false);
+    void LoadParadigms(const std::wstring& path);
 
     // Flushes deferred okuri-ari stems to the candidate-list tails, builds
     // the sorted reading index, and marks the dictionary loaded.
@@ -133,6 +138,11 @@ private:
     // 普 from the okuri-nashi side, plus the okuri-ari kanji stems used
     // for verb inflection reconstruction).
     std::unordered_map<std::wstring, std::vector<std::wstring>> m_okuri;
+    std::unordered_map<std::wstring, std::vector<std::wstring>> m_okuriByCode;
+    std::unordered_map<std::wstring, std::vector<std::wstring>> m_supplemental;
+    struct InflectionPart { int rule; std::wstring text; };
+    std::unordered_map<std::wstring, std::vector<InflectionPart>> m_inflectionStems;
+    std::unordered_map<std::wstring, std::vector<InflectionPart>> m_inflectionEndings;
     // Set of readings that appeared as okuri-NASHI entries in the dict
     // (as opposed to okuri-ari flatten-through). See HasDirectEntry.
     // Uses a `set`-shaped unordered_map to reuse the same allocator hint;

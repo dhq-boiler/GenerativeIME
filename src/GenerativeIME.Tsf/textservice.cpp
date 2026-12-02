@@ -1,9 +1,12 @@
+#include "bracketedit.h"
 #include "textservice.h"
 #include "editsession.h"
 #include "displayattribute.h"
 #include "langbaritem.h"
 #include "romajitokana.h"
 #include "debertaranker.h"
+#include "contextprediction.h"
+#include "continuationranking.h"
 #include "candidatewindow.h"
 #include "symboldictionary.h"
 #include "skkdictionary.h"
@@ -11,12 +14,14 @@
 #include "mecabanalyzer.h"
 #include "learningstore.h"
 #include "contextranking.h"
+#include "dictionarycontext.h"
 #include "modernranking.h"
 #include "masks.h"
 #include "alphaspell.h"
 #include <algorithm>
 #include <stdio.h>
 #include <thread>
+#include <mutex>
 #include <vector>
 #include <unordered_map>
 #include <ShlObj.h>   // SHGetKnownFolderPath / FOLDERID_RoamingAppData for the misconversion log
@@ -25,11 +30,125 @@ constexpr UINT WM_LANGBAR_MENU = WM_USER + 2;
 constexpr UINT WM_SET_IME_MODE = WM_USER + 3; // wParam = 1 to turn ON, 0 to turn OFF
 constexpr UINT WM_DEBERTA_REORDER_DONE = WM_USER + 7;
 constexpr UINT WM_BUNSETSU_DEBERTA_REORDER_DONE = WM_USER + 8;
+constexpr UINT WM_CONTEXT_PREDICTION_DONE = WM_USER + 9;
+constexpr UINT WM_CONTINUATION_RANKING_DONE = WM_USER + 10;
+constexpr UINT_PTR kPredictionTimer = 1;
 // WM_USER + 1, +4, +5, +6 were the Ollama request-done family. Removed in
 // Phase 4 (Ollama撤去). Slot ids are not renumbered so a message that
 // arrives from an old in-flight DLL after a live-update never gets
 // mis-dispatched to a DeBERTa handler on the new side.
 constexpr wchar_t kMsgWndClass[] = L"GenerativeIME_MsgWnd_v1";
+
+struct PendingContextPrediction
+{
+    unsigned seq;
+    std::wstring buffer;
+    std::vector<std::wstring> words;
+    std::vector<std::wstring> readings;
+    std::wstring prev;
+    std::wstring next;
+    std::vector<size_t> order;
+    size_t contextualCount = 0;
+};
+
+struct ContextPredictionMailbox
+{
+    std::mutex mutex;
+    HWND receiver = nullptr;
+    bool busy = false;
+};
+
+struct ContextPredictionWork
+{
+    PendingContextPrediction* request;
+    std::shared_ptr<ContextPredictionMailbox> mailbox;
+    HMODULE module;
+};
+
+struct PendingContinuationRanking
+{
+    unsigned seq = 0;
+    ULONGLONG started = 0;
+    ITfContext* context = nullptr;
+    std::wstring document, buffer, reading;
+    bool bunsetsu = false;
+    std::vector<std::wstring> readings, previous, learned;
+    std::vector<std::vector<std::wstring>> snapshot, result;
+    size_t reorderableCount = SIZE_MAX;
+};
+
+struct ContinuationRankingWork
+{
+    PendingContinuationRanking* request;
+    std::shared_ptr<ContextPredictionMailbox> mailbox;
+    HMODULE module;
+};
+
+static DWORD WINAPI RunContinuationRanking(void* parameter)
+{
+    HMODULE module;
+    {
+        std::unique_ptr<ContinuationRankingWork> work(static_cast<ContinuationRankingWork*>(parameter));
+        module = work->module;
+        std::unique_ptr<PendingContinuationRanking> req(work->request);
+        try
+        {
+            auto* ranker = ContinuationRanker::GetGlobal();
+            if (ranker->IsReady())
+                for (size_t i = 0; i < req->snapshot.size(); ++i)
+                {
+                    if (GetTickCount64() - req->started > continuationranking::kMaximumAgeMs) break;
+                    const auto& words = req->snapshot[i];
+                    const auto count = (std::min)(words.size(), req->reorderableCount);
+                    const std::vector<std::wstring> eligible(words.begin(), words.begin() + count);
+                    if (!contextranking::ShouldRank(req->readings[i], eligible) ||
+                        !dictionarycontext::PreferredCandidate(req->previous[i], req->readings[i], eligible,
+                            MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal()).empty()) continue;
+                    const auto scores = ranker->ScorePrefix(req->previous[i], eligible);
+                    req->result[i] = continuationranking::Reorder(words, scores, req->learned[i], req->readings[i]);
+                }
+        }
+        catch (...) { OutputDebugStringW(L"[GenerativeIME] continuation worker unavailable; keeping candidate order\n"); }
+        const auto mailbox = work->mailbox;
+        std::lock_guard<std::mutex> lock(mailbox->mutex);
+        mailbox->busy = false;
+        if (mailbox->receiver && PostMessageW(mailbox->receiver, WM_CONTINUATION_RANKING_DONE, 0, reinterpret_cast<LPARAM>(req.get())))
+            req.release();
+    }
+    FreeLibraryAndExitThread(module, 0);
+}
+
+static DWORD WINAPI RunContextPrediction(void* parameter)
+{
+    HMODULE module;
+    {
+        std::unique_ptr<ContextPredictionWork> work(static_cast<ContextPredictionWork*>(parameter));
+        module = work->module;
+        std::unique_ptr<PendingContextPrediction> req(work->request);
+        try
+        {
+            auto* ranker = DebertaRanker::GetGlobal();
+            if (ranker && ranker->IsReady())
+            {
+                const std::vector<std::wstring> retrieved(req->words.begin(), req->words.begin() + req->contextualCount);
+                const auto scores = ranker->ScoreCandidatePrefix(req->prev, retrieved, req->next);
+                std::vector<size_t> lengths;
+                for (size_t i = 0; i < scores.size(); ++i)
+                    lengths.push_back(std::count_if(req->words[i].begin(), req->words[i].end(),
+                        [](wchar_t c) { return c < 0xdc00 || c > 0xdfff; }));
+                if (scores.size() >= 2) req->order = contextprediction::Order(req->words.size(), scores, lengths);
+            }
+        }
+        catch (...) { OutputDebugStringW(L"[GenerativeIME] context prediction unavailable; keeping dictionary predictions\n"); }
+        const auto mailbox = work->mailbox;
+        std::lock_guard<std::mutex> lock(mailbox->mutex);
+        mailbox->busy = false;
+        if (mailbox->receiver && PostMessageW(mailbox->receiver, WM_CONTEXT_PREDICTION_DONE, 0, reinterpret_cast<LPARAM>(req.get())))
+            req.release();
+    }
+    // Returning through DLL code after FreeLibrary can race the host's unload.
+    FreeLibraryAndExitThread(module, 0);
+}
 
 // 前方宣言: 定義は IsAlphaKey 近く (~L3730)。使用は commit 系関数
 // (CommitConvertedIfAny 等) から先に呼ばれるため、ここで宣言だけしておく。
@@ -51,6 +170,7 @@ static void AppendDebugLine(const wchar_t* line);
 struct PendingDebertaReorderRequest
 {
     conversionevents::Session events;
+    std::wstring rankingMethod = L"deberta_masked_pll_plus_learning";
     CTextService* service;
     ITfContext* tfContext;
     std::wstring reading;
@@ -87,6 +207,7 @@ struct PendingDebertaReorderRequest
 struct PendingBunsetsuDebertaReorderRequest
 {
     conversionevents::Session events;
+    std::wstring rankingMethod = L"deberta_masked_pll_plus_learning";
     CTextService* service;
     ITfContext* tfContext;
     // Snapshot of the reading of every bunsetsu at fire time. Used by the
@@ -296,6 +417,10 @@ CTextService::CTextService()
 
 CTextService::~CTextService()
 {
+    UninitMessageWindow();
+    if (m_predictionContext) m_predictionContext->Release();
+    ClearPendingRomaji();
+    if (m_pendingBracketRange) m_pendingBracketRange->Release();
     if (m_pComposition)
     {
         m_pComposition->Release();
@@ -442,7 +567,7 @@ STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClien
     // Same idea for DeBERTa: touch the singleton now so model I/O and ORT
     // session init happen before the first StartDebertaReorderAsync worker
     // needs them (~50-100ms cold path).
-    StartDebertaWarmupAsync();
+    // Prediction loads the model only after enough field context exists.
 
     {
         wchar_t buf[128];
@@ -455,6 +580,8 @@ STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClien
 
 STDMETHODIMP CTextService::Deactivate()
 {
+    TrackPredictionContext(nullptr);
+    ClearPendingRomaji();
     m_conversionEvents.Abandon(L"deactivated");
     {
         wchar_t buf[128];
@@ -860,62 +987,24 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
     return S_OK;
 }
 
-bool CTextService::TrySplitLeadingParticle(ITfContext* pContext, std::wstring& reading)
+bool CTextService::TrySplitLeadingParticle(ITfContext* pContext, const std::wstring& reading)
 {
-    // Common single-mora topic / case / conjunction particles. Multi-mora
-    // particles (まで, から, など) are trickier to detect on the boundary
-    // and rarely show up in the sticky-buffer shape this heuristic solves,
-    // so we skip them.
-    static const std::wstring kParticles = L"はをへがのにでとも";
-    if (reading.size() < 5) return false;
-    if (kParticles.find(reading[0]) == std::wstring::npos) return false;
-
+    static const std::wstring particles = L"はをへがのにでとも";
+    if (reading.size() < 5 || particles.find(reading.front()) == std::wstring::npos) return false;
     auto* skk = SkkDictionary::GetGlobal();
-    if (!skk || !skk->IsLoaded()) return false;
-
-    // Compound guard. When the whole reading has a direct SKK entry the
-    // user meant the compound, not particle + stem — にほんじん resolves
-    // via a direct 日本人 entry and MUST NOT be chopped to に + ほんじん.
-    if (skk->HasDirectEntry(reading)) return false;
-
-    // Chop the first 2 romaji chars of the buffer — every single-mora
-    // particle in kParticles is a hiragana whose romaji is exactly 2
-    // ASCII chars (ha/wo/he/ga/no/ni/de/to/mo). If somebody typed a
-    // shorter buffer the guard above already returned false via the
-    // reading.size() check.
-    if (m_romajiBuffer.size() < 3) return false;
-    std::wstring newBuffer = m_romajiBuffer.substr(2);
-    auto r = romaji::Convert(newBuffer);
-    std::wstring newReading = r.hira + romaji::FinalizeTrailingN(r.remaining);
-    if (newReading.size() < 3) return false;
-
-    // Recognition gate: the tail has to be a real word (SKK hit somewhere)
-    // so we don't split はんだん into は + んだん. Direct entry OR any
-    // Lookup hit passes — the loanword / geography companion dicts
-    // register their katakana as direct entries, so ロサンゼルス trips
-    // this. When the tail is unrecognized, leave the composition alone
-    // and let the caller's Phase B (or MeCab) handle it.
-    if (skk->Lookup(newReading).empty() && !skk->HasDirectEntry(newReading))
-        return false;
-
-    // Commit the particle. EndCommit with non-empty text REPLACES the
-    // current composition range with `particle` (see CEditSession::DoEnd)
-    // and closes the composition — the doc now has ...は with the tail
-    // wiped from the range.
-    std::wstring particle(1, reading[0]);
-    RequestEditSession(pContext, EditAction::EndCommit, particle);
-    AppendCommittedText(particle, /*watchable=*/false);
-
-    // Rebuild buffer state and open a fresh composition on the stem so the
-    // punct / SKK / MeCab paths that follow this call see only the tail.
-    m_romajiBuffer = std::move(newBuffer);
-    m_compositionConverted = FALSE;
-    m_lastReading.clear();
-    m_fkeyConvertedText.clear();
-    std::wstring display = DisplayForMode(m_romajiBuffer, m_imeMode);
-    RequestEditSession(pContext, EditAction::StartAndUpdate, display);
-
-    reading = std::move(newReading);
+    auto* analyzer = MecabAnalyzer::GetGlobal();
+    if (!skk || !skk->IsLoaded() || !analyzer || !analyzer->IsReady() || skk->HasDirectEntry(reading)) return false;
+    const auto morphemes = analyzer->Analyze(reading);
+    if (morphemes.empty()) return false;
+    // A recognized lexical stem is not a particle merely because its tail
+    // has a dictionary homophone (とどきました -> と + どきました).
+    if (morphemes.front().pos != L"助詞" && morphemes.front().pos != L"助動詞") return false;
+    const auto tailReading = reading.substr(1);
+    if (skk->Lookup(tailReading).empty()) return false;
+    Bunsetsu particle{reading.substr(0, 1), {reading.substr(0, 1)}, 0};
+    auto tail = bunsetsu::MakeBunsetsuFromReading(tailReading, analyzer, skk);
+    // Dictionary evidence can suggest a boundary, never authorize a commit.
+    EnterBunsetsuMode({std::move(particle), std::move(tail)}, pContext);
     return true;
 }
 
@@ -924,15 +1013,12 @@ void CTextService::DebertaReorder(const std::wstring& reading,
                                   const std::wstring& prev,
                                   const std::wstring& next)
 {
+    cands = contextranking::PreferKatakana(cands);
     if (cands.size() < 2) return;
-    auto* ranker = DebertaRanker::GetGlobal();
-    if (!ranker || !ranker->IsReady()) return;
     const auto context = contextranking::SentenceContext(prev, next);
-    std::vector<double> spanScores;
-    std::vector<size_t> tokenCounts;
-    const auto scores = ranker->ScoreCandidates(context.first, cands, context.second, &spanScores, &tokenCounts);
-    cands = contextranking::ReorderConfirmed(cands, scores, {}, spanScores, tokenCounts);
-    (void)reading;
+    const auto compound = dictionarycontext::PreferredCandidate(context.first, reading, cands, MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+    if (!compound.empty()) { cands = contextranking::PreferKatakana(dictionarycontext::Promote(cands, compound)); return; }
+
 }
 
 void CTextService::TryConvertAsync(ITfContext* pContext)
@@ -958,21 +1044,9 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
     if (reading.empty()) reading = m_lastReading;
     if (reading.empty()) return;
 
-    // Particle-stem split. WDAC iteration 3 exposed the implicit-commit
-    // regression 「ha + rosanzerusu」→ buffer harosanzerusu → composition
-    // はろさんぜるす → Phase B splits the whole thing as ろ+参+ぜ+留守
-    // even though ろさんぜるす has a direct SKK entry (ロサンゼルス). The
-    // user typed the previous phrase's particle は and chained the next
-    // word without pressing Enter — perfectly ordinary Japanese typing.
-    // Detect that shape and commit the particle alone before continuing.
-    if (TrySplitLeadingParticle(pContext, reading))
-    {
-        // reading + m_romajiBuffer + composition now cover only the stem.
-        // Fall through to the punct / symbol / SKK / MeCab paths below.
-    }
-
     const auto eventContext = contextranking::Context(m_docContext, m_recentContext);
     m_conversionEvents.Begin(reading, eventContext.first, eventContext.second);
+    if (TrySplitLeadingParticle(pContext, reading)) return;
 
     // Punctuation pair fast path. If the composition currently shows a
     // single full/half-width punctuation char (typed via IsSymbolKey
@@ -1101,11 +1175,8 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
     // 漢字/幹事/監事 for that reading. Contextual reranking may demote the fav.
     if (m_pLearning && m_pCandWnd)
     {
-        // AppContext scopes the fav to the current process+window so a
-        // learned「かんじ→感じ」in a chat window doesn't shadow
-        //「かんじ→漢字」 in a code editor. Empty ctx (e.g. no
-        // foreground window) falls back to the pre-2026-07-02 global
-        // behavior via the cascade in LearningStore::GetFav.
+        // All processes use the latest shared learning. Context is retained
+        // as commit provenance, not as a separate favorite priority.
         AppContext ctx = AppContext::Capture();
         std::wstring fav = m_pLearning->GetFav(reading, ctx);
         if (!fav.empty())
@@ -1139,7 +1210,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                         clean.reserve(hits.size());
                         for (auto& c : hits)
                         {
-                            if (bunsetsu::ReadsAs(c, reading, *mecab))
+                            if (skk->IsSupplementalCandidate(reading, c) || bunsetsu::ReadsAs(c, reading, *mecab))
                                 clean.push_back(std::move(c));
                         }
                         hits = std::move(clean);
@@ -1217,7 +1288,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                         clean.reserve(hits.size());
                         for (auto& c : hits)
                         {
-                            if (bunsetsu::ReadsAs(c, reading, *mecab))
+                            if (skk->IsSupplementalCandidate(reading, c) || bunsetsu::ReadsAs(c, reading, *mecab))
                                 clean.push_back(std::move(c));
                         }
                         hits = std::move(clean);
@@ -1315,7 +1386,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     clean.reserve(hits.size());
                     for (auto& c : hits)
                     {
-                        if (bunsetsu::ReadsAs(c, reading, *mecab))
+                        if (skk->IsSupplementalCandidate(reading, c) || bunsetsu::ReadsAs(c, reading, *mecab))
                             clean.push_back(std::move(c));
                     }
                     hits = std::move(clean);
@@ -1347,6 +1418,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
         }
 
         if (m_pLearning) cands = m_pLearning->Reorder(reading, cands);
+        cands = contextranking::PreferKatakana(cands);
         m_lastReading = reading;
         m_pCandWnd->SetCandidates(cands);
         CaptureConversionEvent(L"proposal", L"symbols_skk");
@@ -1385,7 +1457,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 clean.reserve(skkHits.size());
                 for (auto& c : skkHits)
                 {
-                    if (bunsetsu::ReadsAs(c, reading, *mecab))
+                    if (skk->IsSupplementalCandidate(reading, c) || bunsetsu::ReadsAs(c, reading, *mecab))
                         clean.push_back(std::move(c));
                 }
                 skkHits = std::move(clean);
@@ -1432,6 +1504,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 }
             }
             if (m_pLearning) skkHits = m_pLearning->Reorder(reading, skkHits);
+            skkHits = contextranking::PreferKatakana(skkHits);
             // Snapshot the reorder-eligible prefix count BEFORE tail-append.
             // The async DeBERTa reranker only permutes this prefix; masks
             // and spelled-letter acronyms past this index stay put (they're
@@ -1540,6 +1613,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     std::find(cands.begin(), cands.end(), kata) == cands.end())
                     cands.push_back(std::move(kata));
                 if (m_pLearning) cands = m_pLearning->Reorder(reading, cands);
+                cands = contextranking::PreferKatakana(cands);
                 m_lastReading = reading;
                 m_pCandWnd->SetCandidates(cands);
                 CaptureConversionEvent(L"proposal", L"alphabet_spelling");
@@ -1610,6 +1684,25 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     // Phase B commit, this pass re-unifies them and
                     // pins the learned form at index 0. Purely additive:
                     // no fav → parts unchanged.
+                    const auto raw = mecab->Analyze(reading);
+                    const auto unknownSymbols = std::count_if(raw.begin(), raw.end(), [](const auto& m) {
+                        return m.pos == L"記号" && m.surface.size() == 1 &&
+                            m.surface[0] >= 0x3041 && m.surface[0] <= 0x3096;
+                    });
+                    const bool hasGrammar = std::any_of(raw.begin(), raw.end(), [](const auto& m) {
+                        return m.pos == L"助詞" || m.pos == L"助動詞";
+                    });
+                    // Symbol-fragmented unknown names need a whole-word kana
+                    // alternative; appending it to one clause duplicates the tail.
+                    if (unknownSymbols >= 2 && !hasGrammar)
+                    {
+                        auto whole = bunsetsu::MakeBunsetsuFromReading(reading, mecab, skk);
+                        const auto combined = bunsetsu::JoinSelected(parts);
+                        whole.candidates.erase(std::remove(whole.candidates.begin(), whole.candidates.end(), combined),
+                            whole.candidates.end());
+                        whole.candidates.insert(whole.candidates.begin(), combined);
+                        parts = {std::move(whole)};
+                    }
                     if (m_pLearning)
                     {
                         parts = bunsetsu::MergeByLearning(std::move(parts),
@@ -1668,25 +1761,6 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
     OutputDebugStringW(L"[GenerativeIME] convert: no candidates for this reading\n");
 }
 
-// Fire-and-forget warmup: touch the DebertaRanker singleton on a background
-// thread so the model.onnx + spm.model I/O and ORT session init happen
-// before the first real query. Without this, the first StartDebertaReorderAsync
-// worker eats the ~50-100ms cold load and the 50ms guard in the handler
-// would routinely reject the very first result of an IME session.
-void CTextService::StartDebertaWarmupAsync()
-{
-    std::thread([]()
-    {
-        OutputDebugStringW(L"[GenerativeIME] DeBERTa: warmup begin (async)\n");
-        auto* r = DebertaRanker::GetGlobal();
-        wchar_t buf[128];
-        swprintf_s(buf,
-                   L"[GenerativeIME] DeBERTa: warmup done ready=%d\n",
-                   r && r->IsReady() ? 1 : 0);
-        OutputDebugStringW(buf);
-    }).detach();
-}
-
 void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
                                             const std::wstring& reading,
                                             const std::vector<std::wstring>& displayed,
@@ -1705,33 +1779,28 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
                                                  displayed, reorderableCount, seq);
     req->events = m_conversionEvents;
     if (m_pLearning) req->learned = m_pLearning->GetFav(reading, AppContext::Capture());
+    const std::vector<std::wstring> eligible(displayed.begin(), displayed.begin() + reorderableCount);
+    const auto compound = dictionarycontext::PreferredCandidate(req->prev, reading, eligible, MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
     HWND hwnd = m_hwndMsg;
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: begin (async)\n");
 
-    std::thread([req, hwnd]()
+    std::thread([req, hwnd, compound]()
     {
-        auto* ranker = DebertaRanker::GetGlobal();
-        if (ranker && ranker->IsReady())
+        if (!compound.empty())
         {
-            // Score only the reorder-eligible prefix; the tail is preserved
-            // verbatim on apply. Building a small copy for ScoreCandidates
-            // keeps the model API untouched.
-            std::vector<std::wstring> prefix(req->displayed.begin(),
-                                             req->displayed.begin()
-                                             + static_cast<ptrdiff_t>(req->reorderableCount));
-            std::vector<double> spanScores;
-            std::vector<size_t> tokenCounts;
-            const auto scores = ranker->ScoreCandidates(req->prev, prefix, req->next, &spanScores, &tokenCounts);
-            req->events.Scores(req->reading, prefix, scores, req->learned, req->prev, req->next,
-                               scores.size() == prefix.size() ? L"computed" : L"fallback", spanScores, tokenCounts);
-            auto reordered = contextranking::ReorderConfirmed(prefix, scores, req->learned, spanScores, tokenCounts);
-            if (reordered == prefix && contextranking::Reorder(prefix, scores, req->learned) != prefix)
-                req->events.Action(L"masked_span_confirmation_veto");
-            if (reordered != prefix) req->permutedPrefix = std::move(reordered);
+            const std::vector<std::wstring> prefix(req->displayed.begin(), req->displayed.begin() + req->reorderableCount);
+            req->rankingMethod = L"dictionary_compound";
+            req->permutedPrefix = contextranking::PreferKatakana(dictionarycontext::Promote(prefix, compound));
+            req->events.Action(L"dictionary_compound_preferred:" + compound);
         }
-
-        if (!ranker || !ranker->IsReady()) req->events.Action(L"ranker_unavailable");
+        else
+        {
+            const std::vector<std::wstring> prefix(req->displayed.begin(), req->displayed.begin() + req->reorderableCount);
+            const auto preferred = contextranking::PreferKatakana(prefix);
+            if (preferred != prefix) req->permutedPrefix = preferred;
+            req->rankingMethod = L"dictionary_spelling";
+        }
 
         if (!PostMessageW(hwnd, WM_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
         {
@@ -1744,9 +1813,7 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
 {
     if (!pending) return;
 
-    // Ranker was unready, ScoreCandidates errored, or permutation was the
-    // identity — nothing to swap in.
-    if (pending->permutedPrefix.empty())
+    if (pending->rankingMethod != L"dictionary_compound" && pending->rankingMethod != L"dictionary_spelling")
     {
         delete pending;
         return;
@@ -1779,6 +1846,17 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
         delete pending;
         return;
     }
+    if (m_pCandWnd->GetCandidates() != pending->displayed)
+    {
+        delete pending;
+        return;
+    }
+    if (pending->permutedPrefix.empty())
+    {
+        StartContinuationRanking(pending->reorderableCount);
+        delete pending;
+        return;
+    }
 
     // Splice permuted prefix + preserved tail from the request's snapshot.
     // We do NOT read the window's current contents — a later async worker
@@ -1793,8 +1871,9 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: applying\n");
     m_pCandWnd->SetCandidates(reordered);
-    CaptureConversionEvent(L"reranked_proposal", L"deberta_masked_pll_plus_learning");
+    CaptureConversionEvent(L"reranked_proposal", pending->rankingMethod);
     if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
+    StartContinuationRanking(pending->reorderableCount);
     delete pending;
 }
 
@@ -1807,13 +1886,13 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
 void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 {
     if (!m_hwndMsg) return;
-    if (m_bunsetsuList.size() < 1) return;
-    // A single-bunsetsu Phase B is degenerate — the SKK/MeCab single-morpheme
-    // path already covers that with StartDebertaReorderAsync. Skip.
-    if (m_bunsetsuList.size() < 2) return;
+    if (m_bunsetsuList.empty()) return;
+    // Unknown-word recovery can enter Phase B with one whole-reading clause.
+    // Skipping it would also bypass the continuation ranking started by the reply.
 
     unsigned seq = ++m_bunsetsuDebertaSeq;
     auto* req = new PendingBunsetsuDebertaReorderRequest(this, pContext, seq);
+    req->rankingMethod = L"dictionary_spelling";
     req->events = m_conversionEvents;
 
     const auto context = contextranking::Context(m_docContext, m_recentContext);
@@ -1822,6 +1901,8 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
     req->prevs.reserve(m_bunsetsuList.size());
     req->nexts.reserve(m_bunsetsuList.size());
     req->snapshotCands.reserve(m_bunsetsuList.size());
+    std::vector<std::wstring> compounds;
+    compounds.reserve(m_bunsetsuList.size());
     for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
     {
         const auto& b = m_bunsetsuList[i];
@@ -1836,6 +1917,7 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
         next += context.second;
         if (prev.size() > 60) prev.erase(0, prev.size() - 60);
         if (next.size() > 40) next.resize(40);
+        compounds.push_back(dictionarycontext::PreferredCandidate(prev, b.reading, b.candidates, MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal()));
         req->prevs.push_back(std::move(prev));
         req->nexts.push_back(std::move(next));
         req->snapshotCands.push_back(b.candidates);
@@ -1845,36 +1927,19 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: begin (async)\n");
 
-    std::thread([req, hwnd]()
+    std::thread([req, hwnd, compounds = std::move(compounds)]()
     {
-        auto* ranker = DebertaRanker::GetGlobal();
-        if (ranker && ranker->IsReady())
+        for (size_t i = 0; i < req->readings.size(); ++i)
         {
-            for (size_t i = 0; i < req->readings.size(); ++i)
+            const auto& cands = req->snapshotCands[i];
+            const auto preferred = contextranking::PreferKatakana(dictionarycontext::Promote(cands, compounds[i]));
+            if (preferred != cands) req->permutedCands[i] = preferred;
+            if (!compounds[i].empty())
             {
-                auto& cands = req->snapshotCands[i];
-                if (cands.size() < 2) continue; // nothing to reorder
-                // Preserve short grammatical kana, but score lexical kanji alternatives.
-                if (!contextranking::ShouldRank(req->readings[i], cands))
-                {
-                    req->events.Scores(req->readings[i], cands, {}, req->learned[i], req->prevs[i], req->nexts[i], L"short_reading_skipped");
-                    continue;
-                }
-                std::vector<double> spanScores;
-                std::vector<size_t> tokenCounts;
-                const auto scores = ranker->ScoreCandidates(req->prevs[i], cands, req->nexts[i], &spanScores, &tokenCounts);
-                req->events.Scores(req->readings[i], cands, scores, req->learned[i], req->prevs[i], req->nexts[i],
-                                   scores.size() == cands.size() ? L"computed" : L"fallback", spanScores, tokenCounts);
-                if (scores.size() != cands.size()) continue;
-
-                auto reordered = contextranking::ReorderConfirmed(cands, scores, req->learned[i], spanScores, tokenCounts);
-                if (reordered == cands && contextranking::Reorder(cands, scores, req->learned[i]) != cands)
-                    req->events.Action(L"masked_span_confirmation_veto");
-                if (reordered != cands) req->permutedCands[i] = std::move(reordered);
+                req->rankingMethod = L"dictionary_compound_and_deberta";
+                req->events.Action(L"dictionary_compound_preferred:" + compounds[i]);
             }
         }
-
-        if (!ranker || !ranker->IsReady()) req->events.Action(L"ranker_unavailable");
 
         if (!PostMessageW(hwnd, WM_BUNSETSU_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
         {
@@ -1887,6 +1952,12 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
     PendingBunsetsuDebertaReorderRequest* pending)
 {
     if (!pending) return;
+
+    if (pending->rankingMethod != L"dictionary_compound_and_deberta" && pending->rankingMethod != L"dictionary_spelling")
+    {
+        delete pending;
+        return;
+    }
 
     // Stale: another bunsetsu-wide fire raced ahead.
     if (pending->seq != m_bunsetsuDebertaSeq)
@@ -1906,7 +1977,9 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
 
     // Bunsetsu list changed shape mid-flight (Shift+←/→ resize). Refuse
     // to apply a permutation that no longer maps to the visible bunsetsu.
-    if (pending->readings.size() != m_bunsetsuList.size())
+    if (pending->readings.size() != m_bunsetsuList.size() ||
+        pending->snapshotCands.size() != m_bunsetsuList.size() ||
+        pending->permutedCands.size() != m_bunsetsuList.size())
     {
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: stale (list shape)\n");
         pending->events.Action(L"rerank_discarded");
@@ -1929,7 +2002,8 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
         // Guard against a candidate list edit mid-flight — refuse if the
         // element count changed. Contents may differ (learning could have
         // been merged) but a size delta signals shape drift we can't apply.
-        if (pending->permutedCands[i].size() != b.candidates.size()) continue;
+        if (pending->permutedCands[i].size() != b.candidates.size() ||
+            pending->snapshotCands[i] != b.candidates) continue;
 
         auto permuted = std::move(pending->permutedCands[i]);
         b.candidates = std::move(permuted);
@@ -1939,10 +2013,11 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
 
     if (anyApplied)
     {
-        CaptureConversionEvent(L"reranked_proposal", L"deberta_masked_pll_plus_learning");
+        CaptureConversionEvent(L"reranked_proposal", L"dictionary_compound_or_spelling");
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: applying\n");
         if (pending->tfContext) RepaintBunsetsu(pending->tfContext);
     }
+    StartContinuationRanking();
     delete pending;
 }
 
@@ -2056,6 +2131,10 @@ void CTextService::ApplyCandidateSelection(ITfContext* pContext)
 // no-match simply leaves it hidden.
 void CTextService::UpdatePrediction(ITfContext* pContext)
 {
+    ++m_predictionSeq;
+    if (m_hwndMsg) KillTimer(m_hwndMsg, kPredictionTimer);
+    m_predictionWords.clear();
+    m_predictionContextCount = 0;
     m_conversionEvents.Abandon(L"reading_edited");
     m_predictionActive = false;
     m_predictionReadings.clear();
@@ -2094,13 +2173,16 @@ void CTextService::UpdatePrediction(ITfContext* pContext)
                      [](const SkkDictionary::Prediction& a,
                         const SkkDictionary::Prediction& b)
                      {
-                         return a.reading.size() < b.reading.size();
+                         if (a.reading.size() != b.reading.size()) return a.reading.size() < b.reading.size();
+                         if (a.reading != b.reading) return a.reading < b.reading;
+                         return a.word < b.word;
                      });
-    if (preds.size() > 9) preds.resize(9);
+    if (preds.size() > contextprediction::kPoolSize) preds.resize(contextprediction::kPoolSize);
+    m_predictionContextCount = preds.size();
 
-    for (auto& p : skk->PredictCompletions(prefix, 9))
+    for (auto& p : skk->PredictCompletions(prefix, contextprediction::kPoolSize))
     {
-        if (preds.size() >= 9) break;
+        if (preds.size() >= contextprediction::kPoolSize) break;
         bool dup = false;
         for (const auto& q : preds)
         {
@@ -2132,10 +2214,183 @@ void CTextService::UpdatePrediction(ITfContext* pContext)
         m_predictionReadings.push_back(std::move(p.reading));
     }
 
+    m_predictionWords = words;
+    m_predictionBuffer = m_romajiBuffer;
+    words.resize((std::min)(words.size(), contextprediction::kVisibleSize));
     m_pCandWnd->SetCandidates(words);
+    m_pCandWnd->SetPredictionLabel(false);
     POINT pt = QueryCandidateAnchorPos(pContext);
     m_pCandWnd->ShowAt(pt);
     m_predictionActive = true;
+    if (m_hwndMsg && contextprediction::HasContext(
+            contextprediction::ContextLength(m_docContext, L""), m_docVocab.size()))
+        SetTimer(m_hwndMsg, kPredictionTimer, contextprediction::kDelayMs, nullptr);
+}
+
+void CTextService::TrackPredictionContext(ITfContext* context)
+{
+    if (context == m_predictionContext) return;
+    ++m_predictionSeq;
+    ++m_continuationSeq;
+    if (m_hwndMsg) KillTimer(m_hwndMsg, kPredictionTimer);
+    if (context) context->AddRef();
+    if (m_predictionContext) m_predictionContext->Release();
+    m_predictionContext = context;
+    m_predictionWords.clear();
+    m_docContext.clear();
+    m_docVocab.clear();
+    m_docVocabTick = 0;
+    if (m_predictionActive && m_pCandWnd) m_pCandWnd->Hide();
+    m_predictionActive = false;
+    m_predictionReadings.clear();
+}
+
+void CTextService::StartContextPrediction()
+{
+    if (!m_predictionMailbox || !m_hwndMsg || !m_predictionActive || m_compositionConverted ||
+        m_predictionContextCount < 2 || m_predictionContextCount > m_predictionWords.size() ||
+        m_predictionWords.size() < 2 || m_predictionWords.size() != m_predictionReadings.size() ||
+        m_predictionBuffer != m_romajiBuffer || !m_pCandWnd || !m_pCandWnd->IsVisible() ||
+        !contextprediction::HasContext(contextprediction::ContextLength(m_docContext, L""), m_docVocab.size())) return;
+    const auto mailbox = m_predictionMailbox;
+    std::lock_guard<std::mutex> lock(mailbox->mutex);
+    if (mailbox->busy || !mailbox->receiver) return;
+    auto* req = new PendingContextPrediction;
+    req->seq = m_predictionSeq;
+    req->buffer = m_romajiBuffer;
+    req->words = m_predictionWords;
+    req->readings = m_predictionReadings;
+    req->contextualCount = m_predictionContextCount;
+    const auto context = contextranking::Context(m_docContext, L"");
+    req->prev = context.first;
+    req->next = context.second;
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&RunContextPrediction), &module)) { delete req; return; }
+    auto* work = new ContextPredictionWork{req, mailbox, module};
+    mailbox->busy = true;
+    HANDLE thread = CreateThread(nullptr, 0, RunContextPrediction, work, 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else
+    {
+        mailbox->busy = false;
+        delete req;
+        delete work;
+        FreeLibrary(module);
+    }
+}
+
+void CTextService::HandleContextPrediction(PendingContextPrediction* pending)
+{
+    if (!pending) return;
+    const bool current = pending->seq == m_predictionSeq && pending->buffer == m_romajiBuffer &&
+        pending->words == m_predictionWords && pending->readings == m_predictionReadings &&
+        m_predictionActive && !m_compositionConverted && m_pCandWnd && m_pCandWnd->IsVisible() &&
+        m_pCandWnd->GetSelectedIndex() == 0;
+    if (current && pending->order.size() == pending->words.size())
+    {
+        std::vector<std::wstring> words, readings;
+        for (size_t i : pending->order)
+        {
+            if (words.size() == contextprediction::kVisibleSize) break;
+            words.push_back(pending->words[i]);
+            readings.push_back(pending->readings[i]);
+        }
+        m_predictionReadings = std::move(readings);
+        m_pCandWnd->SetCandidates(words);
+        m_pCandWnd->SetPredictionLabel(true);
+    }
+    else if (!current && m_hwndMsg && m_predictionActive && !m_compositionConverted)
+        SetTimer(m_hwndMsg, kPredictionTimer, contextprediction::kDelayMs, nullptr);
+    delete pending;
+}
+
+void CTextService::StartContinuationRanking(size_t reorderableCount)
+{
+    const auto previous = continuationranking::Previous(m_docContext);
+    if (previous.empty() || !m_continuationMailbox || !m_pCandWnd || m_predictionActive) return;
+    const auto mailbox = m_continuationMailbox;
+    std::lock_guard<std::mutex> lock(mailbox->mutex);
+    if (mailbox->busy || !mailbox->receiver) return;
+    auto req = std::make_unique<PendingContinuationRanking>();
+    req->seq = ++m_continuationSeq;
+    req->started = GetTickCount64();
+    req->context = m_predictionContext;
+    req->document = m_docContext;
+    req->buffer = m_romajiBuffer;
+    req->reading = m_lastReading;
+    req->bunsetsu = InBunsetsuMode();
+    req->reorderableCount = reorderableCount;
+    if (req->bunsetsu)
+    {
+        std::wstring prefix = previous;
+        for (const auto& part : m_bunsetsuList)
+        {
+            req->readings.push_back(part.reading);
+            req->snapshot.push_back(part.candidates);
+            req->previous.push_back(prefix.size() > 60 ? prefix.substr(prefix.size() - 60) : prefix);
+            if (!part.candidates.empty()) prefix += part.candidates.front();
+        }
+    }
+    else
+    {
+        req->readings.push_back(m_lastReading);
+        req->snapshot.push_back(m_pCandWnd->GetCandidates());
+        req->previous.push_back(previous);
+    }
+    for (const auto& reading : req->readings)
+        req->learned.push_back(m_pLearning ? m_pLearning->GetFav(reading, AppContext::Capture()) : L"");
+    req->result.resize(req->snapshot.size());
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&RunContinuationRanking), &module)) return;
+    auto* work = new ContinuationRankingWork{req.release(), mailbox, module};
+    mailbox->busy = true;
+    HANDLE thread = CreateThread(nullptr, 0, RunContinuationRanking, work, 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else
+    {
+        mailbox->busy = false;
+        delete work->request;
+        delete work;
+        FreeLibrary(module);
+    }
+}
+
+void CTextService::HandleContinuationRanking(PendingContinuationRanking* pending)
+{
+    std::unique_ptr<PendingContinuationRanking> req(pending);
+    if (!req || req->seq != m_continuationSeq || req->document != m_docContext ||
+        req->context != m_predictionContext || req->buffer != m_romajiBuffer || req->reading != m_lastReading ||
+        GetTickCount64() - req->started > continuationranking::kMaximumAgeMs ||
+        m_predictionActive || !m_compositionConverted || !m_pCandWnd || !m_pCandWnd->IsVisible() ||
+        m_pCandWnd->GetSelectedIndex() != 0 || req->bunsetsu != InBunsetsuMode()) return;
+    if (!req->bunsetsu)
+    {
+        if (req->snapshot.size() != 1 || req->result.size() != 1 ||
+            req->snapshot[0] != m_pCandWnd->GetCandidates() || req->result[0].empty() ||
+            req->result[0] == req->snapshot[0]) return;
+        m_pCandWnd->SetCandidates(req->result[0]);
+        CaptureConversionEvent(L"reranked_proposal", L"local_continuation");
+        if (m_predictionContext) ApplyCandidateSelection(m_predictionContext);
+        return;
+    }
+    if (req->snapshot.size() != m_bunsetsuList.size() || req->result.size() != m_bunsetsuList.size()) return;
+    for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
+        if (m_bunsetsuList[i].selected != 0 || m_bunsetsuList[i].reading != req->readings[i] ||
+            m_bunsetsuList[i].candidates != req->snapshot[i]) return;
+    bool changed = false;
+    for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
+        if (!req->result[i].empty() && req->result[i] != req->snapshot[i])
+        {
+            m_bunsetsuList[i].candidates = std::move(req->result[i]);
+            changed = true;
+        }
+    if (changed)
+    {
+        CaptureConversionEvent(L"reranked_proposal", L"local_continuation");
+        if (m_predictionContext) RepaintBunsetsu(m_predictionContext);
+    }
 }
 
 // Move the prediction selection and mirror the pick into the composition.
@@ -2146,6 +2401,8 @@ void CTextService::UpdatePrediction(ITfContext* pContext)
 // keystroke's CommitConvertedIfAny attribute the choice correctly.
 void CTextService::NavigatePrediction(int delta, ITfContext* pContext)
 {
+    ++m_predictionSeq;
+    if (m_hwndMsg) KillTimer(m_hwndMsg, kPredictionTimer);
     if (!m_pCandWnd) return;
     if (m_compositionConverted)
     {
@@ -2185,14 +2442,13 @@ namespace
 // ドキュメント文脈バイアス: read ~500 chars either side of the caret and
 // harvest the kanji / katakana words (unigrams + adjacent-pair compounds)
 // into m_docVocab, keyed by hiragana pronunciation. Called on composition
-// start, throttled so rapid short compositions don't pay a MeCab pass each
-// time. The map is rebuilt from scratch every scan — it is a snapshot of
-// the CURRENT document, not an accumulating history (see textservice.h).
+// start. Reusing a timed cache would mix fields in hosts sharing ITfContext;
+// the current caret slice is the source of document vocabulary.
 void CTextService::ScanDocumentVocab(ITfContext* pContext)
 {
     if (!pContext) return;
+    TrackPredictionContext(pContext);
     ULONGLONG now = GetTickCount64();
-    if (m_docVocabTick != 0 && now - m_docVocabTick < 1500) return;
     m_docVocabTick = now;
 
     auto* mecab = MecabAnalyzer::GetGlobal();
@@ -2285,7 +2541,10 @@ void CTextService::ScanDocumentVocab(ITfContext* pContext)
             m_docContext = pre + L"〔入力位置〕" + suf;
     }
 
+    if (!continuationranking::Previous(m_docContext).empty()) ContinuationRanker::Warmup();
     m_docVocab.clear();
+    // Browser fields can share ITfContext; only the current caret slice
+    // proves which field owns text. A rolling fallback can leak old topics.
     std::wstring text = prefix + suffix;
     if (text.empty()) return;
 
@@ -2324,86 +2583,46 @@ void CTextService::ScanDocumentVocab(ITfContext* pContext)
     OutputDebugStringW(logbuf);
 }
 
-// 新規コンポジション開始直前、caret 直後の 1 文字が閉じ括弧なら doc から
-// 削除して m_absorbedCloseBracket に stash する。以降のコンポジション表示は
-// 自動的に「buffer + 」」の形になり、caret は「」の直前に置かれる。
-// 変換確定時にはそのまま反映され、Escape キャンセル時には「」が元位置に戻る。
-// 戻り値: true なら吸収した (m_absorbedCloseBracket に文字が入っている)。
-bool CTextService::TryAbsorbCloseBracket(ITfContext* pContext)
+// 新規入力の直前に閉じ括弧の範囲を保持する。括弧自体は編集せず、
+// 開始セッションでこの範囲の手前へ入力する。
+bool CTextService::TryCaptureClosingBracket(ITfContext* pContext)
 {
-    m_absorbedCloseBracket = 0;
+    ClearPendingBracket();
     if (!pContext) return false;
-
-    class AbsorbSession : public ITfEditSession
+    class CaptureSession : public ITfEditSession
     {
     public:
-        AbsorbSession(ITfContext* c, wchar_t* out)
-            : m_ctx(c), m_out(out) { if (m_ctx) m_ctx->AddRef(); }
-
-        STDMETHODIMP QueryInterface(REFIID riid, void** pp) override
+        CaptureSession(ITfContext* ctx, ITfRange** range, wchar_t* close)
+            : context(ctx), output(range), closing(close) {}
+        STDMETHODIMP QueryInterface(REFIID iid, void** value) override
         {
-            if (!pp) return E_INVALIDARG;
-            *pp = nullptr;
-            if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession))
-            {
-                *pp = static_cast<ITfEditSession*>(this);
-                AddRef();
-                return S_OK;
-            }
-            return E_NOINTERFACE;
+            if (!value) return E_POINTER;
+            *value = nullptr;
+            if (iid != IID_IUnknown && iid != IID_ITfEditSession) return E_NOINTERFACE;
+            *value = static_cast<ITfEditSession*>(this); AddRef(); return S_OK;
         }
-
-        STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
-        STDMETHODIMP_(ULONG) Release() override
-        {
-            LONG c = InterlockedDecrement(&m_cRef);
-            if (c == 0) delete this;
-            return c;
-        }
-
+        STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs); }
+        STDMETHODIMP_(ULONG) Release() override { LONG n = InterlockedDecrement(&refs); if (!n) delete this; return n; }
         STDMETHODIMP DoEditSession(TfEditCookie ec) override
         {
-            TF_SELECTION sel = {};
-            ULONG fetched = 0;
-            HRESULT hr = m_ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
-            if (FAILED(hr) || fetched == 0 || !sel.range) return hr;
-            ITfRange* peek = nullptr;
-            sel.range->Clone(&peek);
-            sel.range->Release();
-            if (!peek) return S_OK;
-            // Caret 位置から 1 char 分右に伸ばして GetText。
-            LONG shifted = 0;
-            peek->Collapse(ec, TF_ANCHOR_START);
-            peek->ShiftEnd(ec, 1, &shifted, nullptr);
-            if (shifted == 1)
-            {
-                wchar_t ch = 0;
-                ULONG got = 0;
-                peek->GetText(ec, 0, &ch, 1, &got);
-                if (got == 1 && IsCloseBracketChar(ch))
-                {
-                    // 対象 char を doc から削除。以後、この位置に caret があるまま
-                    // コンポジションが開始される。
-                    peek->SetText(ec, 0, L"", 0);
-                    *m_out = ch;
-                }
-            }
-            peek->Release();
+            TF_SELECTION selection{}; ULONG fetched = 0;
+            HRESULT hr = context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+            if (FAILED(hr) || !fetched || !selection.range) return FAILED(hr) ? hr : E_FAIL;
+            *output = bracketedit::Capture(selection.range, ec, *closing, IsCloseBracketChar);
+            selection.range->Release();
             return S_OK;
         }
-
     private:
-        ~AbsorbSession() { if (m_ctx) m_ctx->Release(); }
-        LONG m_cRef = 1;
-        ITfContext* m_ctx;
-        wchar_t* m_out;
+        LONG refs = 1;
+        ITfContext* context;
+        ITfRange** output;
+        wchar_t* closing;
     };
-
-    auto s = new AbsorbSession(pContext, &m_absorbedCloseBracket);
-    HRESULT hrS = S_OK;
-    pContext->RequestEditSession(m_tfClientId, s, TF_ES_SYNC | TF_ES_READWRITE, &hrS);
-    s->Release();
-    return m_absorbedCloseBracket != 0;
+    auto* session = new CaptureSession(pContext, &m_pendingBracketRange, &m_pendingClosingBracket);
+    HRESULT result = E_FAIL;
+    const HRESULT hr = pContext->RequestEditSession(m_tfClientId, session, TF_ES_SYNC | TF_ES_READ, &result);
+    session->Release();
+    return SUCCEEDED(hr) && SUCCEEDED(result) && m_pendingBracketRange;
 }
 
 // If the user picked a candidate (via Space/↓/Tab) and then starts typing
@@ -2542,6 +2761,7 @@ void CTextService::EnterBunsetsuMode(std::vector<Bunsetsu> parts,
             b.selected = 0;
         }
     }
+    for (auto& b : parts) b.candidates = contextranking::PreferKatakana(b.candidates);
     m_bunsetsuList = std::move(parts);
     m_focusedBunsetsu = 0;
     RepaintBunsetsu(pContext);
@@ -2948,6 +3168,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
         if (m_pLearning && !newFocused.candidates.empty())
         {
             newFocused.candidates = m_pLearning->Reorder(newFocused.reading, newFocused.candidates);
+            newFocused.candidates = contextranking::PreferKatakana(newFocused.candidates);
             newFocused.selected = 0;
         }
         if (newNxt.empty())
@@ -2962,6 +3183,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
             if (m_pLearning && !rebuilt.candidates.empty())
             {
                 rebuilt.candidates = m_pLearning->Reorder(rebuilt.reading, rebuilt.candidates);
+                rebuilt.candidates = contextranking::PreferKatakana(rebuilt.candidates);
                 rebuilt.selected = 0;
             }
             m_bunsetsuList[m_focusedBunsetsu + 1] = std::move(rebuilt);
@@ -3016,6 +3238,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
 void CTextService::AppendCommittedText(const std::wstring& text, bool watchable)
 {
     if (text.empty()) return;
+    m_docVocabTick = 0;
     // Every commit path funnels through here, which makes it the one spot
     // that reliably sees "the previous conversion result" for F4 repeat.
     m_lastCommittedText = text;
@@ -3687,6 +3910,22 @@ LRESULT CALLBACK CTextService::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self)
     {
+        if (msg == WM_TIMER && wParam == kPredictionTimer)
+        {
+            KillTimer(hwnd, kPredictionTimer);
+            self->StartContextPrediction();
+            return 0;
+        }
+        if (msg == WM_CONTEXT_PREDICTION_DONE)
+        {
+            self->HandleContextPrediction(reinterpret_cast<PendingContextPrediction*>(lParam));
+            return 0;
+        }
+        if (msg == WM_CONTINUATION_RANKING_DONE)
+        {
+            self->HandleContinuationRanking(reinterpret_cast<PendingContinuationRanking*>(lParam));
+            return 0;
+        }
         if (msg == WM_DEBERTA_REORDER_DONE)
         {
             self->HandleDebertaReorderDone(reinterpret_cast<PendingDebertaReorderRequest*>(lParam));
@@ -3786,13 +4025,37 @@ HRESULT CTextService::InitMessageWindow()
 
     m_hwndMsg = CreateWindowExW(0, kMsgWndClass, nullptr, 0,
                                 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, this);
+    if (m_hwndMsg)
+    {
+        m_predictionMailbox = std::make_shared<ContextPredictionMailbox>();
+        m_predictionMailbox->receiver = m_hwndMsg;
+        m_continuationMailbox = std::make_shared<ContextPredictionMailbox>();
+        m_continuationMailbox->receiver = m_hwndMsg;
+    }
     return m_hwndMsg ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
 void CTextService::UninitMessageWindow()
 {
+    if (m_continuationMailbox)
+    {
+        std::lock_guard<std::mutex> lock(m_continuationMailbox->mutex);
+        m_continuationMailbox->receiver = nullptr;
+    }
+    m_continuationMailbox.reset();
+    if (m_predictionMailbox)
+    {
+        std::lock_guard<std::mutex> lock(m_predictionMailbox->mutex);
+        m_predictionMailbox->receiver = nullptr;
+    }
+    m_predictionMailbox.reset();
     if (m_hwndMsg)
     {
+        MSG message{};
+        while (PeekMessageW(&message, m_hwndMsg, WM_CONTINUATION_RANKING_DONE, WM_CONTINUATION_RANKING_DONE, PM_REMOVE))
+            delete reinterpret_cast<PendingContinuationRanking*>(message.lParam);
+        while (PeekMessageW(&message, m_hwndMsg, WM_CONTEXT_PREDICTION_DONE, WM_CONTEXT_PREDICTION_DONE, PM_REMOVE))
+            delete reinterpret_cast<PendingContextPrediction*>(message.lParam);
         DestroyWindow(m_hwndMsg);
         m_hwndMsg = nullptr;
     }
@@ -3830,8 +4093,8 @@ static bool IsAlphaKey(WPARAM wParam)
     return (wParam >= 'A' && wParam <= 'Z');
 }
 
-// 「これは閉じ括弧か」判定。caret 直後にこれが居たらコンポジション開始時に
-// 吸収してよい。BracketPairCaretBackShift の閉じ側と対応させる。
+// 「これは閉じ括弧か」判定。caret 直後なら手前の挿入位置を保持する。
+// BracketPairCaretBackShift の閉じ側と対応させる。
 static bool IsCloseBracketChar(wchar_t c)
 {
     switch (c)
@@ -4055,22 +4318,113 @@ bool CTextService::ShouldEat(WPARAM wParam) const
     return false;
 }
 
-STDMETHODIMP CTextService::OnSetFocus(BOOL /*fForeground*/)
+bool CTextService::CanAcceptInput(ITfContext* context) const
 {
+    if (!context) return false;
+    TF_STATUS status = {};
+    if (FAILED(context->GetStatus(&status)) || (status.dwDynamicFlags & TS_SD_READONLY))
+        return false;
+
+    auto disabled = [](IUnknown* owner) {
+        if (!owner) return false;
+        ITfCompartmentMgr* manager = nullptr;
+        if (FAILED(owner->QueryInterface(IID_ITfCompartmentMgr,
+                                        reinterpret_cast<void**>(&manager))) || !manager)
+            return false;
+        bool blocked = false;
+        for (const GUID* guid : {&GUID_COMPARTMENT_KEYBOARD_DISABLED, &GUID_COMPARTMENT_EMPTYCONTEXT})
+        {
+            ITfCompartment* compartment = nullptr;
+            if (SUCCEEDED(manager->GetCompartment(*guid, &compartment)) && compartment)
+            {
+                VARIANT value;
+                VariantInit(&value);
+                if (SUCCEEDED(compartment->GetValue(&value)) &&
+                    value.vt == VT_I4 && value.lVal != 0)
+                    blocked = true;
+                VariantClear(&value);
+                compartment->Release();
+            }
+        }
+        manager->Release();
+        return blocked;
+    };
+    // Chromium uses context compartments; some TSF hosts use thread compartments.
+    // Checking only IME open/close would swallow shortcuts outside an editor.
+    return !disabled(context) && !disabled(m_pThreadMgr);
+}
+
+void CTextService::DiscardUnattachedInput()
+{
+    ClearPendingRomaji();
+    if (!m_pComposition) m_romajiBuffer.clear();
+}
+
+STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
+{
+    if (!fForeground)
+    {
+        DiscardUnattachedInput();
+        TrackPredictionContext(nullptr);
+    }
     return S_OK;
 }
 
-STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* /*pic*/, WPARAM wParam, LPARAM /*lParam*/, BOOL* pfEaten)
+STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM /*lParam*/, BOOL* pfEaten)
 {
     if (!pfEaten) return E_INVALIDARG;
+    *pfEaten = FALSE;
+    if (!CanAcceptInput(pic))
+    {
+        DiscardUnattachedInput();
+        return S_OK;
+    }
+    if ((m_pendingRomajiRange || m_deferredRomajiStart) &&
+        (GetKeyState(VK_CONTROL) < 0 || wParam == VK_RETURN || wParam == VK_ESCAPE ||
+         wParam == VK_BACK || wParam == VK_DELETE || wParam == VK_LEFT ||
+         wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN ||
+         wParam == VK_HOME || wParam == VK_END || wParam == VK_TAB))
+    {
+        // Host navigation/editing must not resume a consonant at its old caret.
+        ClearPendingRomaji();
+        m_romajiBuffer.clear();
+    }
     *pfEaten = ShouldEat(wParam) ? TRUE : FALSE;
     return S_OK;
 }
 
 STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten)
 {
+    ++m_continuationSeq;
+    ++m_debertaSeq;
+    ++m_bunsetsuDebertaSeq;
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
+    if (!CanAcceptInput(pic))
+    {
+        DiscardUnattachedInput();
+        return S_OK;
+    }
+    TrackPredictionContext(pic);
+
+    if (m_deferredRomajiStart && m_deferredRomajiContext != pic)
+    {
+        ClearDeferredRomajiStart();
+        m_romajiBuffer.clear();
+    }
+
+    if (m_pendingRomajiRange)
+    {
+        ITfContext* pendingContext = nullptr;
+        const HRESULT hr = m_pendingRomajiRange->GetContext(&pendingContext);
+        const bool sameContext = SUCCEEDED(hr) && pendingContext == pic;
+        if (pendingContext) pendingContext->Release();
+        if (!sameContext)
+        {
+            ClearPendingRomaji();
+            m_romajiBuffer.clear();
+        }
+    }
 
     // カタカナひらがなローマ字 key. The physical key reports:
     //   - VK_DBE_HIRAGANA (0xF2) when pressed alone or with Ctrl
@@ -4208,17 +4562,40 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         m_compositionConverted = FALSE;
         if (m_pCandWnd) m_pCandWnd->Hide();
         std::wstring display = DisplayForMode(m_romajiBuffer, m_imeMode);
+        const bool resumeDeferred = m_deferredRomajiStart;
+        if ((committed || resumeDeferred) &&
+            (m_imeMode == ImeMode::Hiragana || m_imeMode == ImeMode::FullKatakana ||
+             m_imeMode == ImeMode::HalfKatakana))
+        {
+            const auto pending = romaji::Convert(m_romajiBuffer);
+            if (pending.hira.empty() && !pending.remaining.empty())
+            {
+                // Starting a raw consonant immediately after EndComposition
+                // lets Zed finalize it before the vowel; committed text cannot
+                // reliably be read back through that host's text store.
+                if (!resumeDeferred)
+                {
+                    m_deferredRomajiStart = true;
+                    m_deferredRomajiContext = pic;
+                    if (pic) pic->AddRef();
+                }
+                OutputDebugStringW(L"[GenerativeIME] Deferred composition start until romaji produces kana\n");
+                *pfEaten = TRUE;
+                return S_OK;
+            }
+        }
+        if (resumeDeferred) ClearDeferredRomajiStart();
         if (pic)
         {
-            bool fresh = committed || (m_pComposition == nullptr);
+            bool fresh = committed || resumeDeferred || (m_pComposition == nullptr);
             EditAction action = fresh ? EditAction::StartAndUpdate : EditAction::Update;
             // Harvest the surrounding document text BEFORE the composition
             // opens, so the slice reflects committed content only.
             if (fresh)
             {
                 ScanDocumentVocab(pic);
-                // caret 直後が「」等ならコンポジションに吸収する。
-                TryAbsorbCloseBracket(pic);
+                // caret 直後が「」等なら、その手前の挿入位置を保持する。
+                TryCaptureClosingBracket(pic);
             }
             RequestEditSession(pic, action, display);
             UpdatePrediction(pic);
@@ -4258,7 +4635,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         {
             bool fresh = committed || (m_pComposition == nullptr);
             EditAction action = fresh ? EditAction::StartAndUpdate : EditAction::Update;
-            if (fresh) TryAbsorbCloseBracket(pic);
+            if (fresh) TryCaptureClosingBracket(pic);
             RequestEditSession(pic, action, display);
             UpdatePrediction(pic);
         }
@@ -4280,7 +4657,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             {
                 bool fresh = committed || (m_pComposition == nullptr);
                 EditAction action = fresh ? EditAction::StartAndUpdate : EditAction::Update;
-                if (fresh) TryAbsorbCloseBracket(pic);
+                if (fresh) TryCaptureClosingBracket(pic);
                 RequestEditSession(pic, action, display);
                 UpdatePrediction(pic);
             }
@@ -5047,6 +5424,12 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         case VK_F10: text = m_romajiBuffer;
             break;
         }
+        // A fixed whole-reading form replaces the previous clause selection.
+        // Hiding the popup alone leaves Enter/implicit commit on the bunsetsu
+        // path, which writes the old candidates over the F-key form.
+        LeaveBunsetsuMode();
+        ++m_debertaSeq;
+        ++m_bunsetsuDebertaSeq;
         if (m_pCandWnd) m_pCandWnd->Hide();
         if (pic && !text.empty()) RequestEditSession(pic, EditAction::Update, text);
         m_compositionConverted = TRUE;
@@ -5144,17 +5527,17 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     return S_OK;
 }
 
-STDMETHODIMP CTextService::OnTestKeyUp(ITfContext* /*pic*/, WPARAM wParam, LPARAM /*lParam*/, BOOL* pfEaten)
+STDMETHODIMP CTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM /*lParam*/, BOOL* pfEaten)
 {
     if (!pfEaten) return E_INVALIDARG;
-    *pfEaten = ShouldEat(wParam) ? TRUE : FALSE;
+    *pfEaten = CanAcceptInput(pic) && ShouldEat(wParam) ? TRUE : FALSE;
     return S_OK;
 }
 
-STDMETHODIMP CTextService::OnKeyUp(ITfContext* /*pic*/, WPARAM wParam, LPARAM /*lParam*/, BOOL* pfEaten)
+STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM /*lParam*/, BOOL* pfEaten)
 {
     if (!pfEaten) return E_INVALIDARG;
-    *pfEaten = ShouldEat(wParam) ? TRUE : FALSE;
+    *pfEaten = CanAcceptInput(pic) && ShouldEat(wParam) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -5217,6 +5600,9 @@ STDMETHODIMP CTextService::OnPreservedKey(ITfContext* /*pic*/, REFGUID rguid, BO
 
 STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition)
 {
+    // Ending an older composition can notify after the next input has begun.
+    // Its callback must not clear the new consonant buffer or conversion state.
+    if (!pComposition || pComposition != m_pComposition) return S_OK;
     m_conversionEvents.Abandon(L"host_terminated");
     // Called when the OS forcibly ends the composition (focus change, mouse click, etc.).
     {
@@ -5227,24 +5613,10 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComp
         OutputDebugStringW(buf);
     }
 
-    // Salvage-raw-partial-romaji recovery. Some hosts (Chromium contenteditable
-    // — x.com compose box, chat inputs, etc.) forcibly terminate our composition
-    // in response to a preceding EndCommit's DOM mutation: the "commit 何度 →
-    // start 'm' composition" pair that fires on the first alpha after a
-    // Space-converted candidate emits compositionend then compositionstart
-    // JavaScript events, whose page-side handlers mutate the DOM. TSFTextStore
-    // aborts our just-started 'm' composition in response, but leaves the raw
-    // 'm' text in the doc. Without recovery the next keystroke ('o') would see
-    // an empty buffer, land as 'お' in a fresh composition, and produce
-    // 「何度mお」 for what the user typed as "nandomo".
-    //
-    // When we detect the abort landed on a buffer that hasn't produced any kana
-    // yet (raw partial romaji only), remove the composition range's stranded
-    // ASCII from the doc via the ecWrite cookie AND preserve the buffer so the
-    // next keystroke properly extends the reading ('m' + 'o' → 'mo' → 'も').
-    // Buffers that already resolve to kana (converted or otherwise) belong to
-    // the user's committed intent — those we leave in the doc and clear our
-    // state as before.
+    // Zed can commit its cached raw text after this notification returns.
+    // Removing it here therefore leaves a stranded consonant despite S_OK;
+    // retain its range and replace it in the next writable edit instead.
+    ClearPendingRomaji();
     bool preserveBuffer = false;
     if (pComposition && !m_romajiBuffer.empty() && !m_compositionConverted)
     {
@@ -5254,11 +5626,11 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComp
             ITfRange* pRange = nullptr;
             if (SUCCEEDED(pComposition->GetRange(&pRange)) && pRange)
             {
-                pRange->SetText(ecWrite, 0, L"", 0);
-                pRange->Release();
+                m_pendingRomajiRange = pRange;
+                m_pendingRomajiText = r.remaining;
                 preserveBuffer = true;
                 OutputDebugStringW(
-                    L"[GenerativeIME] Salvaged raw partial romaji from aborted composition\n");
+                    L"[GenerativeIME] Deferred raw partial romaji recovery from aborted composition\n");
             }
         }
     }
@@ -5279,9 +5651,8 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComp
     m_nonconvertCycle = 0;
     m_predictionActive = false;
     m_predictionReadings.clear();
-    // 吸収した「」はもうコンポジション範囲の一部として doc に定着済み
-    // (host が範囲テキストごと持って行った)。state だけリセット。
-    m_absorbedCloseBracket = 0;
+    // ホスト終了時は未使用の挿入アンカーも破棄する。
+    ClearPendingBracket();
     if (m_pCandWnd) m_pCandWnd->Hide();
     return S_OK;
 }
@@ -5303,29 +5674,9 @@ void CTextService::SetComposition(ITfComposition* pComposition)
 HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action, const std::wstring& text,
                                          size_t caretOffsetFromEnd)
 {
-    // 吸収した閉じ括弧はコンポジション表示に自動付加する。
-    // EndCommit は m_text 空で「範囲そのまま確定」する運用があり、その場合の
-    // 括弧は既にコンポジション末尾に含まれているので追加しない。
-    // EndCancel は下で m_cancelReplacement 経由で「」を復元させるため素通し。
-    std::wstring effectiveText = text;
-    size_t effectiveCaret = caretOffsetFromEnd;
-    if (m_absorbedCloseBracket != 0)
-    {
-        bool appendHere = (action == EditAction::StartAndUpdate)
-            || (action == EditAction::Update)
-            || (action == EditAction::EndCommit && !text.empty());
-        if (appendHere)
-        {
-            effectiveText.push_back(m_absorbedCloseBracket);
-            if (effectiveCaret == 0) effectiveCaret = 1;
-        }
-        // EndCommit(空 text) の場合はコンポジション既存末尾に「」が居るので
-        // caret offset だけ 1 引き上げてペア内側に留める。
-        if (action == EditAction::EndCommit && text.empty() && effectiveCaret == 0)
-        {
-            effectiveCaret = 1;
-        }
-    }
+    // 既存の閉じ括弧は文書に残す。入力・確定・取消の文字列に付加しない。
+    const std::wstring& effectiveText = text;
+    const size_t effectiveCaret = caretOffsetFromEnd;
 
     if (action == EditAction::EndCommit && !m_conversionEvents.Active() &&
         m_compositionConverted && !m_lastReading.empty())
@@ -5335,6 +5686,18 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
         CaptureConversionEvent(L"proposal", L"prediction_or_form_fallback");
     }
     auto pSession = new CEditSession(this, pContext, action, effectiveText);
+    if (action == EditAction::StartAndUpdate && m_pendingRomajiRange)
+    {
+        pSession->SetRomajiRecoveryRange(m_pendingRomajiRange, m_pendingRomajiText);
+        ClearPendingRomaji();
+    }
+    if (action == EditAction::StartAndUpdate && m_pendingBracketRange)
+    {
+        pSession->SetStartRange(m_pendingBracketRange, m_pendingClosingBracket);
+        m_pendingBracketRange->Release();
+        m_pendingBracketRange = nullptr;
+        m_pendingClosingBracket = 0;
+    }
     if (action == EditAction::EndCommit)
         CaptureConversionEvent(L"final_selection", L"commit_selection");
     if (action == EditAction::EndCommit || action == EditAction::EndCancel)
@@ -5359,23 +5722,18 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
     if (effectiveCaret > 0)
         pSession->SetCaretOffsetFromEnd(effectiveCaret);
 
-    // EndCancel: 吸収した「」を元の位置 (コンポジション範囲) に置き戻す。
-    if (action == EditAction::EndCancel && m_absorbedCloseBracket != 0)
-    {
-        std::wstring rep(1, m_absorbedCloseBracket);
-        pSession->SetCancelReplacement(rep);
-    }
-
-    // 状態クリア: 確定/キャンセルが走ったら吸収を忘れる。Update 系ではまだ
-    // コンポジション継続中なので保持。
     if (action == EditAction::EndCommit || action == EditAction::EndCancel)
-        m_absorbedCloseBracket = 0;
+        ClearPendingBracket();
 
     // First try synchronous read-write.
     HRESULT hrSession = S_OK;
     HRESULT hr = pContext->RequestEditSession(m_tfClientId, pSession, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
     if (FAILED(hr) || FAILED(hrSession))
     {
+        wchar_t syncBuf[200];
+        swprintf_s(syncBuf, L"[GenerativeIME] RequestEditSession sync rejected action=%d hr=0x%08X session=0x%08X\n",
+                   static_cast<int>(action), static_cast<unsigned>(hr), static_cast<unsigned>(hrSession));
+        OutputDebugStringW(syncBuf);
         hrSession = S_OK;
         hr = pContext->RequestEditSession(m_tfClientId, pSession, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
         wchar_t buf[200];

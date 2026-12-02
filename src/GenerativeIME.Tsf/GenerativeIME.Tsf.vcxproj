@@ -47,8 +47,8 @@
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
-    <OutDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <OutDir>$(MSBuildThisFileDirectory)build\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)build\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>GenerativeIME.Tsf</TargetName>
     <VcpkgRoot Condition="'$(VcpkgRoot)'==''">C:\vcpkg</VcpkgRoot>
     <VcpkgInstalled>$(VcpkgRoot)\installed\x64-windows</VcpkgInstalled>
@@ -90,6 +90,12 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.godan.utf8" "$(OutDir)
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.conjugations.utf8" "$(OutDir)"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.propernouns.utf8" "$(OutDir)"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.geography.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.phrases.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.legal.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.coverage.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.mined.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.public.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\coverage-paradigms.tsv" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\debug\bin\mecab.dll" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\debug\bin\abseil_dll.dll" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\debug\bin\libprotobufd.dll" "$(OutDir)"
@@ -132,6 +138,12 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.godan.utf8" "$(OutDir)
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.conjugations.utf8" "$(OutDir)"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.propernouns.utf8" "$(OutDir)"
 xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.geography.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.phrases.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.legal.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.coverage.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.mined.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\SKK-JISYO.public.utf8" "$(OutDir)"
+xcopy /Y /D "$(ProjectDir)..\..\third_party\skk\coverage-paradigms.tsv" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\bin\mecab.dll" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\bin\abseil_dll.dll" "$(OutDir)"
 xcopy /Y /D "$(VcpkgInstalled)\bin\libprotobuf.dll" "$(OutDir)"
@@ -173,13 +185,17 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClInclude Include="langbaritem.h" />
     <ClInclude Include="romajitokana.h" />
     <ClInclude Include="debertaranker.h" />
+    <ClInclude Include="contextprediction.h" />
     <ClInclude Include="contextranking.h" />
+    <ClInclude Include="continuationranking.h" />
+    <ClInclude Include="dictionarycontext.h" />
     <ClInclude Include="candidatewindow.h" />
     <ClInclude Include="symboldictionary.h" />
     <ClInclude Include="learningstore.h" />
     <ClInclude Include="conversionevents.h" />
     <ClInclude Include="skkdictionary.h" />
     <ClInclude Include="bunsetsu.h" />
+    <ClInclude Include="bracketedit.h" />
     <ClInclude Include="masks.h" />
     <ClInclude Include="alphaspell.h" />
     <ClInclude Include="emojitext.h" />
@@ -198,5 +214,9 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <Image Include="res\genime.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="StageContinuationModel" AfterTargets="Build">
+    <MakeDir Directories="$(OutDir)models\continuation-ja" />
+    <Copy SourceFiles="$(ProjectDir)..\..\third_party\models\continuation-ja\model.onnx;$(ProjectDir)..\..\third_party\models\continuation-ja\spm.model" DestinationFolder="$(OutDir)models\continuation-ja" SkipUnchangedFiles="true" />
+  </Target>
   <ImportGroup Label="ExtensionTargets" />
 </Project>

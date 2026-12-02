@@ -36,6 +36,8 @@ $skkGodan   = Join-Path $root 'third_party\skk\SKK-JISYO.godan.utf8'
 $skkConj    = Join-Path $root 'third_party\skk\SKK-JISYO.conjugations.utf8'
 $skkPropn   = Join-Path $root 'third_party\skk\SKK-JISYO.propernouns.utf8'
 $skkGeo     = Join-Path $root 'third_party\skk\SKK-JISYO.geography.utf8'
+$skkPhrases = Join-Path $root 'third_party\skk\SKK-JISYO.phrases.utf8'
+$skkLegal   = Join-Path $root 'third_party\skk\SKK-JISYO.legal.utf8'
 $unidicSrc  = Join-Path $root 'third_party\mecab\unidic-lite'
 # DeBERTa v2 tiny (MLM rerank) — onnxruntime + model + spm tokenizer.
 # Bundled with the installer so the ranker singleton at first-use finds
@@ -64,16 +66,21 @@ New-Item -ItemType Directory -Force -Path $payloadDir  | Out-Null
 New-Item -ItemType Directory -Force -Path $embeddedDir | Out-Null
 
 # --- Build TSF DLL (Release x64) ---
-# OutDir defaults to $(SolutionDir)build\... which, with no .sln, resolves
-# to the project directory — matching the $tsfDll path above. OnnxRuntimeRoot
-# is anchored on $(MSBuildThisFileDirectory) in the vcxproj so it survives
-# the same fallback (see vcxproj comment).
+# SolutionDir varies by build entry point, so the project anchors OutDir
+# on MSBuildThisFileDirectory to prevent packaging a different build tree.
 if (-not $SkipRebuild) {
     Write-Host '[build] TSF DLL' -ForegroundColor Cyan
     & $msbuild $tsfProj /p:Configuration=Release /p:Platform=x64 /nologo /v:minimal /m 2>&1 | Select-Object -Last 3
     if ($LASTEXITCODE -ne 0) { throw 'TSF build failed' }
 }
 if (-not (Test-Path $tsfDll)) { throw "TSF DLL missing: $tsfDll" }
+$nativeInput = Get-ChildItem (Split-Path $tsfProj) -File |
+    Where-Object { $_.Extension -in '.cpp', '.h', '.vcxproj' } |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+if ((Get-Item -LiteralPath $tsfDll).LastWriteTimeUtc -lt $nativeInput.LastWriteTimeUtc) {
+    throw "TSF DLL predates native source: $($nativeInput.FullName). Build Release x64 before packaging."
+}
+Write-Host ("  TSF: {0} SHA256 {1}" -f $tsfDll, (Get-FileHash -LiteralPath $tsfDll -Algorithm SHA256).Hash)
 
 $loaderDll = Join-Path (Split-Path $tsfDll) 'GenerativeIME.Loader.dll'
 if (-not $SkipRebuild) {
@@ -100,6 +107,18 @@ Copy-Item $skkGodan   $payloadDir -Force
 Copy-Item $skkConj    $payloadDir -Force
 Copy-Item $skkPropn   $payloadDir -Force
 Copy-Item $skkGeo     $payloadDir -Force
+Copy-Item $skkPhrases $payloadDir -Force
+Copy-Item $skkLegal   $payloadDir -Force
+Copy-Item (Join-Path $root 'third_party/skk/SKK-JISYO.coverage.utf8') $payloadDir -Force
+Copy-Item (Join-Path $root 'third_party/skk/SKK-JISYO.mined.utf8') $payloadDir -Force
+Copy-Item (Join-Path $root 'third_party/skk/SKK-JISYO.public.utf8') $payloadDir -Force
+Copy-Item (Join-Path $root 'third_party/skk/coverage-paradigms.tsv') $payloadDir -Force
+$phraseLicenses = Join-Path $payloadDir 'licenses/JMdict'
+New-Item -ItemType Directory -Force $phraseLicenses | Out-Null
+Copy-Item (Join-Path $root 'third_party/skk/licenses/JMdict/*') $phraseLicenses -Force
+$skkLicenses = Join-Path $payloadDir 'licenses/SKK'
+New-Item -ItemType Directory -Force $skkLicenses | Out-Null
+Copy-Item (Join-Path $root 'third_party/skk/licenses/SKK/*') $skkLicenses -Force
 Copy-Item (Join-Path $installer 'payload\SeedHkcu.ps1') $payloadDir -Force
 Copy-Item (Join-Path $vcpkgBin 'mecab.dll')          $payloadDir -Force
 Copy-Item (Join-Path $vcpkgBin 'msvcp140.dll')       $payloadDir -Force -ErrorAction SilentlyContinue
@@ -144,6 +163,13 @@ $debertaFiles = @(
 foreach ($f in $debertaFiles) {
     $src = Join-Path $debertaDir $f
     if (Test-Path $src) { Copy-Item $src $debertaDst -Force }
+}
+
+$continuationDir = Join-Path $root 'third_party/models/continuation-ja'
+$continuationDst = Join-Path $payloadDir 'models/continuation-ja'
+New-Item -ItemType Directory -Force -Path $continuationDst | Out-Null
+foreach ($file in @('model.onnx', 'spm.model', 'conversion_meta.json')) {
+    Copy-Item (Join-Path $continuationDir $file) $continuationDst -Force -ErrorAction Stop
 }
 
 $payloadSize = (Get-ChildItem $payloadDir -Recurse -File | Measure-Object Length -Sum).Sum

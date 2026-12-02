@@ -1,8 +1,9 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using GenerativeIME.Installer.Models;
 
@@ -31,12 +32,15 @@ public sealed class InstallationService : IInstallationService
 
     private readonly IPathService _paths;
     private readonly ITsfService _tsf;
+    private readonly Action<string> _stopProcess;
 
-    public InstallationService(IPathService paths, IArpService arp, ITsfService tsf, IFileLockResolver fileLocks)
+    public InstallationService(IPathService paths, IArpService arp, ITsfService tsf, IFileLockResolver fileLocks,
+        Action<string>? stopProcess = null)
     {
         _paths = paths;
         _arp = arp;
         _tsf = tsf;
+        _stopProcess = stopProcess ?? KillIfRunning;
         _fileLocks = fileLocks;
     }
 
@@ -58,7 +62,7 @@ public sealed class InstallationService : IInstallationService
             // GenerativeIME.Tsf.dll before we get to wipe — which then fails
             // with SharingViolation.
             var oldDll = _paths.TsfDllPath(installRoot);
-            if (File.Exists(oldDll))
+            if (context.Mode == UpgradeMode.Aggressive && File.Exists(oldDll))
             {
                 progress?.Report(new InstallProgress("既存の TSF DLL を登録解除しています…", 0.06));
                 _tsf.Unregister(oldDll);
@@ -70,9 +74,9 @@ public sealed class InstallationService : IInstallationService
             if (context.Mode == UpgradeMode.Aggressive)
             {
                 progress?.Report(new InstallProgress("実行中のプロセスを終了しています…", 0.10));
-                KillIfRunning("GenerativeIME.DictManager");
-                KillIfRunning("GenerativeImeSetup");
-                KillIfRunning("ctfmon");
+                _stopProcess("GenerativeIME.DictManager");
+                _stopProcess("GenerativeImeSetup");
+                _stopProcess("ctfmon");
                 // Small settle so the OS actually releases the memory-mapped
                 // sections the killed processes had on GenerativeIME.Tsf.dll
                 // before we try to overwrite it. Without this, File.Create
@@ -80,11 +84,9 @@ public sealed class InstallationService : IInstallationService
                 await Task.Delay(500, ct);
             }
 
-            // If files are still locked in safe mode, tell the user which
-            // process to close and stop cleanly. Aggressive mode already
-            // killed them above, so this check is defense-in-depth for the
-            // corner case where a non-ctfmon consumer (a text-service-using
-            // app that had focus at kill time) is still holding the DLL.
+            // Safe mode keeps mapped old files alive under stash names.
+            // Existing hosts continue running that version; fresh hosts load
+            // the replacement. Only the explicit aggressive mode stops apps.
             var probe = new[]
             {
                 oldDll,
@@ -103,14 +105,14 @@ public sealed class InstallationService : IInstallationService
                     else
                     {
                         var names = string.Join(", ", lockers.Select(p => p.ProcessName).Distinct());
-                        return new InstallResult(false, null,
-                            $"次のプログラムがファイルを使用中です。閉じてから再試行してください: {names}");
+                        progress?.Report(new InstallProgress(
+                            $"使用中の旧版を保持して更新します: {names}。新版は各アプリの次回起動時に有効になります。", 0.14));
                     }
                 }
             }
 
-            // Nuke the install folder (differences from old install don't
-            // survive) then re-create. Only wipes untracked artefacts too.
+            // Keep dictionaries and models available to existing hosts. Extraction
+            // checks their content before deciding whether replacement is needed.
             progress?.Report(new InstallProgress("インストール先を初期化しています…", 0.18));
             WipeFolderContents(installRoot);
 
@@ -137,7 +139,7 @@ public sealed class InstallationService : IInstallationService
             progress?.Report(new InstallProgress("入力サービスを再起動しています…", 0.88));
             // ctfmon caches the TIP list; without a restart, Win+Space still
             // shows the pre-install picker even though HKCU is now seeded.
-            _tsf.RestartCtfmon();
+            if (context.Mode == UpgradeMode.Aggressive) _tsf.RestartCtfmon();
 
             progress?.Report(new InstallProgress("インストーラー自身をコピーしています…", 0.90));
             var installerCopy = CopySelfTo(installRoot);
@@ -199,11 +201,7 @@ public sealed class InstallationService : IInstallationService
         }
     }
 
-    // True iff `relativePath` sits inside the unidic-lite/ subtree (case-
-    // insensitive, both `/` and `\` separators). Payload entries use `/`;
-    // GetRelativePath on Windows uses `\`. Callers use this to decide
-    // whether the same-size skip in ExtractPayloadAsync / CopyDirectoryAsync
-    // is allowed — see the fuller comments there.
+    // Payload entries use '/', while loose file paths use Windows separators.
     private static bool IsUnidicPath(string relativePath)
     {
         if (string.IsNullOrEmpty(relativePath))
@@ -213,6 +211,31 @@ public sealed class InstallationService : IInstallationService
 
         var normalized = relativePath.Replace('\\', '/');
         return normalized.StartsWith("unidic-lite/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsReferenceDataPath(string relativePath) =>
+        IsUnidicPath(relativePath) ||
+        relativePath.Replace('\\', '/').StartsWith("models/", StringComparison.OrdinalIgnoreCase) ||
+        Path.GetFileName(relativePath).StartsWith("SKK-JISYO.", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTsfDll(string relativePath) =>
+        string.Equals(relativePath.Replace('\\', '/'), "GenerativeIME.Tsf.dll", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<bool> HasSameContentAsync(string destination, long sourceLength,
+        Stream source, CancellationToken ct)
+    {
+        if (!File.Exists(destination) || new FileInfo(destination).Length != sourceLength)
+        {
+            return false;
+        }
+
+        // A reader may deny write/delete sharing. Reading and retaining identical
+        // data still works; size alone must never hide changed reference data.
+        await using var existing = new FileStream(destination, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        var expected = await SHA256.HashDataAsync(source, ct);
+        var actual = await SHA256.HashDataAsync(existing, ct);
+        return expected.AsSpan().SequenceEqual(actual);
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -362,6 +385,10 @@ public sealed class InstallationService : IInstallationService
         CleanupStashes(folder);
         foreach (var f in Directory.EnumerateFiles(folder))
         {
+            if (IsReferenceDataPath(Path.GetFileName(f)))
+            {
+                continue;
+            }
             // Files that fail to delete (still locked) get relocated to a
             // stash name so the fresh write can land at the original path.
             // We can't rely on the extract's own retry for this because two
@@ -391,16 +418,10 @@ public sealed class InstallationService : IInstallationService
 
         foreach (var d in Directory.EnumerateDirectories(folder))
         {
-            // Skip unidic-lite: static reference data (~200MB) that never
-            // changes between GenerativeIME versions. It stays memory-mapped
-            // by any process that ever loaded GenerativeIME.Tsf.dll (which
-            // pulls in mecab.dll → char.bin), and even after we kill ctfmon
-            // Windows respawns it and every focused app re-loads it — so
-            // the delete would fail with SharingViolation. Compare-by-size
-            // in the extract path skips overwrite when identical, so we
-            // never need to release the memory-map at all.
+            // Retain mapped reference data until extraction compares its hash.
             var name = Path.GetFileName(d);
-            if (string.Equals(name, "unidic-lite", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(name, "unidic-lite", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "models", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -430,7 +451,9 @@ public sealed class InstallationService : IInstallationService
             using var zip = new ZipArchive(embedded, ZipArchiveMode.Read, false);
             var total = zip.Entries.Count;
             var done = 0;
-            foreach (var entry in zip.Entries)
+            // Publish the TSF DLL only after its dictionaries and dependencies
+            // are ready, so fresh hosts cannot open a partially extracted SKK file.
+            foreach (var entry in zip.Entries.OrderBy(entry => IsTsfDll(entry.FullName)))
             {
                 ct.ThrowIfCancellationRequested();
                 if (string.IsNullOrEmpty(entry.Name))
@@ -446,27 +469,14 @@ public sealed class InstallationService : IInstallationService
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-                // Compare-by-size skip is limited to unidic-lite/*, which is
-                // static reference data (~200MB) that stays memory-mapped in
-                // every process that loaded mecab.dll. Skipping it there is
-                // safe because same size means same content in practice.
-                //
-                // For every OTHER file (TSF DLL, DictManager, SKK dicts) the
-                // skip was a real bug: two builds of GenerativeIME.Tsf.dll
-                // frequently share the same size (linker rounds up section
-                // padding), so a same-size-different-content DLL survived
-                // the install and the user kept running the old code. The
-                // Wipe step earlier already tries to delete these files, but
-                // if the delete failed silently (file lock), the size skip
-                // then kept the stale copy. Always overwrite for non-unidic
-                // paths — the extract itself will throw a clear SharingViolation
-                // if the file is actually locked, which is a much better
-                // failure mode than a silent skip.
-                if (IsUnidicPath(entry.FullName)
-                    && File.Exists(dst) && new FileInfo(dst).Length == entry.Length)
+                if (IsReferenceDataPath(entry.FullName))
                 {
-                    done++;
-                    continue;
+                    await using var source = entry.Open();
+                    if (await HasSameContentAsync(dst, entry.Length, source, ct))
+                    {
+                        done++;
+                        continue;
+                    }
                 }
 
                 RelocateIfLocked(dst);
@@ -497,7 +507,8 @@ public sealed class InstallationService : IInstallationService
         CancellationToken ct)
     {
         Directory.CreateDirectory(dst);
-        var files = Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories).ToArray();
+        var files = Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories)
+            .OrderBy(file => IsTsfDll(Path.GetRelativePath(src, file))).ToArray();
         var total = files.Length;
         var done = 0;
         foreach (var srcFile in files)
@@ -507,17 +518,10 @@ public sealed class InstallationService : IInstallationService
             var dstFile = Path.Combine(dst, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(dstFile)!);
 
-            // Compare-by-size skip is limited to unidic-lite/*, which is
-            // static reference data (~200MB) that stays memory-mapped in
-            // every process that loaded mecab.dll via GenerativeIME.Tsf.
-            // For every other file (TSF DLL, DictManager, SKK dicts) we
-            // ALWAYS overwrite — see the matching comment in the zip path
-            // above for why a size-only compare would ship a stale build.
-            var srcInfo = new FileInfo(srcFile);
-            if (IsUnidicPath(rel) && File.Exists(dstFile))
+            if (IsReferenceDataPath(rel))
             {
-                var dstInfo = new FileInfo(dstFile);
-                if (dstInfo.Length == srcInfo.Length)
+                await using var source = File.OpenRead(srcFile);
+                if (await HasSameContentAsync(dstFile, source.Length, source, ct))
                 {
                     done++;
                     if (progress is not null && total > 0)

@@ -1,0 +1,1064 @@
+#include <windows.h>
+#include <msctf.h>
+#include <imm.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include "../src/GenerativeIME.Tsf/globals.h"
+#include "../src/GenerativeIME.Tsf/bunsetsu.h"
+#include "../src/GenerativeIME.Tsf/conversionevents.h"
+// Exercise the real key/commit handlers without activating an installed IME.
+#include "../src/GenerativeIME.Tsf/textservice.h"
+#include "../src/GenerativeIME.Tsf/candidatewindow.h"
+#include <cstdio>
+#include "../src/GenerativeIME.Tsf/textservice.cpp"
+
+class RecoveryRange final : public ITfRange
+{
+public:
+    std::wstring text = L"k";
+    int writes = 0;
+    STDMETHODIMP QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetText(TfEditCookie, DWORD, WCHAR* out, ULONG max, ULONG* got) override {
+        *got = static_cast<ULONG>((std::min)(static_cast<size_t>(max), text.size()));
+        std::copy_n(text.data(), *got, out); return S_OK;
+    }
+    STDMETHODIMP SetText(TfEditCookie, DWORD, const WCHAR* value, LONG count) override {
+        text.assign(value, count); ++writes; return S_OK;
+    }
+    STDMETHODIMP GetContext(ITfContext** out) override { *out = nullptr; return S_OK; }
+    STDMETHODIMP GetFormattedText(TfEditCookie, IDataObject**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetEmbedded(TfEditCookie, REFGUID, REFIID, IUnknown**) override { return E_NOTIMPL; }
+    STDMETHODIMP InsertEmbedded(TfEditCookie, DWORD, IDataObject*) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftStart(TfEditCookie, LONG, LONG*, const TF_HALTCOND*) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftEnd(TfEditCookie, LONG, LONG*, const TF_HALTCOND*) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftStartToRange(TfEditCookie, ITfRange*, TfAnchor) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftEndToRange(TfEditCookie, ITfRange*, TfAnchor) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftStartRegion(TfEditCookie, TfShiftDir, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftEndRegion(TfEditCookie, TfShiftDir, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP IsEmpty(TfEditCookie, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP Collapse(TfEditCookie, TfAnchor) override { return E_NOTIMPL; }
+    STDMETHODIMP IsEqualStart(TfEditCookie, ITfRange*, TfAnchor, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP IsEqualEnd(TfEditCookie, ITfRange*, TfAnchor, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP CompareStart(TfEditCookie, ITfRange*, TfAnchor, LONG*) override { return E_NOTIMPL; }
+    STDMETHODIMP CompareEnd(TfEditCookie, ITfRange*, TfAnchor, LONG*) override { return E_NOTIMPL; }
+    STDMETHODIMP AdjustForInsert(TfEditCookie, ULONG, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetGravity(TfGravity*, TfGravity*) override { return E_NOTIMPL; }
+    STDMETHODIMP SetGravity(TfEditCookie, TfGravity, TfGravity) override { return E_NOTIMPL; }
+    STDMETHODIMP Clone(ITfRange**) override { return E_NOTIMPL; }
+};
+
+class Composition final : public ITfComposition
+{
+public:
+    ITfRange* range = nullptr;
+    CTextService* terminationSink = nullptr;
+    int endCount = 0;
+    STDMETHODIMP QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetRange(ITfRange** out) override {
+        *out = range;
+        if (!range) return E_NOTIMPL;
+        range->AddRef(); return S_OK;
+    }
+    STDMETHODIMP ShiftStart(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+    STDMETHODIMP ShiftEnd(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+    STDMETHODIMP EndComposition(TfEditCookie cookie) override {
+        ++endCount;
+        if (terminationSink) terminationSink->OnCompositionTerminated(cookie, this);
+        return S_OK;
+    }
+};
+
+class InputCompartment final : public ITfCompartment
+{
+public:
+    LONG flag = 0;
+    VARTYPE type = VT_I4;
+    STDMETHODIMP QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP SetValue(TfClientId, const VARIANT*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetValue(VARIANT* out) override {
+        VariantInit(out); out->vt = type; out->lVal = flag;
+        return type == VT_EMPTY ? S_FALSE : S_OK;
+    }
+};
+
+class InputContext final : public ITfContext, public ITfCompartmentMgr
+{
+public:
+    InputCompartment disabled, empty;
+    DWORD flags = 0;
+    HRESULT statusResult = S_OK;
+    int edits = 0;
+    bool executeEdits = false;
+    STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+        *out = nullptr;
+        if (iid != IID_ITfCompartmentMgr) return E_NOINTERFACE;
+        *out = static_cast<ITfCompartmentMgr*>(this); return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetCompartment(REFGUID guid, ITfCompartment** out) override {
+        *out = nullptr;
+        if (guid == GUID_COMPARTMENT_KEYBOARD_DISABLED) *out = &disabled;
+        if (guid == GUID_COMPARTMENT_EMPTYCONTEXT) *out = &empty;
+        return *out ? S_OK : E_NOTIMPL;
+    }
+    STDMETHODIMP ClearCompartment(TfClientId, REFGUID) override { return E_NOTIMPL; }
+    STDMETHODIMP EnumCompartments(IEnumGUID**) override { return E_NOTIMPL; }
+    STDMETHODIMP RequestEditSession(TfClientId, ITfEditSession* session, DWORD, HRESULT* result) override {
+        if (executeEdits) { ++edits; *result = session->DoEditSession(1); return S_OK; }
+        ++edits; *result = E_NOTIMPL; return E_NOTIMPL;
+    }
+    STDMETHODIMP InWriteSession(TfClientId, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetSelection(TfEditCookie, ULONG, ULONG, TF_SELECTION*, ULONG*) override { return E_NOTIMPL; }
+    STDMETHODIMP SetSelection(TfEditCookie, ULONG, const TF_SELECTION*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetStart(TfEditCookie, ITfRange**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetEnd(TfEditCookie, ITfRange**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetActiveView(ITfContextView**) override { return E_NOTIMPL; }
+    STDMETHODIMP EnumViews(IEnumTfContextViews**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetStatus(TF_STATUS* out) override { *out = {}; out->dwDynamicFlags = flags; return statusResult; }
+    STDMETHODIMP GetProperty(REFGUID, ITfProperty**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetAppProperty(REFGUID, ITfReadOnlyProperty**) override { return E_NOTIMPL; }
+    STDMETHODIMP TrackProperties(const GUID**, ULONG, const GUID**, ULONG, ITfReadOnlyProperty**) override { return E_NOTIMPL; }
+    STDMETHODIMP EnumProperties(IEnumTfProperties**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetDocumentMgr(ITfDocumentMgr**) override { return E_NOTIMPL; }
+    STDMETHODIMP CreateRangeBackup(TfEditCookie, ITfRange*, ITfRangeBackup**) override { return E_NOTIMPL; }
+};
+
+struct FkeyConversionTest
+{
+static const std::vector<std::pair<std::wstring, std::wstring>>& MisconversionCases()
+{
+    static const std::vector<std::pair<std::wstring, std::wstring>> cases = {
+        {L"oiteokimasu", L"置いておきます"}, {L"tabeteoku", L"食べておく"},
+        {L"yondeoita", L"読んでおいた"}, {L"oitehosii", L"置いてほしい"},
+        {L"tabetehosikatta", L"食べてほしかった"}, {L"yondehosikunai", L"読んでほしくない"},
+        {L"kaiteoitehosii", L"書いておいてほしい"}, {L"iwayuru", L"いわゆる"},
+        {L"honwooku", L"本を置く"}, {L"hosii", L"欲しい"}, {L"hongahosii", L"本が欲しい"},
+        {L"maniawane-zow", L"間に合わねーぞw"},
+        {L"maniawane-zoww", L"間に合わねーぞww"},
+        {L"tesutok", L"テストk"},
+        {L"haittenakatta", L"入ってなかった"}, {L"haitteiru", L"入っている"},
+        {L"haittenai", L"入ってない"}, {L"tabeteiru", L"食べている"},
+        {L"tabeteita", L"食べていた"}, {L"asondeiru", L"遊んでいる"},
+        {L"3tuno", L"3つの"}, {L"12tuno", L"12つの"},
+        {L"nikiitemita", L"に聞いてみた"}, {L"kiitemiru", L"聞いてみる"},
+        {L"tabetemitai", L"食べてみたい"}, {L"asondemiru", L"遊んでみる"},
+        {L"mitemiru", L"見てみる"},
+        {L"dakazu", L"抱かず"}, {L"tamerareruka", L"溜められるか"},
+        {L"toiteimasu", L"解いています"}, {L"nenasai", L"寝なさい"},
+        {L"okichau", L"起きちゃう"}, {L"desukutoppuapurike-syon", L"デスクトップアプリケーション"},
+        {L"sekyuatekunoroji-zu", L"セキュアテクノロジーズ"}, {L"ninetemo", L"に寝ても"},
+        {L"sonotemae", L"その手前"}, {L"annnani", L"あんなに"},
+        {L"sitatabini", L"した度に"}, {L"sono", L"その"},
+        {L"annna", L"あんな"}, {L"mata", L"また"}
+    };
+    return cases;
+}
+
+struct ContextCase { std::wstring prefix, romaji, expected; };
+static const std::vector<ContextCase>& ContextCases()
+{
+    static const std::vector<ContextCase> cases = {
+        {L"第３部試験までに", L"maniawane-zow", L"間に合わねーぞw"},
+        {L"設計と実装を", L"susumeyou", L"進めよう"},
+        {L"友人にこの本を", L"susumeyou", L"勧めよう"},
+        {L"損切りの概念が他にも", L"naika", L"ないか"},
+        {L"風邪の診察は", L"naika", L"内科"},
+        {L"取引所は", L"koinn", L"コイン"},
+        {L"銀行の", L"kouza", L"口座"},
+        {L"大学の公開", L"kouza", L"講座"},
+        {L"コスプレイベントの", L"ragukosu", L"ラグコス"},
+        {L"くて、ボラリティが高くて、低スプレッド、高約定力のある取引環境調子はどう？最初の内はどたばたしたから、一回", L"pe-pa-kouza", L"ペーパー口座"},
+        {L"しました。このような「」損切り概念が他にもないかトレードにおける重要洗い出したいです世界平和〜本間昂見抜きの本間昂本間", L"takasi", L"昂"}
+    };
+    return cases;
+}
+
+static int Preview()
+{
+    // The installed IME can load Release dependencies into this Debug host.
+    ImmDisableIME(static_cast<DWORD>(-1));
+    struct PreviewState
+    {
+        CTextService* service;
+        CCandidateWindow* candidates;
+        InputContext input;
+        HWND editor;
+        size_t caseIndex = 0;
+        size_t contextIndex = 0;
+        std::wstring contextExpected;
+        std::wstring continuationPrefix;
+        static LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+        {
+            auto* state = reinterpret_cast<PreviewState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            if (message == WM_COMMAND && state)
+            {
+                if (LOWORD(wParam) == 1001)
+                {
+                    auto* service = state->service;
+                    service->m_docContext = L"日本語の変換精度を改善するため、入力の文脈と履歴を使って精度向上について検討しています。変換〔入力位置〕";
+                    service->m_docVocab = {{L"せいどこうじょう", L"精度向上"}, {L"せいどかいぜん", L"精度改善"}, {L"せいどひょうか", L"精度評価"}};
+                    service->m_romajiBuffer = L"sei";
+                    service->m_compositionConverted = false;
+                    service->UpdatePrediction(&state->input);
+                    RECT rect{}; GetWindowRect(window, &rect);
+                    state->candidates->ShowAt({rect.left + 32, rect.top + 180});
+                    SetWindowTextW(state->editor, L"せい");
+                }
+                if (LOWORD(wParam) == 1002)
+                {
+                    state->service->NavigatePrediction(1, nullptr);
+                    SetWindowTextW(state->editor, state->candidates->GetSelected().c_str());
+                }
+                if (LOWORD(wParam) == 1003)
+                {
+                    state->service->m_predictionActive = false;
+                    state->service->m_lastReading = L"じれい";
+                    state->candidates->SetCandidates({L"事例", L"辞令"});
+                    auto* result = new PendingDebertaReorderRequest(state->service, nullptr,
+                        L"じれい", L"他にも出題", L"\n", {L"事例", L"辞令"}, 2, state->service->m_debertaSeq);
+                    result->permutedPrefix = {L"辞令", L"事例"};
+                    state->service->HandleDebertaReorderDone(result);
+                    SetWindowTextW(state->editor, state->candidates->GetSelected().c_str());
+                }
+                if (LOWORD(wParam) == 1004)
+                {
+                    auto* service = state->service;
+                    service->LeaveBunsetsuMode();
+                    service->m_romajiBuffer = L"todokimashita";
+                    service->m_compositionConverted = false;
+                    service->m_lastCommittedText.clear();
+                    service->TryConvertAsync(&state->input);
+                    const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : state->candidates->GetSelected();
+                    SetWindowTextW(state->editor, shown.c_str());
+                    RECT rect{}; GetWindowRect(window, &rect);
+                    state->candidates->ShowAt({rect.left + 32, rect.top + 230});
+                    std::wstring title = L"GenerativeIME · 届きました確認 · 先頭確定=" + std::to_wstring(service->m_lastCommittedText.size());
+                    SetWindowTextW(window, title.c_str());
+                }
+                if (LOWORD(wParam) == 1005)
+                {
+                    const auto& cases = MisconversionCases();
+                    const auto& [romaji, expected] = cases[state->caseIndex % cases.size()];
+                    auto* service = state->service;
+                    service->LeaveBunsetsuMode();
+                    service->m_romajiBuffer = romaji;
+                    service->m_compositionConverted = false;
+                    service->m_lastCommittedText.clear();
+                    service->TryConvertAsync(&state->input);
+                    const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : state->candidates->GetSelected();
+                    SetWindowTextW(state->editor, shown.c_str());
+                    std::wstring title = L"GenerativeIME · 誤変換確認 " + std::to_wstring(++state->caseIndex) +
+                        L" · " + (shown == expected && service->m_lastCommittedText.empty() ? L"PASS" : L"FAIL");
+                    SetWindowTextW(window, title.c_str());
+                    RECT rect{}; GetWindowRect(window, &rect);
+                    state->candidates->ShowAt({rect.left + 32, rect.top + 230});
+                }
+                if (LOWORD(wParam) == 1006 || LOWORD(wParam) == 1007)
+                {
+                    auto* service = state->service;
+                    service->LeaveBunsetsuMode();
+                    service->m_predictionActive = false;
+                    state->continuationPrefix = LOWORD(wParam) == 1006 ? L"設計と実装を" : L"友人にこの本を";
+                    service->m_docContext = state->continuationPrefix + L"〔入力位置〕";
+                    service->m_romajiBuffer = L"susumeyou";
+                    service->m_compositionConverted = false;
+                    service->TryConvertAsync(&state->input);
+                    RECT rect{}; GetWindowRect(window, &rect);
+                    state->candidates->ShowAt({rect.left + 32, rect.top + 280});
+                    SetTimer(window, 20, 50, nullptr);
+                }
+                if (LOWORD(wParam) == 1008)
+                {
+                    const auto& c = ContextCases()[state->contextIndex++ % ContextCases().size()];
+                    auto* service = state->service;
+                    service->LeaveBunsetsuMode();
+                    service->m_predictionActive = false;
+                    state->continuationPrefix = c.prefix;
+                    state->contextExpected = c.expected;
+                    service->TrackPredictionContext(&state->input);
+                    service->m_docContext = c.prefix + L"〔入力位置〕";
+                    service->m_romajiBuffer = c.romaji;
+                    service->m_compositionConverted = false;
+                    service->TryConvertAsync(&state->input);
+                    RECT rect{}; GetWindowRect(window, &rect);
+                    state->candidates->ShowAt({rect.left + 32, rect.top + 280});
+                    SetTimer(window, 20, 50, nullptr);
+                }
+                return 0;
+            }
+            if (message == WM_TIMER && wParam == 20 && state)
+            {
+                const auto shown = state->service->InBunsetsuMode() ? bunsetsu::JoinSelected(state->service->m_bunsetsuList) : state->candidates->GetSelected();
+                SetWindowTextW(state->editor, (state->continuationPrefix + shown).c_str());
+                if (!state->contextExpected.empty())
+                {
+                    const auto title = L"GenerativeIME · 文脈確認 " + std::to_wstring(state->contextIndex) +
+                        L" · " + (shown == state->contextExpected ? L"PASS" : L"WAIT");
+                    SetWindowTextW(window, title.c_str());
+                }
+                return 0;
+            }
+            if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
+            return DefWindowProcW(window, message, wParam, lParam);
+        }
+    };
+    CCandidateWindow candidates;
+    candidates.Create();
+    auto* service = new CTextService();
+    service->m_pCandWnd = &candidates;
+    service->InitMessageWindow();
+    PreviewState state{service, &candidates};
+    WNDCLASSW wc{}; wc.lpfnWndProc = PreviewState::Proc; wc.lpszClassName = L"GimePredictionPreview";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    RegisterClassW(&wc);
+    HWND window = CreateWindowW(wc.lpszClassName, L"GenerativeIME 文脈予測 動作確認", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        200, 150, 800, 520, nullptr, nullptr, nullptr, nullptr);
+    SetWindowLongPtrW(candidates.GetHwnd(), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(window));
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+    CreateWindowW(L"STATIC", L"候補の表示だけでは本文は変わりません。選択ボタンで明示的に採用します。", WS_CHILD | WS_VISIBLE,
+        24, 20, 740, 24, window, nullptr, nullptr, nullptr);
+    state.editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"せい", WS_CHILD | WS_VISIBLE | ES_READONLY,
+        24, 55, 730, 36, window, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"予測を表示", WS_CHILD | WS_VISIBLE, 24, 105, 180, 34, window, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"選択した予測を入力", WS_CHILD | WS_VISIBLE, 220, 105, 220, 34, window, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"通常変換を確認", WS_CHILD | WS_VISIBLE, 456, 105, 180, 34, window, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"とどきましたを変換", WS_CHILD | WS_VISIBLE, 24, 150, 220, 34, window, reinterpret_cast<HMENU>(1004), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"次の誤変換を確認", WS_CHILD | WS_VISIBLE, 260, 150, 220, 34, window, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"設計と実装を＋すすめよう", WS_CHILD | WS_VISIBLE, 24, 195, 300, 34, window, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"本を＋すすめよう", WS_CHILD | WS_VISIBLE, 340, 195, 250, 34, window, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"次の文脈を確認", WS_CHILD | WS_VISIBLE, 600, 195, 170, 34, window, reinterpret_cast<HMENU>(1008), nullptr, nullptr);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+    service->UninitMessageWindow();
+    service->m_pCandWnd = nullptr;
+    service->Release();
+    candidates.Destroy();
+    return 0;
+}
+
+static int Run()
+{
+    InputContext input;
+    const wchar_t* expected[] = {L"かいぎ", L"カイギ", L"ｶｲｷﾞ", L"ｋａｉｇｉ", L"kaigi"};
+    int total = 0, failed = 0;
+    // EQ: raw input, whole-reading candidate, and multi-clause candidates.
+    // ST: each F6-F10 form followed by Enter or the implicit commit handler.
+    for (int mode = 0; mode < 3; ++mode)
+    for (int key = 0; key < 5; ++key)
+    for (bool implicit : {false, true})
+    {
+        Composition composition;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->m_pComposition = &composition;
+        service->m_pCandWnd = &candidates;
+        service->m_romajiBuffer = L"kaigi";
+        service->m_lastReading = L"かいぎ";
+        candidates.SetCandidates({L"会議", L"懐疑"});
+        service->m_compositionConverted = mode != 0;
+        if (mode == 2)
+        {
+            service->m_bunsetsuList = {{L"かい", {L"会", L"貝"}, 1}, {L"ぎ", {L"議"}, 0}};
+            service->m_focusedBunsetsu = 1;
+        }
+        BOOL eaten = FALSE;
+        auto* wholeReply = new PendingDebertaReorderRequest(service, nullptr,
+            L"かいぎ", L"", L"", {L"会議", L"懐疑"}, 2, service->m_debertaSeq);
+        wholeReply->permutedPrefix = {L"懐疑", L"会議"};
+        auto* clauseReply = new PendingBunsetsuDebertaReorderRequest(service, nullptr, service->m_bunsetsuDebertaSeq);
+        clauseReply->readings = {L"かい", L"ぎ"};
+        clauseReply->permutedCands = {{L"貝", L"会"}, {L"議"}};
+        service->OnKeyDown(&input, VK_F6 + key, 0, &eaten);
+        bool ok = eaten && !service->InBunsetsuMode();
+        ok = ok && service->m_fkeyConvertedText == expected[key];
+        // ER: results queued before the F-key must not restore old candidates.
+        service->HandleDebertaReorderDone(wholeReply);
+        service->HandleBunsetsuDebertaReorderDone(clauseReply);
+        ok = ok && !service->InBunsetsuMode() && service->m_fkeyConvertedText == expected[key];
+        if (implicit) ok = service->CommitConvertedIfAny(nullptr) && ok;
+        else service->OnKeyDown(&input, VK_RETURN, 0, &eaten);
+        ok = ok && service->m_lastCommittedText == expected[key];
+        ok = ok && service->m_romajiBuffer.empty() && !service->m_compositionConverted;
+        ++total;
+        if (!ok) ++failed;
+        std::printf("%s mode=%d F%d commit=%s\n", ok ? "PASS" : "FAIL", mode, key + 6, implicit ? "implicit" : "Enter");
+        service->m_pComposition = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+    // REG-1: exercise both real worker entry points, without an installed IME.
+    for (bool multi : {false, true})
+    {
+        HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        auto* service = new CTextService();
+        service->m_hwndMsg = receiver;
+        if (multi)
+        {
+            service->m_bunsetsuList = {{L"へんかん", {L"変換"}, 0}, {L"せいど", {L"制度", L"精度", L"西土"}, 0}};
+            service->StartBunsetsuDebertaReorderAsync(nullptr);
+        }
+        else service->StartDebertaReorderAsync(nullptr, L"せいど", {L"制度", L"精度", L"西土", L"せいど"}, 3, L"変換", L"を改善したい。");
+        MSG reply{};
+        const UINT kind = multi ? WM_BUNSETSU_DEBERTA_REORDER_DONE : WM_DEBERTA_REORDER_DONE;
+        const auto deadline = GetTickCount64() + 5000;
+        bool received = false;
+        while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, receiver, kind, kind, PM_REMOVE))) Sleep(1);
+        bool ok = receiver && received;
+        if (received && multi)
+        {
+            auto* req = reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(reply.lParam);
+            ok = req->permutedCands.size() == 2
+                && req->permutedCands[1] == std::vector<std::wstring>({L"精度", L"制度", L"西土"})
+                && req->rankingMethod == L"dictionary_compound_and_deberta";
+            delete req;
+        }
+        else if (received)
+        {
+            auto* req = reinterpret_cast<PendingDebertaReorderRequest*>(reply.lParam);
+            ok = req->permutedPrefix == std::vector<std::wstring>({L"精度", L"制度", L"西土"})
+                && req->displayed.back() == L"せいど" && req->reorderableCount == 3
+                && req->rankingMethod == L"dictionary_compound";
+            delete req;
+        }
+        ++total; failed += !ok;
+        std::printf("%s compound worker %s\n", ok ? "PASS" : "FAIL", multi ? "multi-clause" : "whole-reading");
+        service->m_hwndMsg = nullptr;
+        service->Release();
+        if (receiver) DestroyWindow(receiver);
+    }
+    // Loanword spelling preference through real initial and worker paths.
+    for (bool multi : {false, true})
+    {
+        HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        auto* service = new CTextService();
+        service->m_hwndMsg = receiver;
+        const std::vector<std::wstring> words = {L"Computer", L"computer", L"コンピューター"};
+        if (multi)
+        {
+            service->EnterBunsetsuMode({{L"こんぴゅーたー", words, 0}, {L"を", {L"を"}, 0}}, nullptr);
+            ++total;
+            const bool initialOk = service->m_bunsetsuList[0].candidates.front() == L"コンピューター";
+            failed += !initialOk;
+            std::printf("%s initial loanword clause without learning\n", initialOk ? "PASS" : "FAIL");
+        }
+        else service->StartDebertaReorderAsync(nullptr, L"こんぴゅーたー", words, words.size(), L"", L"");
+        MSG reply{};
+        const UINT kind = multi ? WM_BUNSETSU_DEBERTA_REORDER_DONE : WM_DEBERTA_REORDER_DONE;
+        const auto deadline = GetTickCount64() + 5000;
+        bool received = false;
+        while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, receiver, kind, kind, PM_REMOVE))) Sleep(1);
+        bool ok = receiver && received;
+        if (received && multi)
+        {
+            auto* req = reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(reply.lParam);
+            const auto& result = req->permutedCands[0].empty() ? req->snapshotCands[0] : req->permutedCands[0];
+            ok = result.front() == L"コンピューター" && result.size() == words.size();
+            delete req;
+        }
+        else if (received)
+        {
+            auto* req = reinterpret_cast<PendingDebertaReorderRequest*>(reply.lParam);
+            ok = !req->permutedPrefix.empty() && req->permutedPrefix.front() == L"コンピューター" && req->permutedPrefix.size() == words.size();
+            delete req;
+        }
+        ++total; failed += !ok;
+        std::printf("%s loanword worker %s\n", ok ? "PASS" : "FAIL", multi ? "multi-clause" : "whole-reading");
+        service->m_hwndMsg = nullptr;
+        service->Release();
+        if (receiver) DestroyWindow(receiver);
+    }
+    struct LoggedCase {
+        const wchar_t* reading;
+        const wchar_t* prev;
+        const wchar_t* next;
+        std::vector<std::wstring> words;
+    };
+    const LoggedCase logged[] = {
+        {L"ようそ", L"あと一画面に", L"\n", {L"要素", L"沃素", L"ヨウ素", L"I", L"Iodine"}},
+        {L"つぎの", L"証拠", L"たいおうへ\n", {L"次の", L"つぎの"}}
+    };
+    for (const auto& c : logged)
+    {
+        for (bool multi : {false, true})
+        {
+            HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+            auto* service = new CTextService();
+            service->m_hwndMsg = receiver;
+            service->m_docContext = std::wstring(c.prev) + L"〔入力位置〕";
+            if (multi)
+                service->EnterBunsetsuMode({{c.reading, c.words, 0}, {L"の", {c.next}, 0}}, nullptr);
+            else
+                service->StartDebertaReorderAsync(nullptr, c.reading, c.words, c.words.size(), c.prev, c.next);
+            MSG reply{};
+            const UINT kind = multi ? WM_BUNSETSU_DEBERTA_REORDER_DONE : WM_DEBERTA_REORDER_DONE;
+            const auto deadline = GetTickCount64() + 5000;
+            bool received = false;
+            while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, receiver, kind, kind, PM_REMOVE))) Sleep(1);
+            bool ok = receiver && received;
+            if (received && multi)
+            {
+                auto* req = reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(reply.lParam);
+                const auto& result = req->permutedCands[0].empty() ? req->snapshotCands[0] : req->permutedCands[0];
+                ok = result == c.words;
+                delete req;
+            }
+            else if (received)
+            {
+                auto* req = reinterpret_cast<PendingDebertaReorderRequest*>(reply.lParam);
+                const auto& result = req->permutedPrefix.empty() ? req->displayed : req->permutedPrefix;
+                ok = result == c.words;
+                delete req;
+            }
+            ++total; failed += !ok;
+            std::printf("%s logged lexical head worker %s\n", ok ? "PASS" : "FAIL", multi ? "multi-clause" : "whole-reading");
+            service->m_hwndMsg = nullptr;
+            service->Release();
+            if (receiver) DestroyWindow(receiver);
+        }
+    }
+    for (const std::wstring sequence : {L"ka", L"sha", L"no"})
+    {
+        Composition composition;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->SetComposition(&composition);
+        service->m_pCandWnd = &candidates;
+        service->m_romajiBuffer = L"kaigi";
+        service->m_lastReading = L"かいぎ";
+        service->m_compositionConverted = TRUE;
+        candidates.SetCandidates({L"会議"});
+        BOOL eaten = FALSE;
+        bool ok = true;
+        for (size_t i = 0; i < sequence.size(); ++i)
+        {
+            service->OnKeyDown(&input, static_cast<WPARAM>(sequence[i] - L'a' + L'A'), 0, &eaten);
+            if (i == 0) service->SetComposition(nullptr);
+            ok = ok && eaten && service->m_romajiBuffer == sequence.substr(0, i + 1)
+                && service->m_deferredRomajiStart == (i + 1 < sequence.size());
+        }
+        ok = ok && service->m_lastCommittedText == L"会議" && !service->GetComposition()
+            && !romaji::Convert(service->m_romajiBuffer).hira.empty();
+        ++total; failed += !ok;
+        std::printf("%s implicit commit waits for kana, consonants=%zu\n", ok ? "PASS" : "FAIL", sequence.size() - 1);
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+    for (WPARAM key : {VK_ESCAPE, VK_LEFT, VK_BACK})
+    {
+        auto* service = new CTextService();
+        service->m_deferredRomajiStart = true;
+        service->m_romajiBuffer = L"k";
+        BOOL eaten = FALSE;
+        service->OnTestKeyDown(&input, key, 0, &eaten);
+        const bool ok = !service->m_deferredRomajiStart && service->m_romajiBuffer.empty();
+        ++total; failed += !ok;
+        std::printf("%s navigation cancels deferred consonant key=%llu\n", ok ? "PASS" : "FAIL", static_cast<unsigned long long>(key));
+        service->Release();
+    }
+    for (bool currentStarted : {false, true})
+    for (bool multi : {false, true})
+    {
+        Composition oldComposition, currentComposition;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->SetComposition(&oldComposition);
+        service->m_pCandWnd = &candidates;
+        service->m_romajiBuffer = L"kaigi";
+        service->m_lastReading = L"かいぎ";
+        service->m_compositionConverted = TRUE;
+        candidates.SetCandidates({L"会議"});
+        if (multi) service->m_bunsetsuList = {{L"かい", {L"会"}, 0}, {L"ぎ", {L"議"}, 0}};
+        BOOL eaten = FALSE;
+        service->OnKeyDown(&input, 'K', 0, &eaten);
+        bool ok = eaten && service->m_lastCommittedText == L"会議" && service->m_romajiBuffer == L"k";
+        service->SetComposition(currentStarted ? &currentComposition : nullptr);
+        service->OnCompositionTerminated(0, &oldComposition);
+        ok = ok && service->m_romajiBuffer == L"k"
+            && service->GetComposition() == (currentStarted ? &currentComposition : nullptr);
+        service->OnKeyDown(&input, 'A', 0, &eaten);
+        ok = ok && eaten && service->m_romajiBuffer == L"ka"
+            && DisplayForMode(service->m_romajiBuffer, ImeMode::Hiragana) == L"か";
+        ++total; failed += !ok;
+        std::printf("%s implicit consonant/vowel after stale termination current=%d clauses=%d\n", ok ? "PASS" : "FAIL", currentStarted, multi);
+        service->SetComposition(nullptr);
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+    {
+        Composition current;
+        auto* service = new CTextService();
+        service->SetComposition(&current);
+        service->m_romajiBuffer = L"ka";
+        service->m_lastReading = L"か";
+        service->m_compositionConverted = TRUE;
+        service->OnCompositionTerminated(0, &current);
+        const bool ok = !service->GetComposition() && service->m_romajiBuffer.empty()
+            && service->m_lastReading.empty() && !service->m_compositionConverted;
+        ++total; failed += !ok;
+        std::printf("%s active composition termination clears state\n", ok ? "PASS" : "FAIL");
+        service->Release();
+    }
+    for (EditAction action : {EditAction::EndCommit, EditAction::EndCancel})
+    {
+        Composition old;
+        auto* service = new CTextService();
+        old.terminationSink = service;
+        service->SetComposition(&old);
+        service->m_romajiBuffer = L"k";
+        auto* session = new CEditSession(service, nullptr, action, L"会議");
+        const HRESULT hr = session->DoEditSession(0);
+        session->Release();
+        BOOL eaten = FALSE;
+        service->OnKeyDown(&input, 'A', 0, &eaten);
+        const bool ok = SUCCEEDED(hr) && old.endCount == 1 && !service->GetComposition()
+            && eaten && service->m_romajiBuffer == L"ka";
+        ++total; failed += !ok;
+        std::printf("%s reentrant self-ended composition action=%d\n", ok ? "PASS" : "FAIL", static_cast<int>(action));
+        service->Release();
+    }
+    for (const std::wstring raw : {L"k", L"sh", L"n"})
+    {
+        RecoveryRange range;
+        range.text = raw;
+        Composition current;
+        current.range = &range;
+        auto* service = new CTextService();
+        service->SetComposition(&current);
+        service->m_romajiBuffer = raw;
+        service->OnCompositionTerminated(0, &current);
+        const bool ok = !service->GetComposition() && service->m_romajiBuffer == raw
+            && service->m_pendingRomajiRange == &range && service->m_pendingRomajiText == raw
+            && range.text == raw && range.writes == 0;
+        ++total; failed += !ok;
+        std::printf("%s host abort defers raw range write chars=%zu\n", ok ? "PASS" : "FAIL", raw.size());
+        service->Release();
+    }
+    for (const WPARAM key : {VK_RETURN, VK_ESCAPE, VK_BACK, VK_LEFT})
+    {
+        RecoveryRange range;
+        Composition current;
+        current.range = &range;
+        auto* service = new CTextService();
+        service->SetComposition(&current);
+        service->m_romajiBuffer = L"k";
+        service->OnCompositionTerminated(0, &current);
+        BOOL eaten = TRUE;
+        service->OnTestKeyDown(&input, key, 0, &eaten);
+        const bool ok = !service->m_pendingRomajiRange && service->m_romajiBuffer.empty()
+            && range.text == L"k" && range.writes == 0;
+        ++total; failed += !ok;
+        std::printf("%s host editing abandons pending recovery key=%llu\n", ok ? "PASS" : "FAIL", static_cast<unsigned long long>(key));
+        service->Release();
+    }
+    for (int state = 0; state < 6; ++state)
+    for (WPARAM key : std::initializer_list<WPARAM>{'J', 'K', 'L', '0', VK_LEFT, VK_RIGHT, VK_SPACE})
+    {
+        InputContext blocked;
+        blocked.disabled.flag = state == 1 || state == 3;
+        blocked.empty.flag = state == 2 || state == 3;
+        blocked.flags = state == 4 ? TS_SD_READONLY : 0;
+        blocked.statusResult = state == 5 ? E_FAIL : S_OK;
+        ITfContext* context = state == 0 ? nullptr : &blocked;
+        auto* service = new CTextService();
+        service->m_romajiBuffer = L"k";
+        service->m_deferredRomajiStart = true;
+        BOOL eaten = TRUE;
+        service->OnTestKeyDown(context, key, 0, &eaten);
+        bool ok = !eaten && service->m_romajiBuffer.empty() && !service->m_deferredRomajiStart;
+        eaten = TRUE;
+        service->OnKeyDown(context, key, 0, &eaten);
+        ok = ok && !eaten && service->m_romajiBuffer.empty() && blocked.edits == 0;
+        eaten = TRUE;
+        service->OnTestKeyUp(context, key, 0, &eaten);
+        ok = ok && !eaten;
+        eaten = TRUE;
+        service->OnKeyUp(context, key, 0, &eaten);
+        ok = ok && !eaten;
+        ++total; failed += !ok;
+        std::printf("%s noneditable shortcuts and no buffered text state=%d key=%llu\n",
+                    ok ? "PASS" : "FAIL", state, static_cast<unsigned long long>(key));
+        service->Release();
+    }
+    for (bool unset : {false, true})
+    {
+        InputContext video, search;
+        video.disabled.flag = 1;
+        search.disabled.type = search.empty.type = unset ? VT_EMPTY : VT_I4;
+        auto* service = new CTextService();
+        BOOL eaten = TRUE;
+        bool ok = true;
+        for (WPARAM key : {'J', 'K', 'L'})
+        {
+            service->OnKeyDown(&video, key, 0, &eaten);
+            ok = ok && !eaten && service->m_romajiBuffer.empty();
+        }
+        service->OnTestKeyDown(&search, 'A', 0, &eaten);
+        ok = ok && eaten;
+        service->OnKeyDown(&search, 'A', 0, &eaten);
+        ok = ok && eaten && service->m_romajiBuffer == L"a" && search.edits > 0;
+        ++total; failed += !ok;
+        std::printf("%s video to search starts only newly typed input unset=%d\n", ok ? "PASS" : "FAIL", unset);
+        service->Release();
+    }
+    {
+        auto* service = new CTextService();
+        service->m_romajiBuffer = L"k";
+        service->m_deferredRomajiStart = true;
+        service->OnSetFocus(FALSE);
+        const bool ok = service->m_romajiBuffer.empty() && !service->m_deferredRomajiStart;
+        ++total; failed += !ok;
+        std::printf("%s keyboard focus loss discards unattached consonant\n", ok ? "PASS" : "FAIL");
+        service->Release();
+    }
+    {
+        CCandidateWindow candidates;
+        candidates.Create();
+        candidates.SetCandidates({L"事例", L"辞令"});
+        candidates.ShowAt({20, 20});
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_lastReading = L"じれい";
+        auto* result = new PendingDebertaReorderRequest(service, nullptr,
+            L"じれい", L"他にも出題", L"\n", {L"事例", L"辞令"}, 2, service->m_debertaSeq);
+        result->permutedPrefix = {L"辞令", L"事例"};
+        service->HandleDebertaReorderDone(result);
+        bool ok = candidates.GetSelected() == L"事例";
+        service->m_bunsetsuList = {{L"しゅつだい", {L"出題"}, 0}, {L"じれい", {L"事例", L"辞令"}, 0}};
+        auto* clauses = new PendingBunsetsuDebertaReorderRequest(service, nullptr, service->m_bunsetsuDebertaSeq);
+        clauses->readings = {L"しゅつだい", L"じれい"};
+        clauses->permutedCands = {{}, {L"辞令", L"事例"}};
+        service->HandleBunsetsuDebertaReorderDone(clauses);
+        ok = ok && service->m_bunsetsuList[1].Selected() == L"事例";
+        ++total; failed += !ok;
+        std::printf("%s model results never overwrite ordinary whole or clause conversion\n", ok ? "PASS" : "FAIL");
+        service->m_pCandWnd = nullptr;
+        service->Release();
+        candidates.Destroy();
+    }
+    for (int state = 0; state < 4; ++state)
+    {
+        CCandidateWindow candidates;
+        candidates.Create();
+        candidates.SetCandidates({L"制度", L"精度"});
+        candidates.SetPredictionLabel(false);
+        candidates.ShowAt({20, 20});
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_predictionActive = true;
+        service->m_romajiBuffer = L"se";
+        service->m_predictionWords = {L"制度", L"精度"};
+        service->m_predictionReadings = {L"せいど", L"せいどこうじょう"};
+        auto* result = new PendingContextPrediction{service->m_predictionSeq, L"se",
+            service->m_predictionWords, service->m_predictionReadings, L"変換", L"", {1, 0}};
+        if (state == 1) ++service->m_predictionSeq;
+        if (state == 2) service->m_compositionConverted = true;
+        if (state == 3) service->m_romajiBuffer = L"sei";
+        const int edits = input.edits;
+        service->HandleContextPrediction(result);
+        const bool ok = candidates.GetSelected() == (state == 0 ? L"精度" : L"制度") &&
+            service->m_predictionReadings.front() == (state == 0 ? L"せいどこうじょう" : L"せいど") &&
+            service->m_romajiBuffer == (state == 3 ? L"sei" : L"se") &&
+            service->m_lastReading.empty() && input.edits == edits;
+        ++total; failed += !ok;
+        std::printf("%s prediction is suggestion only and ignores stale or adopted results state=%d\n", ok ? "PASS" : "FAIL", state);
+        if (state == 0)
+        {
+            service->NavigatePrediction(1, nullptr);
+            const bool selected = service->m_lastReading == L"せいどこうじょう";
+            ++total; failed += !selected;
+            std::printf("%s explicit prediction adoption uses matching full reading\n", selected ? "PASS" : "FAIL");
+        }
+        service->m_pCandWnd = nullptr;
+        service->Release();
+        candidates.Destroy();
+    }
+    {
+        InputContext first, second;
+        auto* service = new CTextService();
+        service->TrackPredictionContext(&first);
+        service->m_docContext = L"前の入力欄〔入力位置〕";
+        service->m_docVocab[L"しりょう"] = L"資料";
+        const auto seq = service->m_predictionSeq;
+        service->TrackPredictionContext(&second);
+        const bool ok = service->m_docContext.empty() &&
+            service->m_docVocab.empty() && service->m_predictionSeq != seq;
+        ++total; failed += !ok;
+        std::printf("%s changing input field clears prediction context without changing shared learning\n", ok ? "PASS" : "FAIL");
+        service->Release();
+    }
+    {
+        CCandidateWindow candidates;
+        candidates.Create(); candidates.SetCandidates({L"死霊", L"資料"}); candidates.ShowAt({20, 20});
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->InitMessageWindow();
+        service->m_predictionActive = true;
+        service->m_romajiBuffer = service->m_predictionBuffer = L"si";
+        service->m_predictionWords = {L"死霊", L"資料"};
+        service->m_predictionContextCount = 2;
+        service->m_predictionReadings = {L"しりょう", L"しりょうしゅう"};
+        service->m_docContext = std::wstring(45, L'あ') + L"。会議で配る〔入力位置〕を印刷する。";
+        service->m_docVocab = {{L"かいぎ", L"会議"}, {L"しりょう", L"資料"}, {L"いんさつ", L"印刷"}};
+        const auto old = service->m_predictionMailbox;
+        service->StartContextPrediction();
+        service->StartContextPrediction();
+        service->UninitMessageWindow();
+        service->InitMessageWindow();
+        bool ok = service->m_predictionMailbox != old;
+        service->StartContextPrediction();
+        MSG reply{};
+        const auto deadline = GetTickCount64() + 5000;
+        bool received = false;
+        while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, service->m_hwndMsg,
+            WM_CONTEXT_PREDICTION_DONE, WM_CONTEXT_PREDICTION_DONE, PM_REMOVE))) Sleep(1);
+        ok = ok && received;
+        if (received)
+        {
+            auto* result = reinterpret_cast<PendingContextPrediction*>(reply.lParam);
+            ok = ok && result->order.size() == 2;
+            service->HandleContextPrediction(result);
+        }
+        ok = ok && !service->m_compositionConverted && service->m_romajiBuffer == L"si" && candidates.GetSelected() == L"資料";
+        ++total; failed += !ok;
+        std::printf("%s real prediction worker survives receiver replacement and never adopts automatically\n", ok ? "PASS" : "FAIL");
+        service->UninitMessageWindow();
+        service->m_pCandWnd = nullptr; service->Release(); candidates.Destroy();
+    }
+    for (int state = 0; state < 10; ++state)
+    {
+        CCandidateWindow candidates;
+        candidates.Create(); candidates.SetCandidates({L"勧めよう", L"進めよう"}); candidates.ShowAt({20, 20});
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_compositionConverted = true;
+        service->m_docContext = L"設計と実装を〔入力位置〕";
+        service->m_romajiBuffer = L"susumeyou";
+        service->m_lastReading = L"すすめよう";
+        auto* result = new PendingContinuationRanking;
+        result->seq = service->m_continuationSeq;
+        result->started = GetTickCount64();
+        result->document = service->m_docContext;
+        result->buffer = service->m_romajiBuffer;
+        result->reading = service->m_lastReading;
+        result->snapshot = {{L"勧めよう", L"進めよう"}};
+        result->result = {{L"進めよう", L"勧めよう"}};
+        if (state == 1) ++service->m_continuationSeq;
+        if (state == 2) service->m_romajiBuffer += L"a";
+        if (state == 3) service->m_docContext = L"別の欄〔入力位置〕";
+        if (state == 4) service->m_lastReading = L"すすめる";
+        if (state == 5) service->m_predictionActive = true;
+        if (state == 6) candidates.SelectIndex(1);
+        if (state == 7) result->started -= continuationranking::kMaximumAgeMs + 1;
+        if (state == 8) candidates.SetCandidates({L"勧めよう", L"薦めよう"});
+        if (state == 9) service->m_compositionConverted = false;
+        const auto before = candidates.GetCandidates();
+        service->HandleContinuationRanking(result);
+        if (state == 0)
+        {
+            auto* late = new PendingDebertaReorderRequest(service, nullptr, L"すすめよう", L"設計と実装を", L"",
+                {L"勧めよう", L"進めよう"}, 2, service->m_debertaSeq);
+            late->rankingMethod = L"dictionary_spelling";
+            late->permutedPrefix = late->displayed;
+            service->HandleDebertaReorderDone(late);
+        }
+        const bool ok = state == 0 ? candidates.GetSelected() == L"進めよう" : candidates.GetCandidates() == before;
+        ++total; failed += !ok;
+        std::printf("%s continuation result respects conversion snapshot and user action state=%d\n", ok ? "PASS" : "FAIL", state);
+        service->m_pCandWnd = nullptr; service->Release(); candidates.Destroy();
+    }
+    for (int state = 0; state < 4; ++state)
+    {
+        CCandidateWindow candidates;
+        candidates.Create(); candidates.SetCandidates({L"勧めよう", L"進めよう"}); candidates.ShowAt({20, 20});
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_compositionConverted = true;
+        service->m_docContext = L"直前の文章〔入力位置〕";
+        service->m_lastReading = L"すすめよう";
+        service->m_bunsetsuList = {{L"せっけい", {L"設計"}, 0}, {L"すすめよう", {L"勧めよう", L"進めよう"}, 0}};
+        auto* result = new PendingContinuationRanking;
+        result->seq = service->m_continuationSeq;
+        result->started = GetTickCount64();
+        result->document = service->m_docContext;
+        result->reading = service->m_lastReading;
+        result->bunsetsu = true;
+        result->readings = {L"せっけい", L"すすめよう"};
+        result->snapshot = {{L"設計"}, {L"勧めよう", L"進めよう"}};
+        result->result = {{}, {L"進めよう", L"勧めよう"}};
+        if (state == 1) service->m_bunsetsuList[1].selected = 1;
+        if (state == 2) service->m_bunsetsuList[0].candidates = {L"設計済み"};
+        if (state == 3) result->context = &input;
+        service->HandleContinuationRanking(result);
+        if (state == 0)
+        {
+            auto* late = new PendingBunsetsuDebertaReorderRequest(service, nullptr, service->m_bunsetsuDebertaSeq);
+            late->rankingMethod = L"dictionary_spelling";
+            late->readings = {L"せっけい", L"すすめよう"};
+            late->snapshotCands = {{L"設計"}, {L"勧めよう", L"進めよう"}};
+            late->permutedCands = {{}, {L"勧めよう", L"進めよう"}};
+            service->HandleBunsetsuDebertaReorderDone(late);
+        }
+        const bool ok = service->m_bunsetsuList[1].candidates.front() == (state == 0 ? L"進めよう" : L"勧めよう");
+        ++total; failed += !ok;
+        std::printf("%s continuation clauses reject late dictionary, edited snapshot, selection and context state=%d\n", ok ? "PASS" : "FAIL", state);
+        service->m_pCandWnd = nullptr; service->Release(); candidates.Destroy();
+    }
+    {
+        ContinuationRanker::GetGlobal();
+        CCandidateWindow candidates;
+        candidates.Create(); candidates.SetCandidates({L"勧めよう", L"進めよう", L"薦めよう", L"すすめよう"}); candidates.ShowAt({20, 20});
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->InitMessageWindow();
+        service->m_compositionConverted = true;
+        service->m_docContext = L"設計と実装を〔入力位置〕";
+        service->m_romajiBuffer = L"susumeyou";
+        service->m_lastReading = L"すすめよう";
+        const auto oldMailbox = service->m_continuationMailbox;
+        service->StartContinuationRanking();
+        service->UninitMessageWindow();
+        service->InitMessageWindow();
+        service->StartContinuationRanking();
+        MSG reply{};
+        const auto deadline = GetTickCount64() + 5000;
+        bool received = false;
+        while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, service->m_hwndMsg,
+            WM_CONTINUATION_RANKING_DONE, WM_CONTINUATION_RANKING_DONE, PM_REMOVE))) Sleep(1);
+        if (received) service->HandleContinuationRanking(reinterpret_cast<PendingContinuationRanking*>(reply.lParam));
+        const bool ok = received && service->m_continuationMailbox != oldMailbox &&
+            candidates.GetSelected() == L"進めよう" && candidates.Count() == 4;
+        ++total; failed += !ok;
+        std::printf("%s real local continuation worker prioritizes progress and preserves all spellings\n", ok ? "PASS" : "FAIL");
+        service->UninitMessageWindow(); service->m_pCandWnd = nullptr; service->Release(); candidates.Destroy();
+    }
+    for (const auto& c : ContextCases())
+    {
+        const auto& prefix = c.prefix;
+        InputContext conversionContext;
+        conversionContext.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        candidates.Create();
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->InitMessageWindow();
+        service->TrackPredictionContext(&conversionContext);
+        service->m_docContext = prefix + L"〔入力位置〕";
+        service->m_romajiBuffer = c.romaji;
+        service->TryConvertAsync(&conversionContext);
+        MSG reply{};
+        const auto deadline = GetTickCount64() + 5000;
+        bool received = false;
+        while (GetTickCount64() < deadline && !received)
+        {
+            if (PeekMessageW(&reply, service->m_hwndMsg, 0, 0, PM_REMOVE))
+            {
+                received = reply.message == WM_CONTINUATION_RANKING_DONE;
+                DispatchMessageW(&reply);
+            }
+            else Sleep(1);
+        }
+        const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : candidates.GetSelected();
+        const bool ok = received && range.text == shown && range.writes > 0 &&
+            (shown == c.expected || (prefix == L"友人にこの本を" && shown == L"薦めよう"));
+        ++total; failed += !ok;
+        std::printf("%s actual dictionary and conversion pipeline uses committed context prefix-chars=%zu\n", ok ? "PASS" : "FAIL", prefix.size());
+        if (!ok)
+        {
+            for (wchar_t ch : shown) std::printf(" U+%04X", static_cast<unsigned>(ch));
+            std::puts("");
+            std::printf("  received=%d range-match=%d writes=%d clauses=%zu\n", received, range.text == shown, range.writes, service->m_bunsetsuList.size());
+            for (const auto& part : service->m_bunsetsuList)
+            {
+                std::printf("  reading:"); for (wchar_t ch : part.reading) std::printf(" U+%04X", static_cast<unsigned>(ch));
+                std::printf(" candidates=%zu\n", part.candidates.size());
+            }
+        }
+        service->UninitMessageWindow(); service->m_pComposition = nullptr; service->m_pCandWnd = nullptr; service->Release(); candidates.Destroy();
+    }
+    for (const auto& c : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"todokimashita", L"とどきました"}, {L"todokimasu", L"とどきます"},
+        {L"hatarakimashita", L"はたらきました"}, {L"modorimashita", L"もどりました"},
+        {L"norimashita", L"のりました"}, {L"dekakemashita", L"でかけました"},
+        {L"harosanzerusu", L"はろさんぜるす"}, {L"niaisukuri-mu", L"にあいすくりーむ"}})
+    {
+        CCandidateWindow candidates;
+        Composition composition;
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->InitMessageWindow();
+        service->m_romajiBuffer = c.first;
+        service->TryConvertAsync(&input);
+        const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : candidates.GetSelected();
+        std::wstring preservedReading = service->m_lastReading;
+        if (service->InBunsetsuMode())
+        {
+            preservedReading.clear();
+            for (const auto& part : service->m_bunsetsuList) preservedReading += part.reading;
+        }
+        bool ok = service->m_romajiBuffer == c.first && preservedReading == c.second &&
+            service->m_lastCommittedText.empty() && service->m_recentContext.empty();
+        if (c.second == L"とどきました") ok = ok && shown == L"届きました";
+        ++total; failed += !ok;
+        std::printf("%s conversion never commits a particle-like word prefix reading-chars=%zu\n", ok ? "PASS" : "FAIL", c.second.size());
+        if (!ok)
+        {
+            std::printf("  buffer-preserved=%d reading-preserved=%d committed-prefix=%zu display:",
+                service->m_romajiBuffer == c.first, preservedReading == c.second, service->m_lastCommittedText.size());
+            for (wchar_t ch : shown) std::printf(" U+%04X", static_cast<unsigned>(ch));
+            std::puts("");
+        }
+        BOOL eaten = FALSE;
+        service->OnKeyDown(&input, VK_F6, 0, &eaten);
+        const bool editable = eaten && service->m_fkeyConvertedText == c.second &&
+            service->m_lastCommittedText.empty() && composition.endCount == 0;
+        ++total; failed += !editable;
+        std::printf("%s F6 can still change the entire reading including its first character\n", editable ? "PASS" : "FAIL");
+        service->UninitMessageWindow();
+        service->m_pCandWnd = nullptr; service->m_pComposition = nullptr; service->Release();
+    }
+    for (const auto& [romaji, expected] : MisconversionCases())
+    {
+        CCandidateWindow candidates;
+        Composition composition;
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->InitMessageWindow();
+        service->m_romajiBuffer = romaji;
+        service->TryConvertAsync(&input);
+        const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : candidates.GetSelected();
+        const bool ok = shown == expected && service->m_lastCommittedText.empty() && composition.endCount == 0 && service->m_romajiBuffer == romaji;
+        ++total; failed += !ok;
+        std::printf("%s misconversion actual conversion path reading-romaji-chars=%zu\n", ok ? "PASS" : "FAIL", romaji.size());
+        if (!ok)
+        {
+            for (wchar_t ch : shown) std::printf(" U+%04X", static_cast<unsigned>(ch));
+            std::puts("");
+        }
+        service->UninitMessageWindow();
+        service->m_pCandWnd = nullptr; service->m_pComposition = nullptr; service->Release();
+    }
+    std::printf("Total: %d run, %d failed\n", total, failed);
+    return failed ? 1 : 0;
+}
+};
+
+int main(int argc, char** argv)
+{
+    if (argc > 1 && std::string(argv[1]) == "--prediction-preview") return FkeyConversionTest::Preview();
+    return FkeyConversionTest::Run();
+}

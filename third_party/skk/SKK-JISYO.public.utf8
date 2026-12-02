@@ -1,0 +1,17 @@
+;; -*- mode: fundamental; coding: utf-8 -*-
+;; Independently reviewed supplemental reading/spelling facts, 2026-10-11.
+;; Source: Japan Kanji Aptitude Testing Foundation, 2026 first examination,
+;; grade 1, section (2), items 5, 6, 8, 9, 10.
+;; https://www.kanken.or.jp/kanken/grades/sample/
+;; Only lexical facts are recorded; questions and answer sheets are not reproduced.
+;; Question SHA256: 2839469b4f07ad9b427dc14b95096c0419d4432bf2a064fbf8aa7e74e458b3c3
+;; Answer SHA256: a2a224e6c4642a85762bf2181d701312a1fcd49df280977e7c712ca775ecbef5
+;; Item 8 has the separately printed okurigana ki; no conjugation is inferred.
+;; Supplemental only: existing candidate order and boundary decisions take precedence.
+;; okuri-nasi entries.
+こつそしょう /骨粗鬆/
+とうかいへき /韜晦癖/
+にわたずみ /行潦/
+ばちさば /撥捌/
+ばちさばき /撥捌き/
+ほうさい /報賽/

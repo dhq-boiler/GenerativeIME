@@ -2,6 +2,14 @@
 
 Design and operations notes for the DeBERTa-based candidate reranker that replaced the Ollama generative fallback in Phase 4 (2026-09).
 
+## Learning policy (2026-10-01)
+
+All learning records are shared across applications and processes for the same Windows user. The latest persisted pick for a reading wins; process, window class, and title columns are provenance only. Existing two-column and five-column files remain readable without rewriting user history. Candidate and boundary exclusions, and forgetting a reading, propagate through the same shared store.
+
+Learning queries check file identity, last-write time, and size. Changed files are reloaded under a path-derived named mutex; unchanged files keep their parsed cache. Append and compact/replace use that same mutex to prevent competing new-version writers from losing rows. Queries do not wait for a busy writer: they keep the last good cache and check again on the next query. Updates affect subsequent lookups; an active composition is not replaced remotely.
+
+Sharing a preference does not force that candidate to win every sentence: the existing bounded learning bonus and contextual reranker remain active. Old already-loaded DLLs cannot adopt this protocol; each host must load the new version once. No forced unload is performed. See `e2e/shared-learning-2026-10-01.md` for process-level verification.
+
 ## What it is
 
 - Model: [`ku-nlp/deberta-v2-tiny-japanese`](https://huggingface.co/ku-nlp/deberta-v2-tiny-japanese)
