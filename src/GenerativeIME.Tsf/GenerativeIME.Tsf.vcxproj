@@ -182,6 +182,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClInclude Include="textservice.h" />
     <ClInclude Include="editsession.h" />
     <ClInclude Include="displayattribute.h" />
+    <ClInclude Include="displayattributesettings.h" />
     <ClInclude Include="langbaritem.h" />
     <ClInclude Include="romajitokana.h" />
     <ClInclude Include="debertaranker.h" />

@@ -4,6 +4,8 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace GenerativeIME.DictManager;
@@ -16,12 +18,14 @@ public partial class MainWindow : Window
     private ObservableCollection<DictEntry> _entries = new();
     private string _header = "";
     private bool _loading; // suppress dirty-marking while (re)loading
+    private bool _loadingDisplay;
 
     public MainWindow()
     {
         InitializeComponent();
         PathHint.Text = UserDictStore.DictDir();
         ReloadDicts(true);
+        LoadDisplaySettings();
     }
 
     private void ReloadDicts(bool selectFirst = false, string? selectPathName = null)
@@ -352,5 +356,226 @@ public partial class MainWindow : Window
         }
 
         base.OnClosing(e);
+    }
+
+    // ===== Composition Display Settings =====
+
+    private void LoadDisplaySettings()
+    {
+        ApplyDisplayConfigToUi(DisplayAttributeStore.Load());
+    }
+
+    private void ApplyDisplayConfigToUi(DisplayAttributeConfig cfg)
+    {
+        _loadingDisplay = true;
+        try
+        {
+            FocusUseTextCheck.IsChecked = cfg.Focus.UseTextColor;
+            FocusTextHex.Text = cfg.Focus.TextColorHex;
+            FocusUseBgCheck.IsChecked = cfg.Focus.UseBgColor;
+            FocusBgHex.Text = cfg.Focus.BgColorHex;
+            SelectUnderlineCombo(FocusUnderlineCombo, cfg.Focus.UnderlineStyle);
+            FocusUnderlineBoldCheck.IsChecked = cfg.Focus.UnderlineBold;
+            FocusUseUnderlineColorCheck.IsChecked = cfg.Focus.UseUnderlineColor;
+            FocusUnderlineHex.Text = cfg.Focus.UnderlineColorHex;
+
+            InputUseTextCheck.IsChecked = cfg.Input.UseTextColor;
+            InputTextHex.Text = cfg.Input.TextColorHex;
+            InputUseBgCheck.IsChecked = cfg.Input.UseBgColor;
+            InputBgHex.Text = cfg.Input.BgColorHex;
+            SelectUnderlineCombo(InputUnderlineCombo, cfg.Input.UnderlineStyle);
+            InputUnderlineBoldCheck.IsChecked = cfg.Input.UnderlineBold;
+            InputUseUnderlineColorCheck.IsChecked = cfg.Input.UseUnderlineColor;
+            InputUnderlineHex.Text = cfg.Input.UnderlineColorHex;
+        }
+        finally
+        {
+            _loadingDisplay = false;
+        }
+        RefreshDisplayPreview();
+    }
+
+    private static void SelectUnderlineCombo(ComboBox combo, string tag)
+    {
+        foreach (var item in combo.Items.OfType<ComboBoxItem>())
+        {
+            if (string.Equals(item.Tag as string, tag, StringComparison.OrdinalIgnoreCase))
+            {
+                combo.SelectedItem = item;
+                return;
+            }
+        }
+        combo.SelectedIndex = 0;
+    }
+
+    private static string GetSelectedUnderlineTag(ComboBox combo)
+    {
+        return (combo.SelectedItem as ComboBoxItem)?.Tag as string ?? "none";
+    }
+
+    private DisplayAttributeConfig ReadDisplayConfigFromUi()
+    {
+        return new DisplayAttributeConfig
+        {
+            Focus = new SegmentDisplayStyle
+            {
+                UseTextColor = FocusUseTextCheck.IsChecked == true,
+                TextColorHex = FocusTextHex.Text.Trim(),
+                UseBgColor = FocusUseBgCheck.IsChecked == true,
+                BgColorHex = FocusBgHex.Text.Trim(),
+                UnderlineStyle = GetSelectedUnderlineTag(FocusUnderlineCombo),
+                UnderlineBold = FocusUnderlineBoldCheck.IsChecked == true,
+                UseUnderlineColor = FocusUseUnderlineColorCheck.IsChecked == true,
+                UnderlineColorHex = FocusUnderlineHex.Text.Trim()
+            },
+            Input = new SegmentDisplayStyle
+            {
+                UseTextColor = InputUseTextCheck.IsChecked == true,
+                TextColorHex = InputTextHex.Text.Trim(),
+                UseBgColor = InputUseBgCheck.IsChecked == true,
+                BgColorHex = InputBgHex.Text.Trim(),
+                UnderlineStyle = GetSelectedUnderlineTag(InputUnderlineCombo),
+                UnderlineBold = InputUnderlineBoldCheck.IsChecked == true,
+                UseUnderlineColor = InputUseUnderlineColorCheck.IsChecked == true,
+                UnderlineColorHex = InputUnderlineHex.Text.Trim()
+            }
+        };
+    }
+
+    private void DisplaySettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loadingDisplay) return;
+        RefreshDisplayPreview();
+    }
+
+    private void ColorPreset_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag }) return;
+        var parts = tag.Split(':', 2);
+        if (parts.Length != 2) return;
+        _loadingDisplay = true;
+        try
+        {
+            switch (parts[0])
+            {
+                case "FocusText": FocusUseTextCheck.IsChecked = true; FocusTextHex.Text = parts[1]; break;
+                case "FocusBg":   FocusUseBgCheck.IsChecked = true; FocusBgHex.Text = parts[1]; break;
+                case "InputText": InputUseTextCheck.IsChecked = true; InputTextHex.Text = parts[1]; break;
+                case "InputBg":   InputUseBgCheck.IsChecked = true; InputBgHex.Text = parts[1]; break;
+            }
+        }
+        finally
+        {
+            _loadingDisplay = false;
+        }
+        RefreshDisplayPreview();
+    }
+
+    private void RefreshDisplayPreview()
+    {
+        var cfg = ReadDisplayConfigFromUi();
+
+        FocusTextHex.IsEnabled = cfg.Focus.UseTextColor;
+        FocusBgHex.IsEnabled = cfg.Focus.UseBgColor;
+        FocusUnderlineHex.IsEnabled = cfg.Focus.UseUnderlineColor;
+        InputTextHex.IsEnabled = cfg.Input.UseTextColor;
+        InputBgHex.IsEnabled = cfg.Input.UseBgColor;
+        InputUnderlineHex.IsEnabled = cfg.Input.UseUnderlineColor;
+
+        UpdateSwatch(FocusTextSwatch, cfg.Focus.UseTextColor, cfg.Focus.TextColorHex);
+        UpdateSwatch(FocusBgSwatch, cfg.Focus.UseBgColor, cfg.Focus.BgColorHex);
+        UpdateSwatch(FocusUnderlineSwatch, cfg.Focus.UseUnderlineColor, cfg.Focus.UnderlineColorHex);
+        UpdateSwatch(InputTextSwatch, cfg.Input.UseTextColor, cfg.Input.TextColorHex);
+        UpdateSwatch(InputBgSwatch, cfg.Input.UseBgColor, cfg.Input.BgColorHex);
+        UpdateSwatch(InputUnderlineSwatch, cfg.Input.UseUnderlineColor, cfg.Input.UnderlineColorHex);
+
+        ApplyRunStyle(PreviewLightPre, cfg.Input, Color.FromRgb(0x11, 0x18, 0x27));
+        ApplyRunStyle(PreviewLightFocus, cfg.Focus, Color.FromRgb(0x11, 0x18, 0x27));
+        ApplyRunStyle(PreviewLightPost, cfg.Input, Color.FromRgb(0x11, 0x18, 0x27));
+        ApplyRunStyle(PreviewDarkPre, cfg.Input, Color.FromRgb(0xF3, 0xF4, 0xF6));
+        ApplyRunStyle(PreviewDarkFocus, cfg.Focus, Color.FromRgb(0xF3, 0xF4, 0xF6));
+        ApplyRunStyle(PreviewDarkPost, cfg.Input, Color.FromRgb(0xF3, 0xF4, 0xF6));
+    }
+
+    private static void UpdateSwatch(Border swatch, bool enabled, string hex)
+    {
+        if (enabled && DisplayAttributeStore.TryParseColor(hex, out var color))
+        {
+            swatch.Background = new SolidColorBrush(color);
+            swatch.Opacity = 1.0;
+        }
+        else
+        {
+            swatch.Background = Brushes.Transparent;
+            swatch.Opacity = 0.4;
+        }
+    }
+
+    private static void ApplyRunStyle(Run run, SegmentDisplayStyle style, Color defaultFg)
+    {
+        run.Foreground = style.UseTextColor && DisplayAttributeStore.TryParseColor(style.TextColorHex, out var fg)
+            ? new SolidColorBrush(fg)
+            : new SolidColorBrush(defaultFg);
+        run.Background = style.UseBgColor && DisplayAttributeStore.TryParseColor(style.BgColorHex, out var bg)
+            ? new SolidColorBrush(bg)
+            : Brushes.Transparent;
+
+        if (!string.Equals(style.UnderlineStyle, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            var ulBrush = style.UseUnderlineColor && DisplayAttributeStore.TryParseColor(style.UnderlineColorHex, out var ulColor)
+                ? new SolidColorBrush(ulColor)
+                : run.Foreground;
+            var pen = new Pen(ulBrush, style.UnderlineBold ? 2.2 : 1.2);
+            if (string.Equals(style.UnderlineStyle, "dot", StringComparison.OrdinalIgnoreCase))
+                pen.DashStyle = DashStyles.Dot;
+            else if (string.Equals(style.UnderlineStyle, "dash", StringComparison.OrdinalIgnoreCase))
+                pen.DashStyle = DashStyles.Dash;
+            var deco = new TextDecoration(TextDecorationLocation.Underline, pen, 0, TextDecorationUnit.FontRecommended, TextDecorationUnit.FontRecommended);
+            run.TextDecorations = new TextDecorationCollection { deco };
+        }
+        else
+        {
+            run.TextDecorations = null;
+        }
+    }
+
+    private void PresetDefaultDisplay_Click(object sender, RoutedEventArgs e)
+    {
+        ApplyDisplayConfigToUi(DisplayAttributeConfig.Default());
+        Status.Text = "既定（青/黒背景）をプレビューに反映しました。「表示設定を保存」で確定します。";
+    }
+
+    private void PresetLegacyDisplay_Click(object sender, RoutedEventArgs e)
+    {
+        ApplyDisplayConfigToUi(DisplayAttributeConfig.LegacyUnderlinePreset());
+        Status.Text = "従来の下線スタイルをプレビューに反映しました。「表示設定を保存」で確定します。";
+    }
+
+    private void SaveDisplay_Click(object sender, RoutedEventArgs e)
+    {
+        var cfg = ReadDisplayConfigFromUi();
+        if ((cfg.Focus.UseTextColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.TextColorHex, out _)) ||
+            (cfg.Focus.UseBgColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.BgColorHex, out _)) ||
+            (cfg.Focus.UseUnderlineColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.UnderlineColorHex, out _)) ||
+            (cfg.Input.UseTextColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.TextColorHex, out _)) ||
+            (cfg.Input.UseBgColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.BgColorHex, out _)) ||
+            (cfg.Input.UseUnderlineColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.UnderlineColorHex, out _)))
+        {
+            MessageBox.Show(this, "色は #RRGGBB 形式（例: #0066CC）で入力してください。", "入力エラー",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        try
+        {
+            DisplayAttributeStore.Save(cfg);
+            ApplyDisplayConfigToUi(DisplayAttributeStore.Load());
+            Status.Text = $"表示設定を保存しました — {DisplayAttributeStore.SettingsPath()}";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"表示設定の保存に失敗しました:\n{ex.Message}", "エラー",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 }

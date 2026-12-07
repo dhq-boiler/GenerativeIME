@@ -1,5 +1,6 @@
 #include "../src/GenerativeIME.Tsf/bracketedit.h"
 #include "../src/GenerativeIME.Tsf/bunsetsuattribute.h"
+#include "../src/GenerativeIME.Tsf/displayattributesettings.h"
 #include "../src/GenerativeIME.Tsf/romajirecovery.h"
 // Core-logic unit tests for GenerativeIME. Compiled as a standalone EXE so
 // we can run the IME's pure / mostly-pure modules without going through
@@ -5188,4 +5189,43 @@ TEST(bunsetsu_display_attribute_never_escapes_composition_into_trailing_newlines
             EXPECT_TRUE(s.start >= compStart && s.end <= compEnd && s.start < s.end);
         }
     }
+}
+
+TEST(display_attribute_settings_defaults_and_parsing)
+{
+    const auto def = displayattributesettings::Default();
+    // Focus (active candidate dialog segment): white text on blue background
+    EXPECT_TRUE(def.focus.crText.type == TF_CT_COLORREF && def.focus.crText.cr == RGB(255, 255, 255));
+    EXPECT_TRUE(def.focus.crBk.type == TF_CT_COLORREF && def.focus.crBk.cr == RGB(0, 102, 204));
+    EXPECT_TRUE(def.focus.lsStyle == TF_LS_NONE);
+    EXPECT_TRUE(def.focus.bAttr == TF_ATTR_TARGET_CONVERTED);
+    // Input (other uncommitted segment): white text on black background
+    EXPECT_TRUE(def.input.crText.type == TF_CT_COLORREF && def.input.crText.cr == RGB(255, 255, 255));
+    EXPECT_TRUE(def.input.crBk.type == TF_CT_COLORREF && def.input.crBk.cr == RGB(0, 0, 0));
+    EXPECT_TRUE(def.input.lsStyle == TF_LS_NONE);
+    EXPECT_TRUE(def.input.bAttr == TF_ATTR_INPUT);
+
+    // Custom settings + BOM + comments + invalid fallback
+    const std::string ini =
+        "\xEF\xBB\xBF# comment\r\n"
+        "focus.text = none\r\n"
+        "focus.bg = #112233\r\n"
+        "focus.underline = squiggle\r\n"
+        "focus.underline_bold = true\r\n"
+        "focus.underline_color = #DC5000\r\n"
+        "input.text = #aabbcc\r\n"
+        "input.bg = not_a_color\r\n"
+        "input.underline = dot\r\n"
+        "input.underline_bold = false\r\n"
+        "input.underline_color = none\r\n";
+    const auto parsed = displayattributesettings::Parse(ini);
+    EXPECT_TRUE(parsed.focus.crText.type == TF_CT_NONE);
+    EXPECT_TRUE(parsed.focus.crBk.type == TF_CT_COLORREF && parsed.focus.crBk.cr == RGB(0x11, 0x22, 0x33));
+    EXPECT_TRUE(parsed.focus.lsStyle == TF_LS_SQUIGGLE && parsed.focus.fBoldLine == TRUE);
+    EXPECT_TRUE(parsed.focus.crLine.type == TF_CT_COLORREF && parsed.focus.crLine.cr == RGB(0xDC, 0x50, 0x00));
+    EXPECT_TRUE(parsed.input.crText.type == TF_CT_COLORREF && parsed.input.crText.cr == RGB(0xAA, 0xBB, 0xCC));
+    // Invalid bg color keeps default black
+    EXPECT_TRUE(parsed.input.crBk.type == TF_CT_COLORREF && parsed.input.crBk.cr == RGB(0, 0, 0));
+    EXPECT_TRUE(parsed.input.lsStyle == TF_LS_DOT && parsed.input.fBoldLine == FALSE);
+    EXPECT_TRUE(parsed.input.crLine.type == TF_CT_NONE);
 }

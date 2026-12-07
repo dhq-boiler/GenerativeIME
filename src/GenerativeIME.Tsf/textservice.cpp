@@ -5718,6 +5718,15 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
                          : 0;
         if (len > 0) pSession->SetBunsetsuFocus(start, len);
     }
+    else if (action == EditAction::Update &&
+             m_pCandWnd && m_pCandWnd->IsVisible() &&
+             (!m_predictionActive || m_compositionConverted) &&
+             !effectiveText.empty())
+    {
+        // Single-clause conversion with candidate dialog open: highlight the
+        // entire composition as the active conversion segment.
+        pSession->SetBunsetsuFocus(0, effectiveText.size());
+    }
 
     if (effectiveCaret > 0)
         pSession->SetCaretOffsetFromEnd(effectiveCaret);

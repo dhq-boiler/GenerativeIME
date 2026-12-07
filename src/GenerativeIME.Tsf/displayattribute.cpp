@@ -1,15 +1,16 @@
 #include "displayattribute.h"
+#include "displayattributesettings.h"
 #include <oleauto.h>
 
-// Default rendering for "input" (composition / under-construction) text.
-// Solid blue underline, default text color, no background fill, marked as input clause.
+// Default rendering for "input" (uncommitted / non-focused composition) text.
+// White text on black background; user-customizable via display-attributes.ini.
 const TF_DISPLAYATTRIBUTE CDisplayAttributeInfoInput::s_defaultAttribute =
 {
-    {TF_CT_NONE, 0}, // text color (app default)
-    {TF_CT_NONE, 0}, // background (app default)
-    TF_LS_SOLID, // underline style
+    {TF_CT_COLORREF, RGB(255, 255, 255)}, // text color (white)
+    {TF_CT_COLORREF, RGB(0, 0, 0)}, // background (black)
+    TF_LS_NONE, // underline style
     FALSE, // underline boldness
-    {TF_CT_COLORREF, RGB(0, 0, 255)}, // underline color
+    {TF_CT_NONE, 0}, // underline color
     TF_ATTR_INPUT // attribute info
 };
 
@@ -66,7 +67,7 @@ STDMETHODIMP CDisplayAttributeInfoInput::GetDescription(BSTR* pbstrDesc)
 STDMETHODIMP CDisplayAttributeInfoInput::GetAttributeInfo(TF_DISPLAYATTRIBUTE* ptfDisplayAttr)
 {
     if (!ptfDisplayAttr) return E_INVALIDARG;
-    *ptfDisplayAttr = s_defaultAttribute;
+    *ptfDisplayAttr = displayattributesettings::LoadCached().input;
     return S_OK;
 }
 
@@ -83,16 +84,15 @@ STDMETHODIMP CDisplayAttributeInfoInput::Reset()
 
 // ---------------------------------------------------------------------------
 
-// Phase B focused-bunsetsu: thicker squiggly underline + warmer color so the
-// focused clause stands out against the plain-blue input underline used on
-// the rest of the composition.
+// Active conversion segment (candidate dialog target): white text on blue
+// background; user-customizable via display-attributes.ini.
 const TF_DISPLAYATTRIBUTE CDisplayAttributeInfoBunsetsuFocus::s_defaultAttribute =
 {
+    {TF_CT_COLORREF, RGB(255, 255, 255)},
+    {TF_CT_COLORREF, RGB(0, 102, 204)},
+    TF_LS_NONE,
+    FALSE,
     {TF_CT_NONE, 0},
-    {TF_CT_NONE, 0},
-    TF_LS_SQUIGGLE,
-    TRUE,
-    {TF_CT_COLORREF, RGB(220, 80, 0)},
     TF_ATTR_TARGET_CONVERTED
 };
 
@@ -149,7 +149,7 @@ STDMETHODIMP CDisplayAttributeInfoBunsetsuFocus::GetDescription(BSTR* pbstrDesc)
 STDMETHODIMP CDisplayAttributeInfoBunsetsuFocus::GetAttributeInfo(TF_DISPLAYATTRIBUTE* ptfDisplayAttr)
 {
     if (!ptfDisplayAttr) return E_INVALIDARG;
-    *ptfDisplayAttr = s_defaultAttribute;
+    *ptfDisplayAttr = displayattributesettings::LoadCached().focus;
     return S_OK;
 }
 
