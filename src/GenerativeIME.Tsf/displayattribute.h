@@ -55,6 +55,28 @@ private:
     LONG m_cRef;
 };
 
+// Multi-clause focused bunsetsu attribute with guaranteed bold colored underline
+// for Chromium/Electron TSF hosts that ignore crBk.
+class CDisplayAttributeInfoBunsetsuFocusMulti : public ITfDisplayAttributeInfo
+{
+public:
+    CDisplayAttributeInfoBunsetsuFocusMulti();
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    STDMETHODIMP GetGUID(GUID* pguid) override;
+    STDMETHODIMP GetDescription(BSTR* pbstrDesc) override;
+    STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* ptfDisplayAttr) override;
+    STDMETHODIMP SetAttributeInfo(const TF_DISPLAYATTRIBUTE* ptfDisplayAttr) override;
+    STDMETHODIMP Reset() override;
+
+private:
+    ~CDisplayAttributeInfoBunsetsuFocusMulti();
+    LONG m_cRef;
+};
+
 // Rotating non-focused bunsetsu attribute (slots 0..c_bunsetsuSlotCount-1).
 // Each slot resolves its background tint (and optional colorblind-safe underline)
 // from displayattributesettings::LoadCached().slots[m_slotIndex].

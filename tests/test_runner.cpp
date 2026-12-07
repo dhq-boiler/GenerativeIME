@@ -5390,3 +5390,31 @@ TEST(bunsetsu_hue_step_rotation_and_clamping)
     EXPECT_TRUE(step0.slots[0].crBk.cr == step60.slots[0].crBk.cr);
     EXPECT_TRUE(step0.slots[1].crBk.cr != step60.slots[1].crBk.cr);
 }
+
+
+TEST(bunsetsu_underline_rotation_for_chromium_hosts)
+{
+    const auto def = displayattributesettings::Default();
+    // Single-clause focus keeps legacy lsStyle == TF_LS_NONE, while multi-clause
+    // focusMulti attaches a bold colored underline for Chromium/Electron hosts.
+    EXPECT_TRUE(def.focus.lsStyle == TF_LS_NONE);
+    EXPECT_TRUE(def.focusMulti.lsStyle == TF_LS_SOLID);
+    EXPECT_TRUE(def.focusMulti.fBoldLine == TRUE);
+    EXPECT_TRUE(def.focusMulti.crLine.type == TF_CT_COLORREF);
+
+    // Every non-focused slot carries a distinct rotated crLine color + solid underline.
+    for (size_t i = 0; i < displayattributesettings::kBunsetsuSlotCount; ++i)
+    {
+        const size_t next = (i + 1) % displayattributesettings::kBunsetsuSlotCount;
+        EXPECT_TRUE(def.slots[i].lsStyle == TF_LS_SOLID);
+        EXPECT_TRUE(def.slots[i].fBoldLine == FALSE);
+        EXPECT_TRUE(def.slots[i].crLine.type == TF_CT_COLORREF);
+        EXPECT_TRUE(def.slots[i].crLine.cr != def.slots[next].crLine.cr);
+    }
+
+    // Hue step controls the underline color rotation too.
+    const auto step0 = displayattributesettings::Parse("bunsetsu.hue_step = 0\r\n");
+    const auto step60 = displayattributesettings::Parse("bunsetsu.hue_step = 60\r\n");
+    EXPECT_TRUE(step0.slots[0].crLine.cr == step60.slots[0].crLine.cr);
+    EXPECT_TRUE(step0.slots[1].crLine.cr != step60.slots[1].crLine.cr);
+}

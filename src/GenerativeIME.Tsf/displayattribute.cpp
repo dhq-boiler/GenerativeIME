@@ -165,6 +165,75 @@ STDMETHODIMP CDisplayAttributeInfoBunsetsuFocus::Reset()
 
 // ---------------------------------------------------------------------------
 
+CDisplayAttributeInfoBunsetsuFocusMulti::CDisplayAttributeInfoBunsetsuFocusMulti()
+    : m_cRef(1)
+{
+    InterlockedIncrement(&g_cRefDll);
+}
+
+CDisplayAttributeInfoBunsetsuFocusMulti::~CDisplayAttributeInfoBunsetsuFocusMulti()
+{
+    InterlockedDecrement(&g_cRefDll);
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuFocusMulti::QueryInterface(REFIID riid, void** ppvObj)
+{
+    if (!ppvObj) return E_INVALIDARG;
+    *ppvObj = nullptr;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfDisplayAttributeInfo))
+    {
+        *ppvObj = static_cast<ITfDisplayAttributeInfo*>(this);
+        AddRef();
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+STDMETHODIMP_(ULONG) CDisplayAttributeInfoBunsetsuFocusMulti::AddRef()
+{
+    return InterlockedIncrement(&m_cRef);
+}
+
+STDMETHODIMP_(ULONG) CDisplayAttributeInfoBunsetsuFocusMulti::Release()
+{
+    LONG c = InterlockedDecrement(&m_cRef);
+    if (c == 0) delete this;
+    return c;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuFocusMulti::GetGUID(GUID* pguid)
+{
+    if (!pguid) return E_INVALIDARG;
+    *pguid = c_guidDisplayAttributeBunsetsuFocusMulti;
+    return S_OK;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuFocusMulti::GetDescription(BSTR* pbstrDesc)
+{
+    if (!pbstrDesc) return E_INVALIDARG;
+    *pbstrDesc = SysAllocString(L"GenerativeIME Display Attribute (Bunsetsu Focus Multi)");
+    return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuFocusMulti::GetAttributeInfo(TF_DISPLAYATTRIBUTE* ptfDisplayAttr)
+{
+    if (!ptfDisplayAttr) return E_INVALIDARG;
+    *ptfDisplayAttr = displayattributesettings::LoadCached().focusMulti;
+    return S_OK;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuFocusMulti::SetAttributeInfo(const TF_DISPLAYATTRIBUTE* /*ptfDisplayAttr*/)
+{
+    return E_NOTIMPL;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuFocusMulti::Reset()
+{
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+
 CDisplayAttributeInfoBunsetsuSlot::CDisplayAttributeInfoBunsetsuSlot(size_t slotIndex)
     : m_cRef(1)
     , m_slotIndex(slotIndex % c_bunsetsuSlotCount)
@@ -289,7 +358,7 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Next(ULONG ulCount, ITfDisplayAttributeI
 {
     if (ulCount > 0 && !rgInfo) return E_INVALIDARG;
 
-    constexpr LONG kTotal = static_cast<LONG>(2 + c_bunsetsuSlotCount);
+    constexpr LONG kTotal = static_cast<LONG>(3 + c_bunsetsuSlotCount);
     ULONG fetched = 0;
     while (fetched < ulCount && m_index < kTotal)
     {
@@ -298,8 +367,10 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Next(ULONG ulCount, ITfDisplayAttributeI
             p = new CDisplayAttributeInfoInput();
         else if (m_index == 1)
             p = new CDisplayAttributeInfoBunsetsuFocus();
+        else if (m_index == 2)
+            p = new CDisplayAttributeInfoBunsetsuFocusMulti();
         else
-            p = new CDisplayAttributeInfoBunsetsuSlot(static_cast<size_t>(m_index - 2));
+            p = new CDisplayAttributeInfoBunsetsuSlot(static_cast<size_t>(m_index - 3));
         if (!p) return E_OUTOFMEMORY;
         rgInfo[fetched++] = p;
         m_index++;
@@ -317,7 +388,7 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Reset()
 
 STDMETHODIMP CEnumDisplayAttributeInfo::Skip(ULONG ulCount)
 {
-    constexpr LONG kTotal = static_cast<LONG>(2 + c_bunsetsuSlotCount);
+    constexpr LONG kTotal = static_cast<LONG>(3 + c_bunsetsuSlotCount);
     m_index += static_cast<LONG>(ulCount);
     if (m_index > kTotal) m_index = kTotal;
     return S_OK;

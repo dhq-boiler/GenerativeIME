@@ -30,6 +30,12 @@ extern const GUID c_guidDisplayAttributeBunsetsuFocus =
 
 TfGuidAtom g_gaDisplayAttributeBunsetsuFocus = TF_INVALID_GUIDATOM;
 
+// {6B2F9A5B-3E8F-4B20-9D0C-4A3B7C5F2E6D}
+extern const GUID c_guidDisplayAttributeBunsetsuFocusMulti =
+    {0x6B2F9A5B, 0x3E8F, 0x4B20, {0x9D, 0x0C, 0x4A, 0x3B, 0x7C, 0x5F, 0x2E, 0x6D}};
+
+TfGuidAtom g_gaDisplayAttributeBunsetsuFocusMulti = TF_INVALID_GUIDATOM;
+
 // Rotating non-focused bunsetsu slot GUIDs (slots 0..5)
 extern const GUID c_guidDisplayAttributeBunsetsuSlots[c_bunsetsuSlotCount] =
 {

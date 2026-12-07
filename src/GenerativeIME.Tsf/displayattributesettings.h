@@ -67,6 +67,7 @@ struct DisplayAttributeSet
 {
     TF_DISPLAYATTRIBUTE input;
     TF_DISPLAYATTRIBUTE focus;
+    TF_DISPLAYATTRIBUTE focusMulti;
     std::array<TF_DISPLAYATTRIBUTE, kBunsetsuSlotCount> slots;
     BunsetsuVisualSpec bunsetsu;
 };
@@ -321,6 +322,63 @@ inline COLORREF ComputeBunsetsuSlotBg(
     return HslToRgb(targetH, targetS, targetL);
 }
 
+// Computes a crisp underline color matching the bunsetsu slot's rotated hue.
+// Chromium/Electron TSF hosts ignore TF_DISPLAYATTRIBUTE::crBk and render only
+// underline style/color + text color, so setting crLine ensures clause color
+// differentiation works in Chrome as well as Win32/WPF hosts.
+inline COLORREF ComputeBunsetsuLineColor(
+    COLORREF baseBg,
+    bool isDarkApp,
+    size_t slotIndex,
+    ColorBlindMode mode,
+    int hueStepDeg = 30)
+{
+    const size_t idx = slotIndex % kBunsetsuSlotCount;
+
+    if (mode == ColorBlindMode::Cud)
+    {
+        // High-visibility Okabe-Ito underline accents for dark/light backgrounds.
+        static constexpr std::array<COLORREF, kBunsetsuSlotCount> kCudLineDark = {
+            RGB(0x56, 0xB4, 0xE9), // Sky Blue
+            RGB(0xE6, 0x9F, 0x00), // Orange
+            RGB(0x00, 0xC4, 0x9A), // Bluish Green
+            RGB(0xCC, 0x79, 0xA7), // Reddish Purple
+            RGB(0xF0, 0xE4, 0x42), // Yellow
+            RGB(0x74, 0xA9, 0xFF), // Bright Blue
+        };
+        static constexpr std::array<COLORREF, kBunsetsuSlotCount> kCudLineLight = {
+            RGB(0x00, 0x72, 0xB2), // Blue
+            RGB(0xD5, 0x5E, 0x00), // Vermillion/Orange
+            RGB(0x00, 0x7A, 0x5E), // Bluish Green
+            RGB(0x9E, 0x3D, 0x75), // Reddish Purple
+            RGB(0x9A, 0x7B, 0x00), // Dark Ochre
+            RGB(0x2B, 0x5C, 0x9E), // Slate Blue
+        };
+        return isDarkApp ? kCudLineDark[idx] : kCudLineLight[idx];
+    }
+
+    if (mode == ColorBlindMode::HighContrast)
+    {
+        return isDarkApp ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x11, 0x18, 0x27);
+    }
+
+    const double clampedHueStep = static_cast<double>(std::clamp(hueStepDeg, 0, 180));
+    double h = 0.0, s = 0.0, l = 0.0;
+    RgbToHsl(baseBg, h, s, l);
+    const double baseH = (s < 0.06) ? 215.0 : h;
+    const double targetH = std::fmod(baseH + static_cast<double>(idx) * clampedHueStep, 360.0);
+
+    // Keep saturation high and luminance tuned for crisp 1-2px underline legibility
+    // on both light and dark host backgrounds.
+    static constexpr std::array<double, kBunsetsuSlotCount> kLineSat = {
+        0.74, 0.88, 0.78, 0.92, 0.72, 0.86
+    };
+    const double targetL = isDarkApp
+        ? ((idx % 2 == 0) ? 0.64 : 0.72)
+        : ((idx % 2 == 0) ? 0.38 : 0.46);
+    return HslToRgb(targetH, kLineSat[idx], targetL);
+}
+
 inline TF_DISPLAYATTRIBUTE ResolveBunsetsuFocus(const DisplayAttributeSpecSet& spec, bool isDarkApp)
 {
     if (spec.bunsetsu.colorBlindMode == ColorBlindMode::Cud)
@@ -348,6 +406,33 @@ inline TF_DISPLAYATTRIBUTE ResolveBunsetsuFocus(const DisplayAttributeSpecSet& s
     return ResolveSegment(spec.focus, isDarkApp);
 }
 
+inline TF_DISPLAYATTRIBUTE ResolveBunsetsuFocusMulti(const DisplayAttributeSpecSet& spec, bool isDarkApp)
+{
+    TF_DISPLAYATTRIBUTE out = ResolveBunsetsuFocus(spec, isDarkApp);
+    if (spec.bunsetsu.colorBlindMode != ColorBlindMode::Off)
+        return out;
+
+    // Ensure the active clause has a bold colored underline so Chromium/Electron
+    // hosts (which ignore crBk) clearly distinguish the focused bunsetsu.
+    if (out.lsStyle == TF_LS_NONE)
+        out.lsStyle = TF_LS_SOLID;
+    out.fBoldLine = TRUE;
+    if (out.crLine.type == TF_CT_NONE)
+    {
+        COLORREF lineColor = (out.crBk.type == TF_CT_COLORREF)
+            ? out.crBk.cr
+            : RGB(0x00, 0x66, 0xCC);
+        if (isDarkApp && RelativeLuminance(lineColor) < 0.25)
+        {
+            double h = 0.0, s = 0.0, l = 0.0;
+            RgbToHsl(lineColor, h, s, l);
+            lineColor = HslToRgb(s < 0.06 ? 210.0 : h, (std::max)(s, 0.80), 0.65);
+        }
+        out.crLine = MakeColorRef(lineColor);
+    }
+    return out;
+}
+
 inline TF_DISPLAYATTRIBUTE ResolveBunsetsuSlot(
     const DisplayAttributeSpecSet& spec,
     bool isDarkApp,
@@ -363,6 +448,8 @@ inline TF_DISPLAYATTRIBUTE ResolveBunsetsuSlot(
         : (isDarkApp ? RGB(0x1E, 0x1E, 0x1E) : RGB(0xF3, 0xF4, 0xF6));
     const COLORREF slotBg = ComputeBunsetsuSlotBg(
         baseBg, isDarkApp, slotIndex, spec.bunsetsu.colorBlindMode, spec.bunsetsu.hueStepDeg);
+    const COLORREF lineColor = ComputeBunsetsuLineColor(
+        baseBg, isDarkApp, slotIndex, spec.bunsetsu.colorBlindMode, spec.bunsetsu.hueStepDeg);
 
     TF_DISPLAYATTRIBUTE out = base;
     out.crBk = MakeColorRef(slotBg);
@@ -376,16 +463,26 @@ inline TF_DISPLAYATTRIBUTE ResolveBunsetsuSlot(
             ? TF_LS_SOLID
             : (spec.bunsetsu.colorBlindMode == ColorBlindMode::HighContrast ? TF_LS_DASH : TF_LS_DOT);
         out.fBoldLine = (spec.bunsetsu.colorBlindMode == ColorBlindMode::HighContrast) ? TRUE : FALSE;
-        out.crLine = MakeColorRef(fg);
+        out.crLine = MakeColorRef(lineColor);
     }
-    else if (spec.input.text.mode == ColorMode::InvertBg)
+    else
     {
-        out.crText = MakeColorRef(
-            RGB(255 - GetRValue(slotBg), 255 - GetGValue(slotBg), 255 - GetBValue(slotBg)));
-    }
-    else if (spec.input.text.mode == ColorMode::None)
-    {
-        out.crText = MakeColorRef(BestContrastText(slotBg));
+        if (spec.input.text.mode == ColorMode::InvertBg)
+        {
+            out.crText = MakeColorRef(
+                RGB(255 - GetRValue(slotBg), 255 - GetGValue(slotBg), 255 - GetBValue(slotBg)));
+        }
+        else if (spec.input.text.mode == ColorMode::None)
+        {
+            out.crText = MakeColorRef(BestContrastText(slotBg));
+        }
+
+        // Always attach a rotated-hue underline so Chromium/Electron hosts
+        // (which ignore crBk) still visually separate every bunsetsu.
+        if (out.lsStyle == TF_LS_NONE)
+            out.lsStyle = TF_LS_SOLID;
+        out.fBoldLine = FALSE;
+        out.crLine = MakeColorRef(lineColor);
     }
 
     return out;
@@ -396,6 +493,7 @@ inline DisplayAttributeSet Resolve(const DisplayAttributeSpecSet& spec, bool isD
     DisplayAttributeSet out{};
     out.input = ResolveSegment(spec.input, isDarkApp);
     out.focus = ResolveBunsetsuFocus(spec, isDarkApp);
+    out.focusMulti = ResolveBunsetsuFocusMulti(spec, isDarkApp);
     for (size_t i = 0; i < kBunsetsuSlotCount; ++i)
         out.slots[i] = ResolveBunsetsuSlot(spec, isDarkApp, i);
     out.bunsetsu = spec.bunsetsu;

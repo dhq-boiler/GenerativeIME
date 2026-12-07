@@ -818,6 +818,9 @@ HRESULT CTextService::InitDisplayAttributeGuidAtom()
                    static_cast<unsigned>(hr2), static_cast<unsigned>(g_gaDisplayAttributeBunsetsuFocus));
         OutputDebugStringW(buf);
 
+        pCategoryMgr->RegisterGUID(c_guidDisplayAttributeBunsetsuFocusMulti,
+                                   &g_gaDisplayAttributeBunsetsuFocusMulti);
+
         for (size_t i = 0; i < c_bunsetsuSlotCount; ++i)
         {
             pCategoryMgr->RegisterGUID(c_guidDisplayAttributeBunsetsuSlots[i],
@@ -4205,6 +4208,11 @@ STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID guidInfo, ITfDisplayA
         *ppInfo = new CDisplayAttributeInfoBunsetsuFocus();
         return *ppInfo ? S_OK : E_OUTOFMEMORY;
     }
+    if (IsEqualGUID(guidInfo, c_guidDisplayAttributeBunsetsuFocusMulti))
+    {
+        *ppInfo = new CDisplayAttributeInfoBunsetsuFocusMulti();
+        return *ppInfo ? S_OK : E_OUTOFMEMORY;
+    }
     for (size_t i = 0; i < c_bunsetsuSlotCount; ++i)
     {
         if (IsEqualGUID(guidInfo, c_guidDisplayAttributeBunsetsuSlots[i]))
@@ -5896,9 +5904,12 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
                     TfGuidAtom atom = TF_INVALID_GUIDATOM;
                     if (i == m_focusedBunsetsu)
                     {
-                        atom = (g_gaDisplayAttributeBunsetsuFocus != TF_INVALID_GUIDATOM)
-                            ? g_gaDisplayAttributeBunsetsuFocus
-                            : g_gaDisplayAttributeInput;
+                        if (g_gaDisplayAttributeBunsetsuFocusMulti != TF_INVALID_GUIDATOM)
+                            atom = g_gaDisplayAttributeBunsetsuFocusMulti;
+                        else if (g_gaDisplayAttributeBunsetsuFocus != TF_INVALID_GUIDATOM)
+                            atom = g_gaDisplayAttributeBunsetsuFocus;
+                        else
+                            atom = g_gaDisplayAttributeInput;
                     }
                     else
                     {

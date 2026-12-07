@@ -510,4 +510,51 @@ public static class DisplayAttributeStore
         double outL = Math.Clamp(l + lDir * lightOffsets[idx], 0.12, 0.92);
         return HslToRgb(outH, outS, outL);
     }
+
+    public static Color ComputeBunsetsuLineColor(
+        Color baseBg,
+        bool isDarkApp,
+        int slotIndex,
+        ColorBlindSupportMode mode,
+        int hueStepDeg = 30)
+    {
+        int idx = ((slotIndex % 6) + 6) % 6;
+        if (mode == ColorBlindSupportMode.Cud)
+        {
+            Color[] dark =
+            [
+                Color.FromRgb(0x56, 0xB4, 0xE9),
+                Color.FromRgb(0xE6, 0x9F, 0x00),
+                Color.FromRgb(0x00, 0xC4, 0x9A),
+                Color.FromRgb(0xCC, 0x79, 0xA7),
+                Color.FromRgb(0xF0, 0xE4, 0x42),
+                Color.FromRgb(0x74, 0xA9, 0xFF),
+            ];
+            Color[] light =
+            [
+                Color.FromRgb(0x00, 0x72, 0xB2),
+                Color.FromRgb(0xD5, 0x5E, 0x00),
+                Color.FromRgb(0x00, 0x7A, 0x5E),
+                Color.FromRgb(0x9E, 0x3D, 0x75),
+                Color.FromRgb(0x9A, 0x7B, 0x00),
+                Color.FromRgb(0x2B, 0x5C, 0x9E),
+            ];
+            return isDarkApp ? dark[idx] : light[idx];
+        }
+
+        if (mode == ColorBlindSupportMode.HighContrast)
+        {
+            return isDarkApp ? Colors.White : Color.FromRgb(0x11, 0x18, 0x27);
+        }
+
+        double clampedHueStep = Math.Clamp(hueStepDeg, 0, 180);
+        RgbToHsl(baseBg, out double h, out double s, out double _);
+        double baseH = s < 0.06 ? 215.0 : h;
+        double targetH = (baseH + idx * clampedHueStep) % 360.0;
+        double[] lineSat = [0.74, 0.88, 0.78, 0.92, 0.72, 0.86];
+        double targetL = isDarkApp
+            ? (idx % 2 == 0 ? 0.64 : 0.72)
+            : (idx % 2 == 0 ? 0.38 : 0.46);
+        return HslToRgb(targetH, lineSat[idx], targetL);
+    }
 }

@@ -23,6 +23,10 @@ extern const GUID c_guidDisplayAttributeInput;
 // {5C0F8F4A-2D7E-4A1F-8C9B-3F2A6B4E1D5C}
 extern const GUID c_guidDisplayAttributeBunsetsuFocus;
 
+// Focused bunsetsu attribute used in multi-clause rotation mode (adds a bold
+// colored underline so Chromium/Electron hosts that ignore crBk show focus clearly).
+extern const GUID c_guidDisplayAttributeBunsetsuFocusMulti;
+
 // Rotating display attribute GUIDs for non-focused bunsetsu segments (slots 0..5).
 // Allows adjacent bunsetsu clauses to render with distinct saturation/palette tints
 // (and optional colorblind-safe underlines) directly inside the host composition.
@@ -44,6 +48,7 @@ extern const GUID c_guidKeyDebugLog; // Ctrl+F5 — append misconversion state t
 // via ITfCategoryMgr::RegisterGUID, consumed by edit sessions to stamp GUID_PROP_ATTRIBUTE.
 extern TfGuidAtom g_gaDisplayAttributeInput;
 extern TfGuidAtom g_gaDisplayAttributeBunsetsuFocus;
+extern TfGuidAtom g_gaDisplayAttributeBunsetsuFocusMulti;
 extern TfGuidAtom g_gaDisplayAttributeBunsetsuSlots[c_bunsetsuSlotCount];
 
 // Japanese (ja-JP)

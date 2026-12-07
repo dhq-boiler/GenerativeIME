@@ -576,6 +576,17 @@ public partial class MainWindow : Window
                 ApplyRunStyle(run, cfg.Focus, isDarkApp);
                 resolvedBg = (run.Background as SolidColorBrush)?.Color;
                 resolvedFg = (run.Foreground as SolidColorBrush)?.Color ?? defaultFg;
+                if (cfg.Bunsetsu.TintRotation)
+                {
+                    Color focusLineColor = resolvedBg.HasValue && resolvedBg.Value.A > 0
+                        ? resolvedBg.Value
+                        : Color.FromRgb(0x00, 0x66, 0xCC);
+                    if (isDarkApp && DisplayAttributeStore.RelativeLuminance(focusLineColor) < 0.25)
+                        focusLineColor = Color.FromRgb(0x4D, 0xA3, 0xFF);
+                    var pen = new Pen(new SolidColorBrush(focusLineColor), 2.4);
+                    var deco = new TextDecoration(TextDecorationLocation.Underline, pen, 0, TextDecorationUnit.FontRecommended, TextDecorationUnit.FontRecommended);
+                    run.TextDecorations = new TextDecorationCollection { deco };
+                }
                 UpdatePreviewBadge(badgeBorder, badgeText, cfg.Bunsetsu, resolvedBg, resolvedFg, isFocused: true);
                 return;
             }
@@ -601,6 +612,8 @@ public partial class MainWindow : Window
 
             Color slotBg = DisplayAttributeStore.ComputeBunsetsuSlotBg(
                 baseBg, isDarkApp, slotIndex, cbMode, cfg.Bunsetsu.HueStepDeg);
+            Color lineColor = DisplayAttributeStore.ComputeBunsetsuLineColor(
+                baseBg, isDarkApp, slotIndex, cbMode, cfg.Bunsetsu.HueStepDeg);
             resolvedBg = slotBg;
 
             if (cbMode != ColorBlindSupportMode.Off)
@@ -610,7 +623,7 @@ public partial class MainWindow : Window
                     ? "solid"
                     : (cbMode == ColorBlindSupportMode.HighContrast ? "dash" : "dot");
                 ulBold = cbMode == ColorBlindSupportMode.HighContrast;
-                ulColor = resolvedFg;
+                ulColor = lineColor;
             }
             else
             {
@@ -621,10 +634,11 @@ public partial class MainWindow : Window
                     ColorSettingMode.Fixed when DisplayAttributeStore.TryParseColor(cfg.Input.TextColorHex, out var fg) => fg,
                     _ => DisplayAttributeStore.BestContrastText(slotBg)
                 };
-                ulStyle = cfg.Input.UnderlineStyle;
-                ulBold = cfg.Input.UnderlineBold;
-                if (cfg.Input.UseUnderlineColor && DisplayAttributeStore.TryParseColor(cfg.Input.UnderlineColorHex, out var uc))
-                    ulColor = uc;
+                ulStyle = string.Equals(cfg.Input.UnderlineStyle, "none", StringComparison.OrdinalIgnoreCase)
+                    ? "solid"
+                    : cfg.Input.UnderlineStyle;
+                ulBold = false;
+                ulColor = lineColor;
             }
         }
 
