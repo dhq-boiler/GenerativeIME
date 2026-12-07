@@ -158,4 +158,13 @@ namespace bunsetsu
     std::vector<Bunsetsu> MergeByLearning(std::vector<Bunsetsu> parts,
                                           const LearningStore* learning,
                                           const AppContext& ctx);
+
+    // Group morpheme-level `parts` (from SplitMecab / MergeByLearning) into
+    // natural Japanese bunsetsu (文節: [prefix]* + content word(s) + [suffix]*
+    // + [particles/auxiliaries]* + trailing punctuation). Preserves the exact
+    // concatenated reading and top conversion (`JoinSelected`) while generating
+    // natural candidate variants for the content head of each clause.
+    std::vector<Bunsetsu> GroupIntoBunsetsu(std::vector<Bunsetsu> morphemeParts,
+                                            const MecabAnalyzer& analyzer,
+                                            const SkkDictionary* skk);
 }

@@ -1678,4 +1678,358 @@ namespace bunsetsu
         }
         return out;
     }
+
+    namespace
+    {
+        bool IsOpenBracketSurface(const std::wstring& s)
+        {
+            if (s.size() != 1) return false;
+            switch (s[0])
+            {
+            case L'「': case L'『': case L'（': case L'(': case L'[':
+            case L'【': case L'〈': case L'《':
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        bool IsTrailingPunctOrCloseSurface(const std::wstring& s)
+        {
+            if (s.empty()) return false;
+            for (wchar_t c : s)
+            {
+                switch (c)
+                {
+                case L'、': case L'。': case L'，': case L'．':
+                case L'！': case L'？': case L'!': case L'?':
+                case L'」': case L'』': case L'）': case L')': case L']':
+                case L'】': case L'〉': case L'》': case L'・': case L'…':
+                    break;
+                default:
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool IsStandaloneTemporalOrAdverbialNoun(const std::wstring& reading)
+        {
+            static constexpr const wchar_t* kWords[] = {
+                L"きょう", L"きのう", L"あした", L"あす", L"あさって", L"おととい",
+                L"いま", L"さっき", L"こんかい", L"じかい", L"ぜんかい",
+                L"こんしゅう", L"らいしゅう", L"せんしゅう",
+                L"こんげつ", L"らいげつ", L"せんげつ",
+                L"ことし", L"らいねん", L"きょねん",
+                L"まいにち", L"まいしゅう", L"まいつき", L"まいとし",
+                L"ときどき", L"いつも", L"ぜんぶ", L"すべて", L"みんな",
+                L"ここ", L"そこ", L"あそこ", L"どこ",
+            };
+            for (const wchar_t* w : kWords)
+            {
+                if (reading == w) return true;
+            }
+            return false;
+        }
+
+        bool IsSuruVerb(const MecabMorpheme& m)
+        {
+            return m.pos == L"動詞" &&
+                (m.lemma == L"為る" || m.lemma == L"する" ||
+                 m.cType.find(L"サ行変格") != std::wstring::npos);
+        }
+
+        bool IsContentPosForPrefix(const std::wstring& pos)
+        {
+            return pos == L"名詞" || pos == L"代名詞" || pos == L"動詞" ||
+                pos == L"形容詞" || pos == L"形状詞" || pos == L"接頭辞";
+        }
+
+        bool IsFunctionPos(const std::wstring& pos)
+        {
+            return pos == L"助詞" || pos == L"助動詞";
+        }
+
+        struct PartMorphInfo
+        {
+            MecabMorpheme first;
+            MecabMorpheme last;
+            bool valid = false;
+        };
+
+        std::vector<PartMorphInfo> MapPartsToMorphemes(
+            const std::vector<Bunsetsu>& parts,
+            const MecabAnalyzer& analyzer)
+        {
+            // Analyze the converted surface text (kanji/katakana + kana) rather than
+            // raw hiragana: UniDic-Lite resolves POS far more accurately on converted
+            // surfaces (e.g. 「テスト」 is 名詞, whereas raw 「てすと」 splits as て[助詞]+す+と).
+            std::wstring fullSurface;
+            for (const auto& p : parts) fullSurface += p.Selected();
+
+            const auto morphs = analyzer.Analyze(fullSurface);
+            std::vector<std::pair<size_t, size_t>> morphSpans;
+            morphSpans.reserve(morphs.size());
+            size_t mOff = 0;
+            for (const auto& m : morphs)
+            {
+                morphSpans.push_back({mOff, mOff + m.surface.size()});
+                mOff += m.surface.size();
+            }
+
+            std::vector<PartMorphInfo> infos(parts.size());
+            size_t pOff = 0;
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                const std::wstring& sel = parts[i].Selected();
+                const size_t pStart = pOff;
+                const size_t pEnd = pOff + sel.size();
+                pOff = pEnd;
+
+                size_t firstIdx = static_cast<size_t>(-1);
+                size_t lastIdx = static_cast<size_t>(-1);
+                for (size_t mi = 0; mi < morphs.size(); ++mi)
+                {
+                    const size_t ms = morphSpans[mi].first;
+                    const size_t me = morphSpans[mi].second;
+                    if (me <= pStart) continue;
+                    if (ms >= pEnd) break;
+                    if (firstIdx == static_cast<size_t>(-1)) firstIdx = mi;
+                    lastIdx = mi;
+                }
+
+                if (firstIdx != static_cast<size_t>(-1))
+                {
+                    infos[i].first = morphs[firstIdx];
+                    infos[i].last = morphs[lastIdx];
+                    infos[i].valid = true;
+                }
+                else if (!sel.empty())
+                {
+                    auto local = analyzer.Analyze(sel);
+                    if (!local.empty())
+                    {
+                        infos[i].first = local.front();
+                        infos[i].last = local.back();
+                        infos[i].valid = true;
+                    }
+                }
+            }
+            return infos;
+        }
+
+        Bunsetsu MergeClauseGroup(
+            const std::vector<Bunsetsu>& parts,
+            const std::vector<PartMorphInfo>& infos,
+            size_t start,
+            size_t end,
+            const SkkDictionary* skk)
+        {
+            if (end - start == 1)
+                return parts[start];
+
+            Bunsetsu merged;
+            std::wstring topJoined;
+            for (size_t i = start; i < end; ++i)
+            {
+                merged.reading += parts[i].reading;
+                topJoined += parts[i].Selected();
+            }
+
+            constexpr size_t kMaxClauseCandidates = 28;
+            auto appendUnique = [&](const std::wstring& cand) {
+                if (cand.empty() || merged.candidates.size() >= kMaxClauseCandidates) return;
+                if (std::find(merged.candidates.begin(), merged.candidates.end(), cand)
+                    == merged.candidates.end())
+                {
+                    merged.candidates.push_back(cand);
+                }
+            };
+
+            // Candidate 0: always preserve the exact joined top conversion.
+            appendUnique(topJoined);
+
+            // Identify the leading content span (before the first function/trailing-punct part).
+            size_t contentEnd = start;
+            while (contentEnd < end)
+            {
+                const bool isFunc = infos[contentEnd].valid &&
+                    (IsFunctionPos(infos[contentEnd].first.pos) ||
+                     IsTrailingPunctOrCloseSurface(parts[contentEnd].reading));
+                if (isFunc && contentEnd > start)
+                    break;
+                ++contentEnd;
+            }
+
+            // If the content head spans multiple morphemes (e.g. 日本 + 語 + の),
+            // also query SKK for the joined content reading and attach the suffix tail.
+            if (skk && skk->IsLoaded() && contentEnd - start >= 2)
+            {
+                std::wstring contentReading;
+                for (size_t i = start; i < contentEnd; ++i)
+                    contentReading += parts[i].reading;
+                std::wstring tailTop;
+                for (size_t i = contentEnd; i < end; ++i)
+                    tailTop += parts[i].Selected();
+
+                auto skkHits = skk->Lookup(contentReading);
+                for (size_t k = 0; k < skkHits.size() && k < 10; ++k)
+                    appendUnique(skkHits[k] + tailTop);
+            }
+
+            // Expand alternatives for each content part (holding other parts at their top).
+            for (size_t pivot = start; pivot < contentEnd; ++pivot)
+            {
+                if (parts[pivot].candidates.size() <= 1) continue;
+
+                std::wstring prefixTop;
+                for (size_t i = start; i < pivot; ++i) prefixTop += parts[i].Selected();
+                std::wstring suffixTop;
+                for (size_t i = pivot + 1; i < end; ++i) suffixTop += parts[i].Selected();
+
+                size_t addedForPivot = 0;
+                for (const auto& alt : parts[pivot].candidates)
+                {
+                    if (addedForPivot >= 12) break;
+                    appendUnique(prefixTop + alt + suffixTop);
+                    ++addedForPivot;
+                }
+            }
+
+            // Always keep the literal hiragana reading as a reachable fallback.
+            appendUnique(merged.reading);
+            merged.selected = 0;
+            return merged;
+        }
+    } // anonymous namespace
+
+    std::vector<Bunsetsu> GroupIntoBunsetsu(std::vector<Bunsetsu> morphemeParts,
+                                            const MecabAnalyzer& analyzer,
+                                            const SkkDictionary* skk)
+    {
+        if (morphemeParts.size() <= 1 || !analyzer.IsReady())
+            return morphemeParts;
+
+        const auto infos = MapPartsToMorphemes(morphemeParts, analyzer);
+
+        struct ClauseRange
+        {
+            size_t start = 0;
+            size_t end = 0;
+            bool hasFunctionWord = false;
+            bool startsWithPrefix = false;
+            bool endsWithPrefix = false;
+            bool endsWithOpenBracket = false;
+            bool lastIsNoun = false;
+            bool lastIsSuruStem = false;
+            bool lastIsStandaloneTemporal = false;
+            size_t contentReadingLen = 0;
+        };
+
+        auto initClause = [&](size_t idx) -> ClauseRange {
+            ClauseRange c{};
+            c.start = idx;
+            c.end = idx + 1;
+            const auto& info = infos[idx];
+            const std::wstring& r = morphemeParts[idx].reading;
+            c.endsWithOpenBracket = IsOpenBracketSurface(r);
+            if (info.valid)
+            {
+                c.hasFunctionWord = IsFunctionPos(info.last.pos) || IsTrailingPunctOrCloseSurface(r);
+                c.startsWithPrefix = (info.first.pos == L"接頭辞");
+                c.endsWithPrefix = (info.last.pos == L"接頭辞");
+                c.lastIsNoun = (info.last.pos == L"名詞");
+                c.lastIsSuruStem = (info.last.pos == L"名詞" || info.last.pos == L"形状詞" ||
+                                    (c.startsWithPrefix && info.last.pos == L"動詞"));
+                c.lastIsStandaloneTemporal = c.lastIsNoun && IsStandaloneTemporalOrAdverbialNoun(r);
+            }
+            if (!c.hasFunctionWord)
+                c.contentReadingLen = r.size();
+            return c;
+        };
+
+        std::vector<ClauseRange> clauses;
+        clauses.push_back(initClause(0));
+
+        for (size_t i = 1; i < morphemeParts.size(); ++i)
+        {
+            ClauseRange& cur = clauses.back();
+            const auto& info = infos[i];
+            const std::wstring& r = morphemeParts[i].reading;
+
+            bool attach = false;
+            if (cur.endsWithOpenBracket)
+            {
+                attach = true;
+            }
+            else if (IsTrailingPunctOrCloseSurface(r))
+            {
+                attach = true;
+            }
+            else if (info.valid)
+            {
+                const std::wstring& nextFirstPos = info.first.pos;
+                if (IsFunctionPos(nextFirstPos))
+                {
+                    // Particles and auxiliaries attach to the preceding clause.
+                    attach = true;
+                }
+                else if (nextFirstPos == L"接尾辞" && !cur.hasFunctionWord)
+                {
+                    // Suffixes (さん / 的 / 人 / 円 / etc.) attach to the content stem.
+                    attach = true;
+                }
+                else if (cur.endsWithPrefix && !cur.hasFunctionWord && IsContentPosForPrefix(nextFirstPos))
+                {
+                    // Prefix (お / ご / 第 / 不 / etc.) attaches to the following content word.
+                    attach = true;
+                }
+                else if (cur.lastIsSuruStem && !cur.hasFunctionWord && IsSuruVerb(info.first))
+                {
+                    // Suru-verb compound (変換する / 確認します / お願いします).
+                    attach = true;
+                }
+                else if (cur.lastIsNoun && !cur.hasFunctionWord &&
+                         !cur.lastIsStandaloneTemporal &&
+                         nextFirstPos == L"名詞" &&
+                         !IsStandaloneTemporalOrAdverbialNoun(r) &&
+                         cur.contentReadingLen + r.size() <= 10)
+                {
+                    // Compound nouns (日本語 / 変換精度 / 東京都), bounded to avoid
+                    // gluing unrelated consecutive noun phrases together.
+                    attach = true;
+                }
+            }
+
+            if (attach)
+            {
+                cur.end = i + 1;
+                cur.endsWithOpenBracket = IsOpenBracketSurface(r);
+                if (info.valid)
+                {
+                    if (IsFunctionPos(info.last.pos) || IsTrailingPunctOrCloseSurface(r))
+                        cur.hasFunctionWord = true;
+                    cur.endsWithPrefix = (info.last.pos == L"接頭辞");
+                    cur.lastIsNoun = (info.last.pos == L"名詞");
+                    cur.lastIsSuruStem = (info.last.pos == L"名詞" || info.last.pos == L"形状詞" ||
+                                          (cur.startsWithPrefix && info.last.pos == L"動詞"));
+                    cur.lastIsStandaloneTemporal = cur.lastIsNoun && IsStandaloneTemporalOrAdverbialNoun(r);
+                }
+                if (!cur.hasFunctionWord)
+                    cur.contentReadingLen += r.size();
+            }
+            else
+            {
+                clauses.push_back(initClause(i));
+            }
+        }
+
+        std::vector<Bunsetsu> grouped;
+        grouped.reserve(clauses.size());
+        for (const auto& c : clauses)
+        {
+            grouped.push_back(MergeClauseGroup(morphemeParts, infos, c.start, c.end, skk));
+        }
+        return grouped;
+    }
 } // namespace bunsetsu

@@ -1726,6 +1726,25 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                         parts = bunsetsu::MergeByLearning(std::move(parts),
                                                           m_pLearning,
                                                           AppContext::Capture());
+                        for (auto& b : parts)
+                        {
+                            if (!b.reading.empty() && !b.candidates.empty())
+                            {
+                                b.candidates = m_pLearning->Reorder(b.reading, b.candidates);
+                                b.selected = 0;
+                            }
+                        }
+                    }
+                    // Group morphemes into natural Japanese bunsetsu (文節:
+                    // content word + suffixes/particles/auxiliaries) so clause
+                    // navigation, Ctrl+1..9 jump badges, and tint rotation align
+                    // with natural linguistic boundaries.
+                    parts = bunsetsu::GroupIntoBunsetsu(std::move(parts), *mecab, skk);
+                    if (m_pLearning)
+                    {
+                        parts = bunsetsu::MergeByLearning(std::move(parts),
+                                                          m_pLearning,
+                                                          AppContext::Capture());
                     }
                     std::wstring combined = bunsetsu::JoinSelected(parts);
                     swprintf_s(logbuf,

@@ -406,6 +406,7 @@ public partial class MainWindow : Window
 
             BunsetsuBadgesCheck.IsChecked = cfg.Bunsetsu.ShowBadges;
             BunsetsuTintRotationCheck.IsChecked = cfg.Bunsetsu.TintRotation;
+            BunsetsuHueStepSlider.Value = Math.Clamp(cfg.Bunsetsu.HueStepDeg, 0, 180);
             SelectComboByTag(ColorBlindModeCombo, DisplayAttributeStore.FormatColorBlindMode(cfg.Bunsetsu.ColorBlindMode));
         }
         finally
@@ -463,12 +464,19 @@ public partial class MainWindow : Window
             {
                 ShowBadges = BunsetsuBadgesCheck.IsChecked == true,
                 TintRotation = BunsetsuTintRotationCheck.IsChecked == true,
+                HueStepDeg = Math.Clamp((int)Math.Round(BunsetsuHueStepSlider.Value), 0, 180),
                 ColorBlindMode = DisplayAttributeStore.ParseColorBlindModeTag(GetSelectedTag(ColorBlindModeCombo))
             }
         };
     }
 
     private void DisplaySettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loadingDisplay) return;
+        RefreshDisplayPreview();
+    }
+
+    private void DisplaySliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_loadingDisplay) return;
         RefreshDisplayPreview();
@@ -507,6 +515,8 @@ public partial class MainWindow : Window
         InputTextHex.IsEnabled = cfg.Input.TextColorMode == ColorSettingMode.Fixed;
         InputBgHex.IsEnabled = cfg.Input.BgColorMode == ColorSettingMode.Fixed;
         InputUnderlineHex.IsEnabled = cfg.Input.UseUnderlineColor;
+        BunsetsuHueStepSlider.IsEnabled = cfg.Bunsetsu.TintRotation && cfg.Bunsetsu.ColorBlindMode == ColorBlindSupportMode.Off;
+        BunsetsuHueStepLabel.Text = $"{cfg.Bunsetsu.HueStepDeg}° / 文節";
 
         UpdateSwatch(FocusTextSwatch, cfg.Focus.TextColorMode == ColorSettingMode.Fixed, cfg.Focus.TextColorHex);
         UpdateSwatch(FocusBgSwatch, cfg.Focus.BgColorMode == ColorSettingMode.Fixed, cfg.Focus.BgColorHex);
@@ -589,7 +599,8 @@ public partial class MainWindow : Window
                 _ => isDarkApp ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xF3, 0xF4, 0xF6)
             };
 
-            Color slotBg = DisplayAttributeStore.ComputeBunsetsuSlotBg(baseBg, isDarkApp, slotIndex, cbMode);
+            Color slotBg = DisplayAttributeStore.ComputeBunsetsuSlotBg(
+                baseBg, isDarkApp, slotIndex, cbMode, cfg.Bunsetsu.HueStepDeg);
             resolvedBg = slotBg;
 
             if (cbMode != ColorBlindSupportMode.Off)

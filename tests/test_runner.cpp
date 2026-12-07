@@ -5317,3 +5317,76 @@ TEST(bunsetsu_segment_rotation_and_colorblind_support)
     EXPECT_TRUE(prop.stamps[1].start == 5 && prop.stamps[1].end == 8 && prop.stamps[1].atom == 200);
     EXPECT_TRUE(prop.stamps[2].start == 8 && prop.stamps[2].end == 11 && prop.stamps[2].atom == 102);
 }
+
+
+TEST(bunsetsu_natural_clause_grouping)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+
+    auto check = [&](const std::wstring& input, const std::vector<std::wstring>& expectedReadings) {
+        auto raw = bunsetsu::SplitMecab(input, *m, d);
+        const std::wstring rawJoined = bunsetsu::JoinSelected(raw);
+        auto grouped = bunsetsu::GroupIntoBunsetsu(raw, *m, d);
+        const std::wstring groupedJoined = bunsetsu::JoinSelected(grouped);
+
+        // Grouping must never alter the top joined conversion or drop reading chars.
+        EXPECT_EQ_W(groupedJoined, rawJoined);
+
+        std::wstring joinedReadings;
+        for (const auto& b : grouped) joinedReadings += b.reading;
+        EXPECT_EQ_W(joinedReadings, input);
+
+        EXPECT_TRUE(grouped.size() == expectedReadings.size());
+        for (size_t i = 0; i < expectedReadings.size() && i < grouped.size(); ++i)
+        {
+            EXPECT_EQ_W(grouped[i].reading, expectedReadings[i]);
+            EXPECT_TRUE(!grouped[i].candidates.empty());
+        }
+        return grouped;
+    };
+
+    // 1. Content word + particles/auxiliaries merge into natural clauses.
+    auto weather = check(L"きょうはいいてんきですね", {L"きょうは", L"いい", L"てんきですね"});
+    // Head alternatives (homophones + hiragana) remain selectable on the grouped clause.
+    EXPECT_TRUE(std::find(weather[0].candidates.begin(), weather[0].candidates.end(), L"きょうは")
+                != weather[0].candidates.end());
+
+    // 2. Compound noun + particle, noun + particle, noun + suru-verb.
+    check(L"にほんごのへんかんをてすとする", {L"にほんごの", L"へんかんを", L"てすとする"});
+
+    // 3. Prefix + noun + suru-verb + auxiliary stays a single clause.
+    check(L"おねがいします", {L"おねがいします"});
+
+    // 4. Standalone temporal noun ("きょう") does NOT glue onto the next noun ("かいぎ").
+    check(L"きょうかいぎがある", {L"きょう", L"かいぎが", L"ある"});
+
+    // 5. Suffix ("さん") + auxiliary ("です") stay attached to the stem ("たなか").
+    check(L"わたしのなまえはたなかさんです", {L"わたしの", L"なまえは", L"たなかさんです"});
+
+    // 6. Verb + auxiliary chain collapses to a single clause.
+    check(L"たべました", {L"たべました"});
+}
+
+
+TEST(bunsetsu_hue_step_rotation_and_clamping)
+{
+    const auto def = displayattributesettings::Default();
+    EXPECT_TRUE(def.bunsetsu.hueStepDeg == 30);
+
+    const auto step0 = displayattributesettings::Parse("bunsetsu.hue_step = 0\r\n");
+    const auto step60 = displayattributesettings::Parse("bunsetsu.hue_step = 60\r\n");
+    const auto stepOver = displayattributesettings::Parse("bunsetsu.hue_step = 999\r\n");
+    const auto stepNeg = displayattributesettings::Parse("bunsetsu.hue_step = -20\r\n");
+
+    EXPECT_TRUE(step0.bunsetsu.hueStepDeg == 0);
+    EXPECT_TRUE(step60.bunsetsu.hueStepDeg == 60);
+    EXPECT_TRUE(stepOver.bunsetsu.hueStepDeg == 180);
+    EXPECT_TRUE(stepNeg.bunsetsu.hueStepDeg == 0);
+
+    // Slot 0 has offset 0 * hueStep so it matches regardless of hueStepDeg;
+    // Slot 1 rotates hue by hueStepDeg and must produce a different color for 0 vs 60.
+    EXPECT_TRUE(step0.slots[0].crBk.cr == step60.slots[0].crBk.cr);
+    EXPECT_TRUE(step0.slots[1].crBk.cr != step60.slots[1].crBk.cr);
+}

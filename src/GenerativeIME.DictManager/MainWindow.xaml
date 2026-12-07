@@ -241,13 +241,21 @@
                                           Margin="0,0,0,8"
                                           Checked="DisplaySettingChanged" Unchecked="DisplaySettingChanged" />
                                 <CheckBox x:Name="BunsetsuTintRotationCheck"
-                                          Content="文節ごとに背景色の彩度を少しずつローテーションして境界を分かりやすくする"
-                                          Margin="0,0,0,10"
+                                          Content="文節ごとに背景色の色相・彩度をローテーションして境界を分かりやすくする"
+                                          Margin="0,0,0,8"
                                           Checked="DisplaySettingChanged" Unchecked="DisplaySettingChanged" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="22,0,0,10">
+                                    <TextBlock Text="色相ローテーション強度:" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                    <Slider x:Name="BunsetsuHueStepSlider" Width="200" Minimum="0" Maximum="180"
+                                            TickFrequency="15" SmallChange="5" LargeChange="15"
+                                            VerticalAlignment="Center" ValueChanged="DisplaySliderChanged" />
+                                    <TextBlock x:Name="BunsetsuHueStepLabel" Text="30° / 文節" FontSize="12"
+                                               FontWeight="SemiBold" VerticalAlignment="Center" Margin="10,0,0,0" MinWidth="78" />
+                                </StackPanel>
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="色弱サポート:" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,0" />
                                     <ComboBox x:Name="ColorBlindModeCombo" Width="320" SelectionChanged="DisplaySettingChanged">
-                                        <ComboBoxItem Content="オフ（標準の彩度ローテーション）" Tag="off" />
+                                        <ComboBoxItem Content="オフ（標準の色相・彩度ローテーション）" Tag="off" />
                                         <ComboBoxItem Content="カラーユニバーサルデザイン（CUD / Okabe-Ito＋下線）" Tag="cud" />
                                         <ComboBoxItem Content="高コントラスト（明度差＋実線/破線パターン）" Tag="high_contrast" />
                                     </ComboBox>

@@ -24,6 +24,7 @@ public sealed class BunsetsuVisualSettings
 {
     public bool ShowBadges { get; set; } = true;
     public bool TintRotation { get; set; } = true;
+    public int HueStepDeg { get; set; } = 30;
     public ColorBlindSupportMode ColorBlindMode { get; set; } = ColorBlindSupportMode.Off;
 }
 
@@ -245,6 +246,7 @@ public static class DisplayAttributeStore
         AppendSegment(sb, "input", cfg.Input);
         sb.Append("bunsetsu.badges=").AppendLine(cfg.Bunsetsu.ShowBadges ? "true" : "false");
         sb.Append("bunsetsu.tint_rotation=").AppendLine(cfg.Bunsetsu.TintRotation ? "true" : "false");
+        sb.Append("bunsetsu.hue_step=").AppendLine(Math.Clamp(cfg.Bunsetsu.HueStepDeg, 0, 180).ToString(CultureInfo.InvariantCulture));
         sb.Append("bunsetsu.colorblind_mode=").AppendLine(FormatColorBlindMode(cfg.Bunsetsu.ColorBlindMode));
 
         var tmp = path + ".tmp";
@@ -356,6 +358,11 @@ public static class DisplayAttributeStore
                 else if (lower is "false" or "0" or "no") target.TintRotation = false;
                 break;
 
+            case "hue_step":
+                if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out var deg))
+                    target.HueStepDeg = Math.Clamp(deg, 0, 180);
+                break;
+
             case "colorblind_mode":
                 if (lower is "off" or "none" or "default")
                     target.ColorBlindMode = ColorBlindSupportMode.Off;
@@ -441,7 +448,12 @@ public static class DisplayAttributeStore
     public static Color BestContrastText(Color bg) =>
         RelativeLuminance(bg) > 0.35 ? Color.FromRgb(0x11, 0x18, 0x27) : Colors.White;
 
-    public static Color ComputeBunsetsuSlotBg(Color baseBg, bool isDarkApp, int slotIndex, ColorBlindSupportMode mode)
+    public static Color ComputeBunsetsuSlotBg(
+        Color baseBg,
+        bool isDarkApp,
+        int slotIndex,
+        ColorBlindSupportMode mode,
+        int hueStepDeg = 30)
     {
         int idx = ((slotIndex % 6) + 6) % 6;
         if (mode == ColorBlindSupportMode.Cud)
@@ -474,26 +486,28 @@ public static class DisplayAttributeStore
                 : (idx % 2 == 0 ? Color.FromRgb(0xE5, 0xE7, 0xEB) : Color.FromRgb(0xBD, 0xC5, 0xD1));
         }
 
-        double[] satLevels = [0.16, 0.44, 0.26, 0.56, 0.20, 0.48];
-        double[] lightOffsets = [0.00, 0.06, 0.02, 0.09, 0.04, 0.07];
+        double[] satLevels = [0.26, 0.48, 0.32, 0.56, 0.28, 0.50];
+        double[] lightOffsets = [0.00, 0.05, 0.02, 0.07, 0.03, 0.06];
+        double clampedHueStep = Math.Clamp(hueStepDeg, 0, 180);
 
         RgbToHsl(baseBg, out double h, out double s, out double l);
         if (s < 0.06)
         {
-            h = 215.0;
+            double targetH = (215.0 + idx * clampedHueStep) % 360.0;
             double targetS = satLevels[idx];
             double targetL = l < 0.14
-                ? 0.12 + lightOffsets[idx] * 1.4
+                ? 0.17 + lightOffsets[idx] * 1.1
                 : l > 0.88
-                    ? 0.90 - lightOffsets[idx] * 1.2
-                    : Math.Clamp(l + (idx % 2 == 0 ? -0.03 : 0.05), 0.12, 0.90);
-            return HslToRgb(h, targetS, targetL);
+                    ? 0.89 - lightOffsets[idx] * 1.1
+                    : Math.Clamp(l + (idx % 2 == 0 ? -0.03 : 0.05), 0.15, 0.90);
+            return HslToRgb(targetH, targetS, targetL);
         }
 
-        double satDelta = (satLevels[idx] - 0.30) * 0.95;
-        double outS = Math.Clamp(s + satDelta, 0.10, 0.95);
+        double outH = (h + idx * clampedHueStep) % 360.0;
+        double satDelta = (satLevels[idx] - 0.36) * 0.85;
+        double outS = Math.Clamp(s + satDelta, 0.14, 0.95);
         double lDir = l < 0.5 ? 1.0 : -1.0;
-        double outL = Math.Clamp(l + lDir * lightOffsets[idx], 0.10, 0.92);
-        return HslToRgb(h, outS, outL);
+        double outL = Math.Clamp(l + lDir * lightOffsets[idx], 0.12, 0.92);
+        return HslToRgb(outH, outS, outL);
     }
 }

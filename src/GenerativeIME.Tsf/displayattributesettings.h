@@ -36,6 +36,7 @@ struct BunsetsuVisualSpec
 {
     bool showBadges = true;
     bool tintRotation = true;
+    int hueStepDeg = 30; // Degrees added to hue per bunsetsu step (0..180)
     ColorBlindMode colorBlindMode = ColorBlindMode::Off;
 };
 
@@ -215,9 +216,15 @@ inline COLORREF BestContrastText(COLORREF bg)
 }
 
 // Computes the background color for a non-focused bunsetsu slot (0..kBunsetsuSlotCount-1).
-// Adjacent slots intentionally alternate lower/higher saturation (or palette hue/luminance
-// in colorblind-support modes) so clause boundaries remain clearly distinguishable.
-inline COLORREF ComputeBunsetsuSlotBg(COLORREF baseBg, bool isDarkApp, size_t slotIndex, ColorBlindMode mode)
+// Adjacent slots rotate hue by `hueStepDeg` degrees per step and alternate saturation
+// (or use palette hue/luminance in colorblind-support modes) so clause boundaries
+// remain clearly distinguishable.
+inline COLORREF ComputeBunsetsuSlotBg(
+    COLORREF baseBg,
+    bool isDarkApp,
+    size_t slotIndex,
+    ColorBlindMode mode,
+    int hueStepDeg = 30)
 {
     const size_t idx = slotIndex % kBunsetsuSlotCount;
 
@@ -268,49 +275,50 @@ inline COLORREF ComputeBunsetsuSlotBg(COLORREF baseBg, bool isDarkApp, size_t sl
         return isDarkApp ? kHcDark[idx] : kHcLight[idx];
     }
 
-    // Standard saturation rotation around baseBg.
-    // Interleaved levels ensure adjacent clauses always have a noticeable step.
+    // Standard hue + saturation rotation around baseBg.
+    // Interleaved saturation levels ensure adjacent clauses still differ even when hueStepDeg == 0.
     static constexpr std::array<double, kBunsetsuSlotCount> kSatLevels = {
-        0.16, 0.44, 0.26, 0.56, 0.20, 0.48
+        0.26, 0.48, 0.32, 0.56, 0.28, 0.50
     };
     static constexpr std::array<double, kBunsetsuSlotCount> kLightOffsets = {
-        0.00, 0.06, 0.02, 0.09, 0.04, 0.07
+        0.00, 0.05, 0.02, 0.07, 0.03, 0.06
     };
 
+    const double clampedHueStep = static_cast<double>(std::clamp(hueStepDeg, 0, 180));
     double h = 0.0, s = 0.0, l = 0.0;
     RgbToHsl(baseBg, h, s, l);
 
-    // If baseBg is achromatic (black/white/gray), seed a calm slate-blue hue so
-    // saturation rotation visibly separates bunsetsu boundaries.
+    // If baseBg is achromatic (black/white/gray), seed a calm slate-blue hue (215 deg)
+    // and rotate hue + saturation per slot so every clause tint is visibly distinct.
     if (s < 0.06)
     {
-        h = 215.0;
+        const double targetH = std::fmod(215.0 + static_cast<double>(idx) * clampedHueStep, 360.0);
         const double targetS = kSatLevels[idx];
         double targetL = l;
         if (l < 0.14)
         {
-            // Near-black base: lift luminance slightly into a rich dark tint.
-            targetL = 0.12 + kLightOffsets[idx] * 1.4;
+            // Near-black base: lift luminance into a rich dark tint so hue is legible.
+            targetL = 0.17 + kLightOffsets[idx] * 1.1;
         }
         else if (l > 0.88)
         {
-            // Near-white base: lower luminance slightly into a soft pastel tint.
-            targetL = 0.90 - kLightOffsets[idx] * 1.2;
+            // Near-white base: lower luminance into a soft pastel tint.
+            targetL = 0.89 - kLightOffsets[idx] * 1.1;
         }
         else
         {
-            targetL = std::clamp(l + ((idx % 2 == 0) ? -0.03 : 0.05), 0.12, 0.90);
+            targetL = std::clamp(l + ((idx % 2 == 0) ? -0.03 : 0.05), 0.15, 0.90);
         }
-        return HslToRgb(h, targetS, targetL);
+        return HslToRgb(targetH, targetS, targetL);
     }
 
-    // Chromatic base: preserve the user's hue and rotate saturation (with a
-    // gentle luminance step so even high-saturation bases show clear boundaries).
-    const double satDelta = (kSatLevels[idx] - 0.30) * 0.95;
-    const double targetS = std::clamp(s + satDelta, 0.10, 0.95);
+    // Chromatic base: rotate hue by `hueStepDeg` per slot and alternate saturation.
+    const double targetH = std::fmod(h + static_cast<double>(idx) * clampedHueStep, 360.0);
+    const double satDelta = (kSatLevels[idx] - 0.36) * 0.85;
+    const double targetS = std::clamp(s + satDelta, 0.14, 0.95);
     const double lDir = (l < 0.5) ? 1.0 : -1.0;
-    const double targetL = std::clamp(l + lDir * kLightOffsets[idx], 0.10, 0.92);
-    return HslToRgb(h, targetS, targetL);
+    const double targetL = std::clamp(l + lDir * kLightOffsets[idx], 0.12, 0.92);
+    return HslToRgb(targetH, targetS, targetL);
 }
 
 inline TF_DISPLAYATTRIBUTE ResolveBunsetsuFocus(const DisplayAttributeSpecSet& spec, bool isDarkApp)
@@ -353,7 +361,8 @@ inline TF_DISPLAYATTRIBUTE ResolveBunsetsuSlot(
     const COLORREF baseBg = (base.crBk.type == TF_CT_COLORREF)
         ? base.crBk.cr
         : (isDarkApp ? RGB(0x1E, 0x1E, 0x1E) : RGB(0xF3, 0xF4, 0xF6));
-    const COLORREF slotBg = ComputeBunsetsuSlotBg(baseBg, isDarkApp, slotIndex, spec.bunsetsu.colorBlindMode);
+    const COLORREF slotBg = ComputeBunsetsuSlotBg(
+        baseBg, isDarkApp, slotIndex, spec.bunsetsu.colorBlindMode, spec.bunsetsu.hueStepDeg);
 
     TF_DISPLAYATTRIBUTE out = base;
     out.crBk = MakeColorRef(slotBg);
@@ -580,6 +589,17 @@ inline DisplayAttributeSpecSet ParseSpec(std::string_view content)
             {
                 BOOL b = TRUE;
                 if (ParseBool(val, b)) result.bunsetsu.tintRotation = (b != FALSE);
+            }
+            else if (field == "hue_step")
+            {
+                const std::string s = TrimAscii(val);
+                if (!s.empty())
+                {
+                    char* endPtr = nullptr;
+                    const long parsed = std::strtol(s.c_str(), &endPtr, 10);
+                    if (endPtr && *endPtr == '\0')
+                        result.bunsetsu.hueStepDeg = std::clamp(static_cast<int>(parsed), 0, 180);
+                }
             }
             else if (field == "colorblind_mode")
             {
