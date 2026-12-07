@@ -34,6 +34,7 @@ constexpr UINT WM_DEBERTA_REORDER_DONE = WM_USER + 7;
 constexpr UINT WM_BUNSETSU_DEBERTA_REORDER_DONE = WM_USER + 8;
 constexpr UINT WM_CONTEXT_PREDICTION_DONE = WM_USER + 9;
 constexpr UINT WM_CONTINUATION_RANKING_DONE = WM_USER + 10;
+constexpr UINT WM_DEFERRED_START_COMPOSITION = WM_USER + 11;
 constexpr UINT_PTR kPredictionTimer = 1;
 // WM_USER + 1, +4, +5, +6 were the Ollama request-done family. Removed in
 // Phase 4 (Ollama撤去). Slot ids are not renumbered so a message that
@@ -4050,6 +4051,11 @@ LRESULT CALLBACK CTextService::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             self->HandleContinuationRanking(reinterpret_cast<PendingContinuationRanking*>(lParam));
             return 0;
         }
+        if (msg == WM_DEFERRED_START_COMPOSITION)
+        {
+            self->FlushDeferredCompositionStart();
+            return 0;
+        }
         if (msg == WM_DEBERTA_REORDER_DONE)
         {
             self->HandleDebertaReorderDone(reinterpret_cast<PendingDebertaReorderRequest*>(lParam));
@@ -4420,7 +4426,11 @@ bool CTextService::ShouldEat(WPARAM wParam) const
     if (wParam == VK_BACK && !m_pComposition && m_romajiBuffer.empty()
         && !m_backspaceWatchBuffer.empty())
         return true;
-    if ((wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_SPACE) && m_pComposition) return true;
+    if ((wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_SPACE)
+        && (m_pComposition ||
+            (m_deferredRomajiStart && !m_romajiBuffer.empty() &&
+             !romaji::Convert(m_romajiBuffer).hira.empty())))
+        return true;
     if (m_pCandWnd && m_pCandWnd->IsVisible())
     {
         if (wParam == VK_UP || wParam == VK_DOWN) return true;
@@ -4508,6 +4518,29 @@ void CTextService::DiscardUnattachedInput()
     if (!m_pComposition) m_romajiBuffer.clear();
 }
 
+void CTextService::FlushDeferredCompositionStart()
+{
+    if (!m_deferredRomajiStart || !m_deferredRomajiContext || m_romajiBuffer.empty() || m_pComposition)
+        return;
+    const auto pending = romaji::Convert(m_romajiBuffer);
+    if (pending.hira.empty())
+        return;
+
+    ITfContext* ctx = m_deferredRomajiContext;
+    ctx->AddRef();
+    ClearDeferredRomajiStart();
+
+    std::wstring display = DisplayForMode(m_romajiBuffer, m_imeMode);
+    if (!display.empty())
+    {
+        ScanDocumentVocab(ctx);
+        TryCaptureClosingBracket(ctx);
+        RequestEditSession(ctx, EditAction::StartAndUpdate, display);
+        UpdatePrediction(ctx);
+    }
+    ctx->Release();
+}
+
 STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
 {
     if (!fForeground)
@@ -4528,7 +4561,10 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
         DiscardUnattachedInput();
         return S_OK;
     }
-    if ((m_pendingRomajiRange || m_deferredRomajiStart) &&
+    const bool deferredHasKana =
+        m_deferredRomajiStart && !m_romajiBuffer.empty() &&
+        !romaji::Convert(m_romajiBuffer).hira.empty();
+    if ((m_pendingRomajiRange || (m_deferredRomajiStart && !deferredHasKana)) &&
         (GetKeyState(VK_CONTROL) < 0 || wParam == VK_RETURN || wParam == VK_ESCAPE ||
          wParam == VK_BACK || wParam == VK_DELETE || wParam == VK_LEFT ||
          wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN ||
@@ -4560,6 +4596,15 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     {
         ClearDeferredRomajiStart();
         m_romajiBuffer.clear();
+    }
+    // If a deferred kana composition start (scheduled via PostMessage after an
+    // implicit commit) has not flushed yet and a non-alpha key arrives first
+    // (e.g. fast Space/Enter/Backspace right after a vowel), open the
+    // composition synchronously now so the key operates on it cleanly.
+    if (m_deferredRomajiStart && !IsAlphaKey(wParam) &&
+        !m_romajiBuffer.empty() && !romaji::Convert(m_romajiBuffer).hira.empty())
+    {
+        FlushDeferredCompositionStart();
     }
 
     if (m_pendingRomajiRange)
@@ -4755,6 +4800,23 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                     if (pic) pic->AddRef();
                 }
                 OutputDebugStringW(L"[GenerativeIME] Deferred composition start until romaji produces kana\n");
+                *pfEaten = TRUE;
+                return S_OK;
+            }
+            if (committed && !pending.hira.empty() && pic && m_hwndMsg)
+            {
+                // Even when the first key after an implicit commit is a vowel
+                // (e.g. 「田中」+ 'a' → 「あ」), starting a new composition in
+                // the same OnKeyDown right after EndComposition causes hosts
+                // like Zed (GPUI) to immediately terminate/commit that first
+                // kana. Deferring StartAndUpdate to the next message-pump turn
+                // lets EndComposition settle first without dropping the kana.
+                ClearDeferredRomajiStart();
+                m_deferredRomajiStart = true;
+                m_deferredRomajiContext = pic;
+                pic->AddRef();
+                PostMessageW(m_hwndMsg, WM_DEFERRED_START_COMPOSITION, 0, 0);
+                OutputDebugStringW(L"[GenerativeIME] Deferred post-commit kana composition start to next tick\n");
                 *pfEaten = TRUE;
                 return S_OK;
             }

@@ -214,6 +214,7 @@ private:
         if (m_deferredRomajiContext) m_deferredRomajiContext->Release();
         m_deferredRomajiContext = nullptr;
     }
+    void FlushDeferredCompositionStart();
     bool m_deferredRomajiStart = false;
     ITfContext* m_deferredRomajiContext = nullptr;
 

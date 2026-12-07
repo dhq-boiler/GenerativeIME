@@ -552,6 +552,61 @@ static int Run()
         service->m_pCandWnd = nullptr;
         service->Release();
     }
+    // Regression: Zed ("たなか" -> Space -> "田中" -> without Enter, type "あうと").
+    // Starting a vowel composition in the same OnKeyDown right after EndComposition
+    // caused Zed to commit 「あ」 immediately and only compose 「うと」. Deferring
+    // the post-commit vowel start to WM_DEFERRED_START_COMPOSITION keeps 「あ」 in
+    // the new composition both when flushed between keys and when typed rapidly.
+    for (bool flushBeforeNextKey : {true, false})
+    {
+        Composition composition;
+        CCandidateWindow candidates;
+        HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        auto* service = new CTextService();
+        service->m_hwndMsg = receiver;
+        service->SetComposition(&composition);
+        service->m_pCandWnd = &candidates;
+        service->m_romajiBuffer = L"tanaka";
+        service->m_lastReading = L"たなか";
+        service->m_compositionConverted = TRUE;
+        candidates.SetCandidates({L"田中"});
+        BOOL eaten = FALSE;
+        bool ok = true;
+
+        // 'a' triggers implicit commit of 「田中」 and defers 「あ」 start to next tick.
+        service->OnKeyDown(&input, 'A', 0, &eaten);
+        service->SetComposition(nullptr);
+        MSG deferredMsg{};
+        const bool gotDeferredMsg = receiver &&
+            PeekMessageW(&deferredMsg, receiver, WM_DEFERRED_START_COMPOSITION, WM_DEFERRED_START_COMPOSITION, PM_REMOVE);
+        ok = ok && eaten && gotDeferredMsg
+            && service->m_lastCommittedText == L"田中"
+            && service->m_deferredRomajiStart
+            && service->m_romajiBuffer == L"a";
+
+        if (flushBeforeNextKey)
+        {
+            service->FlushDeferredCompositionStart();
+            ok = ok && !service->m_deferredRomajiStart && service->m_romajiBuffer == L"a";
+        }
+
+        for (WPARAM key : {static_cast<WPARAM>('U'), static_cast<WPARAM>('T'), static_cast<WPARAM>('O')})
+        {
+            service->OnKeyDown(&input, key, 0, &eaten);
+            ok = ok && eaten;
+        }
+        ok = ok && !service->m_deferredRomajiStart
+            && service->m_romajiBuffer == L"auto"
+            && romaji::Convert(service->m_romajiBuffer).hira == L"あうと";
+
+        ++total; failed += !ok;
+        std::printf("%s implicit commit followed by vowel keeps full kana, flush=%d\n",
+                    ok ? "PASS" : "FAIL", flushBeforeNextKey ? 1 : 0);
+        service->m_hwndMsg = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+        if (receiver) DestroyWindow(receiver);
+    }
     for (WPARAM key : {VK_ESCAPE, VK_LEFT, VK_BACK})
     {
         auto* service = new CTextService();
