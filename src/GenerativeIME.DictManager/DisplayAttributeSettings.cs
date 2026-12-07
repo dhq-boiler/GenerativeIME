@@ -5,11 +5,19 @@ using System.Windows.Media;
 
 namespace GenerativeIME.DictManager;
 
+public enum ColorSettingMode
+{
+    None,
+    Invert,
+    InvertBg,
+    Fixed
+}
+
 public sealed class SegmentDisplayStyle
 {
-    public bool UseTextColor { get; set; }
+    public ColorSettingMode TextColorMode { get; set; } = ColorSettingMode.None;
     public string TextColorHex { get; set; } = "#FFFFFF";
-    public bool UseBgColor { get; set; }
+    public ColorSettingMode BgColorMode { get; set; } = ColorSettingMode.None;
     public string BgColorHex { get; set; } = "#000000";
     public string UnderlineStyle { get; set; } = "none";
     public bool UnderlineBold { get; set; }
@@ -26,9 +34,9 @@ public sealed class DisplayAttributeConfig
     {
         Focus = new SegmentDisplayStyle
         {
-            UseTextColor = true,
+            TextColorMode = ColorSettingMode.Fixed,
             TextColorHex = "#FFFFFF",
-            UseBgColor = true,
+            BgColorMode = ColorSettingMode.Fixed,
             BgColorHex = "#0066CC",
             UnderlineStyle = "none",
             UnderlineBold = false,
@@ -37,9 +45,35 @@ public sealed class DisplayAttributeConfig
         },
         Input = new SegmentDisplayStyle
         {
-            UseTextColor = true,
+            TextColorMode = ColorSettingMode.Fixed,
             TextColorHex = "#FFFFFF",
-            UseBgColor = true,
+            BgColorMode = ColorSettingMode.Fixed,
+            BgColorHex = "#000000",
+            UnderlineStyle = "none",
+            UnderlineBold = false,
+            UseUnderlineColor = false,
+            UnderlineColorHex = "#0000FF"
+        }
+    };
+
+    public static DisplayAttributeConfig InvertedAppearancePreset() => new()
+    {
+        Focus = new SegmentDisplayStyle
+        {
+            TextColorMode = ColorSettingMode.Fixed,
+            TextColorHex = "#FFFFFF",
+            BgColorMode = ColorSettingMode.Fixed,
+            BgColorHex = "#0066CC",
+            UnderlineStyle = "none",
+            UnderlineBold = false,
+            UseUnderlineColor = false,
+            UnderlineColorHex = "#0066CC"
+        },
+        Input = new SegmentDisplayStyle
+        {
+            TextColorMode = ColorSettingMode.InvertBg,
+            TextColorHex = "#FFFFFF",
+            BgColorMode = ColorSettingMode.Invert,
             BgColorHex = "#000000",
             UnderlineStyle = "none",
             UnderlineBold = false,
@@ -52,9 +86,9 @@ public sealed class DisplayAttributeConfig
     {
         Focus = new SegmentDisplayStyle
         {
-            UseTextColor = false,
+            TextColorMode = ColorSettingMode.None,
             TextColorHex = "#FFFFFF",
-            UseBgColor = false,
+            BgColorMode = ColorSettingMode.None,
             BgColorHex = "#0066CC",
             UnderlineStyle = "squiggle",
             UnderlineBold = true,
@@ -63,9 +97,9 @@ public sealed class DisplayAttributeConfig
         },
         Input = new SegmentDisplayStyle
         {
-            UseTextColor = false,
+            TextColorMode = ColorSettingMode.None,
             TextColorHex = "#FFFFFF",
-            UseBgColor = false,
+            BgColorMode = ColorSettingMode.None,
             BgColorHex = "#000000",
             UnderlineStyle = "solid",
             UnderlineBold = false,
@@ -183,7 +217,7 @@ public static class DisplayAttributeStore
 
         var sb = new StringBuilder();
         sb.AppendLine("# GenerativeIME composition display attributes");
-        sb.AppendLine("# Color format: #RRGGBB or none");
+        sb.AppendLine("# Color format: #RRGGBB | invert | invert_bg | none");
         sb.AppendLine("# Underline format: none | solid | dot | dash | squiggle");
         AppendSegment(sb, "focus", cfg.Focus);
         AppendSegment(sb, "input", cfg.Input);
@@ -201,11 +235,19 @@ public static class DisplayAttributeStore
             case "text":
                 if (lower is "none" or "default")
                 {
-                    target.UseTextColor = false;
+                    target.TextColorMode = ColorSettingMode.None;
+                }
+                else if (lower is "invert" or "inverted")
+                {
+                    target.TextColorMode = ColorSettingMode.Invert;
+                }
+                else if (lower is "invert_bg" or "invertbg")
+                {
+                    target.TextColorMode = ColorSettingMode.InvertBg;
                 }
                 else if (TryNormalizeHex(val, out var hex))
                 {
-                    target.UseTextColor = true;
+                    target.TextColorMode = ColorSettingMode.Fixed;
                     target.TextColorHex = hex;
                 }
                 break;
@@ -213,11 +255,15 @@ public static class DisplayAttributeStore
             case "bg":
                 if (lower is "none" or "default")
                 {
-                    target.UseBgColor = false;
+                    target.BgColorMode = ColorSettingMode.None;
+                }
+                else if (lower is "invert" or "inverted")
+                {
+                    target.BgColorMode = ColorSettingMode.Invert;
                 }
                 else if (TryNormalizeHex(val, out var hex))
                 {
-                    target.UseBgColor = true;
+                    target.BgColorMode = ColorSettingMode.Fixed;
                     target.BgColorHex = hex;
                 }
                 break;
@@ -248,10 +294,18 @@ public static class DisplayAttributeStore
         }
     }
 
+    private static string FormatColor(ColorSettingMode mode, string hex) => mode switch
+    {
+        ColorSettingMode.Invert => "invert",
+        ColorSettingMode.InvertBg => "invert_bg",
+        ColorSettingMode.Fixed when TryNormalizeHex(hex, out var norm) => norm,
+        _ => "none"
+    };
+
     private static void AppendSegment(StringBuilder sb, string prefix, SegmentDisplayStyle s)
     {
-        var textVal = s.UseTextColor && TryNormalizeHex(s.TextColorHex, out var tHex) ? tHex : "none";
-        var bgVal = s.UseBgColor && TryNormalizeHex(s.BgColorHex, out var bHex) ? bHex : "none";
+        var textVal = FormatColor(s.TextColorMode, s.TextColorHex);
+        var bgVal = FormatColor(s.BgColorMode, s.BgColorHex);
         var ulStyle = ValidUnderlines.Contains(s.UnderlineStyle) ? s.UnderlineStyle : "none";
         var ulColor = s.UseUnderlineColor && TryNormalizeHex(s.UnderlineColorHex, out var uHex) ? uHex : "none";
 

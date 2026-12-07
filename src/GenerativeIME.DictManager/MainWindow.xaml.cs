@@ -365,25 +365,41 @@ public partial class MainWindow : Window
         ApplyDisplayConfigToUi(DisplayAttributeStore.Load());
     }
 
+    private static string ColorModeToTag(ColorSettingMode mode) => mode switch
+    {
+        ColorSettingMode.Invert => "invert",
+        ColorSettingMode.InvertBg => "invert_bg",
+        ColorSettingMode.Fixed => "fixed",
+        _ => "none"
+    };
+
+    private static ColorSettingMode TagToColorMode(string? tag) => tag?.ToLowerInvariant() switch
+    {
+        "invert" => ColorSettingMode.Invert,
+        "invert_bg" => ColorSettingMode.InvertBg,
+        "fixed" => ColorSettingMode.Fixed,
+        _ => ColorSettingMode.None
+    };
+
     private void ApplyDisplayConfigToUi(DisplayAttributeConfig cfg)
     {
         _loadingDisplay = true;
         try
         {
-            FocusUseTextCheck.IsChecked = cfg.Focus.UseTextColor;
+            SelectComboByTag(FocusTextModeCombo, ColorModeToTag(cfg.Focus.TextColorMode));
             FocusTextHex.Text = cfg.Focus.TextColorHex;
-            FocusUseBgCheck.IsChecked = cfg.Focus.UseBgColor;
+            SelectComboByTag(FocusBgModeCombo, ColorModeToTag(cfg.Focus.BgColorMode));
             FocusBgHex.Text = cfg.Focus.BgColorHex;
-            SelectUnderlineCombo(FocusUnderlineCombo, cfg.Focus.UnderlineStyle);
+            SelectComboByTag(FocusUnderlineCombo, cfg.Focus.UnderlineStyle);
             FocusUnderlineBoldCheck.IsChecked = cfg.Focus.UnderlineBold;
             FocusUseUnderlineColorCheck.IsChecked = cfg.Focus.UseUnderlineColor;
             FocusUnderlineHex.Text = cfg.Focus.UnderlineColorHex;
 
-            InputUseTextCheck.IsChecked = cfg.Input.UseTextColor;
+            SelectComboByTag(InputTextModeCombo, ColorModeToTag(cfg.Input.TextColorMode));
             InputTextHex.Text = cfg.Input.TextColorHex;
-            InputUseBgCheck.IsChecked = cfg.Input.UseBgColor;
+            SelectComboByTag(InputBgModeCombo, ColorModeToTag(cfg.Input.BgColorMode));
             InputBgHex.Text = cfg.Input.BgColorHex;
-            SelectUnderlineCombo(InputUnderlineCombo, cfg.Input.UnderlineStyle);
+            SelectComboByTag(InputUnderlineCombo, cfg.Input.UnderlineStyle);
             InputUnderlineBoldCheck.IsChecked = cfg.Input.UnderlineBold;
             InputUseUnderlineColorCheck.IsChecked = cfg.Input.UseUnderlineColor;
             InputUnderlineHex.Text = cfg.Input.UnderlineColorHex;
@@ -395,7 +411,7 @@ public partial class MainWindow : Window
         RefreshDisplayPreview();
     }
 
-    private static void SelectUnderlineCombo(ComboBox combo, string tag)
+    private static void SelectComboByTag(ComboBox combo, string tag)
     {
         foreach (var item in combo.Items.OfType<ComboBoxItem>())
         {
@@ -408,7 +424,7 @@ public partial class MainWindow : Window
         combo.SelectedIndex = 0;
     }
 
-    private static string GetSelectedUnderlineTag(ComboBox combo)
+    private static string GetSelectedTag(ComboBox combo)
     {
         return (combo.SelectedItem as ComboBoxItem)?.Tag as string ?? "none";
     }
@@ -419,22 +435,22 @@ public partial class MainWindow : Window
         {
             Focus = new SegmentDisplayStyle
             {
-                UseTextColor = FocusUseTextCheck.IsChecked == true,
+                TextColorMode = TagToColorMode(GetSelectedTag(FocusTextModeCombo)),
                 TextColorHex = FocusTextHex.Text.Trim(),
-                UseBgColor = FocusUseBgCheck.IsChecked == true,
+                BgColorMode = TagToColorMode(GetSelectedTag(FocusBgModeCombo)),
                 BgColorHex = FocusBgHex.Text.Trim(),
-                UnderlineStyle = GetSelectedUnderlineTag(FocusUnderlineCombo),
+                UnderlineStyle = GetSelectedTag(FocusUnderlineCombo),
                 UnderlineBold = FocusUnderlineBoldCheck.IsChecked == true,
                 UseUnderlineColor = FocusUseUnderlineColorCheck.IsChecked == true,
                 UnderlineColorHex = FocusUnderlineHex.Text.Trim()
             },
             Input = new SegmentDisplayStyle
             {
-                UseTextColor = InputUseTextCheck.IsChecked == true,
+                TextColorMode = TagToColorMode(GetSelectedTag(InputTextModeCombo)),
                 TextColorHex = InputTextHex.Text.Trim(),
-                UseBgColor = InputUseBgCheck.IsChecked == true,
+                BgColorMode = TagToColorMode(GetSelectedTag(InputBgModeCombo)),
                 BgColorHex = InputBgHex.Text.Trim(),
-                UnderlineStyle = GetSelectedUnderlineTag(InputUnderlineCombo),
+                UnderlineStyle = GetSelectedTag(InputUnderlineCombo),
                 UnderlineBold = InputUnderlineBoldCheck.IsChecked == true,
                 UseUnderlineColor = InputUseUnderlineColorCheck.IsChecked == true,
                 UnderlineColorHex = InputUnderlineHex.Text.Trim()
@@ -458,10 +474,10 @@ public partial class MainWindow : Window
         {
             switch (parts[0])
             {
-                case "FocusText": FocusUseTextCheck.IsChecked = true; FocusTextHex.Text = parts[1]; break;
-                case "FocusBg":   FocusUseBgCheck.IsChecked = true; FocusBgHex.Text = parts[1]; break;
-                case "InputText": InputUseTextCheck.IsChecked = true; InputTextHex.Text = parts[1]; break;
-                case "InputBg":   InputUseBgCheck.IsChecked = true; InputBgHex.Text = parts[1]; break;
+                case "FocusText": SelectComboByTag(FocusTextModeCombo, "fixed"); FocusTextHex.Text = parts[1]; break;
+                case "FocusBg":   SelectComboByTag(FocusBgModeCombo, "fixed"); FocusBgHex.Text = parts[1]; break;
+                case "InputText": SelectComboByTag(InputTextModeCombo, "fixed"); InputTextHex.Text = parts[1]; break;
+                case "InputBg":   SelectComboByTag(InputBgModeCombo, "fixed"); InputBgHex.Text = parts[1]; break;
             }
         }
         finally
@@ -475,26 +491,26 @@ public partial class MainWindow : Window
     {
         var cfg = ReadDisplayConfigFromUi();
 
-        FocusTextHex.IsEnabled = cfg.Focus.UseTextColor;
-        FocusBgHex.IsEnabled = cfg.Focus.UseBgColor;
+        FocusTextHex.IsEnabled = cfg.Focus.TextColorMode == ColorSettingMode.Fixed;
+        FocusBgHex.IsEnabled = cfg.Focus.BgColorMode == ColorSettingMode.Fixed;
         FocusUnderlineHex.IsEnabled = cfg.Focus.UseUnderlineColor;
-        InputTextHex.IsEnabled = cfg.Input.UseTextColor;
-        InputBgHex.IsEnabled = cfg.Input.UseBgColor;
+        InputTextHex.IsEnabled = cfg.Input.TextColorMode == ColorSettingMode.Fixed;
+        InputBgHex.IsEnabled = cfg.Input.BgColorMode == ColorSettingMode.Fixed;
         InputUnderlineHex.IsEnabled = cfg.Input.UseUnderlineColor;
 
-        UpdateSwatch(FocusTextSwatch, cfg.Focus.UseTextColor, cfg.Focus.TextColorHex);
-        UpdateSwatch(FocusBgSwatch, cfg.Focus.UseBgColor, cfg.Focus.BgColorHex);
+        UpdateSwatch(FocusTextSwatch, cfg.Focus.TextColorMode == ColorSettingMode.Fixed, cfg.Focus.TextColorHex);
+        UpdateSwatch(FocusBgSwatch, cfg.Focus.BgColorMode == ColorSettingMode.Fixed, cfg.Focus.BgColorHex);
         UpdateSwatch(FocusUnderlineSwatch, cfg.Focus.UseUnderlineColor, cfg.Focus.UnderlineColorHex);
-        UpdateSwatch(InputTextSwatch, cfg.Input.UseTextColor, cfg.Input.TextColorHex);
-        UpdateSwatch(InputBgSwatch, cfg.Input.UseBgColor, cfg.Input.BgColorHex);
+        UpdateSwatch(InputTextSwatch, cfg.Input.TextColorMode == ColorSettingMode.Fixed, cfg.Input.TextColorHex);
+        UpdateSwatch(InputBgSwatch, cfg.Input.BgColorMode == ColorSettingMode.Fixed, cfg.Input.BgColorHex);
         UpdateSwatch(InputUnderlineSwatch, cfg.Input.UseUnderlineColor, cfg.Input.UnderlineColorHex);
 
-        ApplyRunStyle(PreviewLightPre, cfg.Input, Color.FromRgb(0x11, 0x18, 0x27));
-        ApplyRunStyle(PreviewLightFocus, cfg.Focus, Color.FromRgb(0x11, 0x18, 0x27));
-        ApplyRunStyle(PreviewLightPost, cfg.Input, Color.FromRgb(0x11, 0x18, 0x27));
-        ApplyRunStyle(PreviewDarkPre, cfg.Input, Color.FromRgb(0xF3, 0xF4, 0xF6));
-        ApplyRunStyle(PreviewDarkFocus, cfg.Focus, Color.FromRgb(0xF3, 0xF4, 0xF6));
-        ApplyRunStyle(PreviewDarkPost, cfg.Input, Color.FromRgb(0xF3, 0xF4, 0xF6));
+        ApplyRunStyle(PreviewLightPre, cfg.Input, isDarkApp: false);
+        ApplyRunStyle(PreviewLightFocus, cfg.Focus, isDarkApp: false);
+        ApplyRunStyle(PreviewLightPost, cfg.Input, isDarkApp: false);
+        ApplyRunStyle(PreviewDarkPre, cfg.Input, isDarkApp: true);
+        ApplyRunStyle(PreviewDarkFocus, cfg.Focus, isDarkApp: true);
+        ApplyRunStyle(PreviewDarkPost, cfg.Input, isDarkApp: true);
     }
 
     private static void UpdateSwatch(Border swatch, bool enabled, string hex)
@@ -511,14 +527,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private static void ApplyRunStyle(Run run, SegmentDisplayStyle style, Color defaultFg)
+    private static void ApplyRunStyle(Run run, SegmentDisplayStyle style, bool isDarkApp)
     {
-        run.Foreground = style.UseTextColor && DisplayAttributeStore.TryParseColor(style.TextColorHex, out var fg)
-            ? new SolidColorBrush(fg)
-            : new SolidColorBrush(defaultFg);
-        run.Background = style.UseBgColor && DisplayAttributeStore.TryParseColor(style.BgColorHex, out var bg)
-            ? new SolidColorBrush(bg)
-            : Brushes.Transparent;
+        Color defaultFg = isDarkApp ? Color.FromRgb(0xF3, 0xF4, 0xF6) : Color.FromRgb(0x11, 0x18, 0x27);
+        Color? resolvedBg = style.BgColorMode switch
+        {
+            ColorSettingMode.Invert => isDarkApp ? Colors.White : Colors.Black,
+            ColorSettingMode.Fixed when DisplayAttributeStore.TryParseColor(style.BgColorHex, out var bg) => bg,
+            _ => null
+        };
+        run.Background = resolvedBg.HasValue ? new SolidColorBrush(resolvedBg.Value) : Brushes.Transparent;
+
+        Color resolvedFg = style.TextColorMode switch
+        {
+            ColorSettingMode.Invert => isDarkApp ? Colors.Black : Colors.White,
+            ColorSettingMode.InvertBg => InvertRgb(resolvedBg ?? (isDarkApp ? Colors.Black : Colors.White)),
+            ColorSettingMode.Fixed when DisplayAttributeStore.TryParseColor(style.TextColorHex, out var fg) => fg,
+            _ => defaultFg
+        };
+        run.Foreground = new SolidColorBrush(resolvedFg);
 
         if (!string.Equals(style.UnderlineStyle, "none", StringComparison.OrdinalIgnoreCase))
         {
@@ -539,10 +566,18 @@ public partial class MainWindow : Window
         }
     }
 
+    private static Color InvertRgb(Color c) => Color.FromRgb((byte)(255 - c.R), (byte)(255 - c.G), (byte)(255 - c.B));
+
     private void PresetDefaultDisplay_Click(object sender, RoutedEventArgs e)
     {
         ApplyDisplayConfigToUi(DisplayAttributeConfig.Default());
         Status.Text = "既定（青/黒背景）をプレビューに反映しました。「表示設定を保存」で確定します。";
+    }
+
+    private void PresetInvertedDisplay_Click(object sender, RoutedEventArgs e)
+    {
+        ApplyDisplayConfigToUi(DisplayAttributeConfig.InvertedAppearancePreset());
+        Status.Text = "青/外観反転（自動）をプレビューに反映しました。「表示設定を保存」で確定します。";
     }
 
     private void PresetLegacyDisplay_Click(object sender, RoutedEventArgs e)
@@ -554,11 +589,11 @@ public partial class MainWindow : Window
     private void SaveDisplay_Click(object sender, RoutedEventArgs e)
     {
         var cfg = ReadDisplayConfigFromUi();
-        if ((cfg.Focus.UseTextColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.TextColorHex, out _)) ||
-            (cfg.Focus.UseBgColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.BgColorHex, out _)) ||
+        if ((cfg.Focus.TextColorMode == ColorSettingMode.Fixed && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.TextColorHex, out _)) ||
+            (cfg.Focus.BgColorMode == ColorSettingMode.Fixed && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.BgColorHex, out _)) ||
             (cfg.Focus.UseUnderlineColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Focus.UnderlineColorHex, out _)) ||
-            (cfg.Input.UseTextColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.TextColorHex, out _)) ||
-            (cfg.Input.UseBgColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.BgColorHex, out _)) ||
+            (cfg.Input.TextColorMode == ColorSettingMode.Fixed && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.TextColorHex, out _)) ||
+            (cfg.Input.BgColorMode == ColorSettingMode.Fixed && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.BgColorHex, out _)) ||
             (cfg.Input.UseUnderlineColor && !DisplayAttributeStore.TryNormalizeHex(cfg.Input.UnderlineColorHex, out _)))
         {
             MessageBox.Show(this, "色は #RRGGBB 形式（例: #0066CC）で入力してください。", "入力エラー",

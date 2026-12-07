@@ -5228,4 +5228,20 @@ TEST(display_attribute_settings_defaults_and_parsing)
     EXPECT_TRUE(parsed.input.crBk.type == TF_CT_COLORREF && parsed.input.crBk.cr == RGB(0, 0, 0));
     EXPECT_TRUE(parsed.input.lsStyle == TF_LS_DOT && parsed.input.fBoldLine == FALSE);
     EXPECT_TRUE(parsed.input.crLine.type == TF_CT_NONE);
+
+    // Invert appearance (bg=invert) + invert background (text=invert_bg)
+    const std::string invIni =
+        "focus.bg = #0066CC\r\n"
+        "focus.text = invert_bg\r\n"
+        "input.bg = invert\r\n"
+        "input.text = invert_bg\r\n";
+    const auto lightResolved = displayattributesettings::Parse(invIni, /*isDarkApp=*/false);
+    EXPECT_TRUE(lightResolved.focus.crBk.cr == RGB(0x00, 0x66, 0xCC));
+    EXPECT_TRUE(lightResolved.focus.crText.cr == RGB(0xFF, 0x99, 0x33));
+    EXPECT_TRUE(lightResolved.input.crBk.cr == RGB(0, 0, 0));
+    EXPECT_TRUE(lightResolved.input.crText.cr == RGB(255, 255, 255));
+
+    const auto darkResolved = displayattributesettings::Parse(invIni, /*isDarkApp=*/true);
+    EXPECT_TRUE(darkResolved.input.crBk.cr == RGB(255, 255, 255));
+    EXPECT_TRUE(darkResolved.input.crText.cr == RGB(0, 0, 0));
 }
