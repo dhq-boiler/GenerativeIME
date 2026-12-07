@@ -165,6 +165,79 @@ STDMETHODIMP CDisplayAttributeInfoBunsetsuFocus::Reset()
 
 // ---------------------------------------------------------------------------
 
+CDisplayAttributeInfoBunsetsuSlot::CDisplayAttributeInfoBunsetsuSlot(size_t slotIndex)
+    : m_cRef(1)
+    , m_slotIndex(slotIndex % c_bunsetsuSlotCount)
+{
+    InterlockedIncrement(&g_cRefDll);
+}
+
+CDisplayAttributeInfoBunsetsuSlot::~CDisplayAttributeInfoBunsetsuSlot()
+{
+    InterlockedDecrement(&g_cRefDll);
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuSlot::QueryInterface(REFIID riid, void** ppvObj)
+{
+    if (!ppvObj) return E_INVALIDARG;
+    *ppvObj = nullptr;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfDisplayAttributeInfo))
+    {
+        *ppvObj = static_cast<ITfDisplayAttributeInfo*>(this);
+        AddRef();
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+STDMETHODIMP_(ULONG) CDisplayAttributeInfoBunsetsuSlot::AddRef()
+{
+    return InterlockedIncrement(&m_cRef);
+}
+
+STDMETHODIMP_(ULONG) CDisplayAttributeInfoBunsetsuSlot::Release()
+{
+    LONG c = InterlockedDecrement(&m_cRef);
+    if (c == 0) delete this;
+    return c;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuSlot::GetGUID(GUID* pguid)
+{
+    if (!pguid) return E_INVALIDARG;
+    *pguid = c_guidDisplayAttributeBunsetsuSlots[m_slotIndex];
+    return S_OK;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuSlot::GetDescription(BSTR* pbstrDesc)
+{
+    if (!pbstrDesc) return E_INVALIDARG;
+    wchar_t buf[64];
+    swprintf_s(buf, L"GenerativeIME Display Attribute (Bunsetsu Slot %zu)", m_slotIndex + 1);
+    *pbstrDesc = SysAllocString(buf);
+    return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuSlot::GetAttributeInfo(TF_DISPLAYATTRIBUTE* ptfDisplayAttr)
+{
+    if (!ptfDisplayAttr) return E_INVALIDARG;
+    const auto set = displayattributesettings::LoadCached();
+    *ptfDisplayAttr = set.slots[m_slotIndex % displayattributesettings::kBunsetsuSlotCount];
+    return S_OK;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuSlot::SetAttributeInfo(const TF_DISPLAYATTRIBUTE* /*ptfDisplayAttr*/)
+{
+    return E_NOTIMPL;
+}
+
+STDMETHODIMP CDisplayAttributeInfoBunsetsuSlot::Reset()
+{
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+
 CEnumDisplayAttributeInfo::CEnumDisplayAttributeInfo()
     : m_cRef(1)
       , m_index(0)
@@ -216,17 +289,17 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Next(ULONG ulCount, ITfDisplayAttributeI
 {
     if (ulCount > 0 && !rgInfo) return E_INVALIDARG;
 
+    constexpr LONG kTotal = static_cast<LONG>(2 + c_bunsetsuSlotCount);
     ULONG fetched = 0;
-    while (fetched < ulCount && m_index < 2)
+    while (fetched < ulCount && m_index < kTotal)
     {
         ITfDisplayAttributeInfo* p = nullptr;
-        switch (m_index)
-        {
-        case 0: p = new CDisplayAttributeInfoInput();
-            break;
-        case 1: p = new CDisplayAttributeInfoBunsetsuFocus();
-            break;
-        }
+        if (m_index == 0)
+            p = new CDisplayAttributeInfoInput();
+        else if (m_index == 1)
+            p = new CDisplayAttributeInfoBunsetsuFocus();
+        else
+            p = new CDisplayAttributeInfoBunsetsuSlot(static_cast<size_t>(m_index - 2));
         if (!p) return E_OUTOFMEMORY;
         rgInfo[fetched++] = p;
         m_index++;
@@ -244,7 +317,8 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Reset()
 
 STDMETHODIMP CEnumDisplayAttributeInfo::Skip(ULONG ulCount)
 {
+    constexpr LONG kTotal = static_cast<LONG>(2 + c_bunsetsuSlotCount);
     m_index += static_cast<LONG>(ulCount);
-    if (m_index > 2) m_index = 2;
+    if (m_index > kTotal) m_index = kTotal;
     return S_OK;
 }

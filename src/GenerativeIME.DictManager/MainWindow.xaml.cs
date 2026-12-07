@@ -403,6 +403,10 @@ public partial class MainWindow : Window
             InputUnderlineBoldCheck.IsChecked = cfg.Input.UnderlineBold;
             InputUseUnderlineColorCheck.IsChecked = cfg.Input.UseUnderlineColor;
             InputUnderlineHex.Text = cfg.Input.UnderlineColorHex;
+
+            BunsetsuBadgesCheck.IsChecked = cfg.Bunsetsu.ShowBadges;
+            BunsetsuTintRotationCheck.IsChecked = cfg.Bunsetsu.TintRotation;
+            SelectComboByTag(ColorBlindModeCombo, DisplayAttributeStore.FormatColorBlindMode(cfg.Bunsetsu.ColorBlindMode));
         }
         finally
         {
@@ -454,6 +458,12 @@ public partial class MainWindow : Window
                 UnderlineBold = InputUnderlineBoldCheck.IsChecked == true,
                 UseUnderlineColor = InputUseUnderlineColorCheck.IsChecked == true,
                 UnderlineColorHex = InputUnderlineHex.Text.Trim()
+            },
+            Bunsetsu = new BunsetsuVisualSettings
+            {
+                ShowBadges = BunsetsuBadgesCheck.IsChecked == true,
+                TintRotation = BunsetsuTintRotationCheck.IsChecked == true,
+                ColorBlindMode = DisplayAttributeStore.ParseColorBlindModeTag(GetSelectedTag(ColorBlindModeCombo))
             }
         };
     }
@@ -505,12 +515,153 @@ public partial class MainWindow : Window
         UpdateSwatch(InputBgSwatch, cfg.Input.BgColorMode == ColorSettingMode.Fixed, cfg.Input.BgColorHex);
         UpdateSwatch(InputUnderlineSwatch, cfg.Input.UseUnderlineColor, cfg.Input.UnderlineColorHex);
 
-        ApplyRunStyle(PreviewLightPre, cfg.Input, isDarkApp: false);
-        ApplyRunStyle(PreviewLightFocus, cfg.Focus, isDarkApp: false);
-        ApplyRunStyle(PreviewLightPost, cfg.Input, isDarkApp: false);
-        ApplyRunStyle(PreviewDarkPre, cfg.Input, isDarkApp: true);
-        ApplyRunStyle(PreviewDarkFocus, cfg.Focus, isDarkApp: true);
-        ApplyRunStyle(PreviewDarkPost, cfg.Input, isDarkApp: true);
+        ApplyPreviewSegment(PreviewLightSeg1, PreviewLightBadge1, PreviewLightBadge1Text, cfg, slotIndex: 0, isFocused: false, isDarkApp: false);
+        ApplyPreviewSegment(PreviewLightSeg2, PreviewLightBadge2, PreviewLightBadge2Text, cfg, slotIndex: 1, isFocused: true, isDarkApp: false);
+        ApplyPreviewSegment(PreviewLightSeg3, PreviewLightBadge3, PreviewLightBadge3Text, cfg, slotIndex: 2, isFocused: false, isDarkApp: false);
+        ApplyPreviewSegment(PreviewLightSeg4, PreviewLightBadge4, PreviewLightBadge4Text, cfg, slotIndex: 3, isFocused: false, isDarkApp: false);
+
+        ApplyPreviewSegment(PreviewDarkSeg1, PreviewDarkBadge1, PreviewDarkBadge1Text, cfg, slotIndex: 0, isFocused: false, isDarkApp: true);
+        ApplyPreviewSegment(PreviewDarkSeg2, PreviewDarkBadge2, PreviewDarkBadge2Text, cfg, slotIndex: 1, isFocused: true, isDarkApp: true);
+        ApplyPreviewSegment(PreviewDarkSeg3, PreviewDarkBadge3, PreviewDarkBadge3Text, cfg, slotIndex: 2, isFocused: false, isDarkApp: true);
+        ApplyPreviewSegment(PreviewDarkSeg4, PreviewDarkBadge4, PreviewDarkBadge4Text, cfg, slotIndex: 3, isFocused: false, isDarkApp: true);
+    }
+
+    private static void ApplyPreviewSegment(
+        Run run,
+        Border badgeBorder,
+        TextBlock badgeText,
+        DisplayAttributeConfig cfg,
+        int slotIndex,
+        bool isFocused,
+        bool isDarkApp)
+    {
+        Color defaultFg = isDarkApp ? Color.FromRgb(0xF3, 0xF4, 0xF6) : Color.FromRgb(0x11, 0x18, 0x27);
+        Color? resolvedBg;
+        Color resolvedFg;
+        string ulStyle;
+        bool ulBold;
+        Color? ulColor = null;
+
+        var cbMode = cfg.Bunsetsu.ColorBlindMode;
+        if (isFocused)
+        {
+            if (cbMode == ColorBlindSupportMode.Cud)
+            {
+                resolvedBg = Color.FromRgb(0x00, 0x5A, 0xB5);
+                resolvedFg = Colors.White;
+                ulStyle = "solid";
+                ulBold = true;
+                ulColor = Color.FromRgb(0xFF, 0xD1, 0x66);
+            }
+            else if (cbMode == ColorBlindSupportMode.HighContrast)
+            {
+                resolvedBg = Color.FromRgb(0xFF, 0xD6, 0x00);
+                resolvedFg = Colors.Black;
+                ulStyle = "solid";
+                ulBold = true;
+                ulColor = Colors.Black;
+            }
+            else
+            {
+                ApplyRunStyle(run, cfg.Focus, isDarkApp);
+                resolvedBg = (run.Background as SolidColorBrush)?.Color;
+                resolvedFg = (run.Foreground as SolidColorBrush)?.Color ?? defaultFg;
+                UpdatePreviewBadge(badgeBorder, badgeText, cfg.Bunsetsu, resolvedBg, resolvedFg, isFocused: true);
+                return;
+            }
+        }
+        else
+        {
+            bool useRotation = cfg.Bunsetsu.TintRotation || cbMode != ColorBlindSupportMode.Off;
+            if (!useRotation)
+            {
+                ApplyRunStyle(run, cfg.Input, isDarkApp);
+                resolvedBg = (run.Background as SolidColorBrush)?.Color;
+                resolvedFg = (run.Foreground as SolidColorBrush)?.Color ?? defaultFg;
+                UpdatePreviewBadge(badgeBorder, badgeText, cfg.Bunsetsu, resolvedBg, resolvedFg, isFocused: false);
+                return;
+            }
+
+            Color baseBg = cfg.Input.BgColorMode switch
+            {
+                ColorSettingMode.Invert => isDarkApp ? Colors.White : Colors.Black,
+                ColorSettingMode.Fixed when DisplayAttributeStore.TryParseColor(cfg.Input.BgColorHex, out var bg) => bg,
+                _ => isDarkApp ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xF3, 0xF4, 0xF6)
+            };
+
+            Color slotBg = DisplayAttributeStore.ComputeBunsetsuSlotBg(baseBg, isDarkApp, slotIndex, cbMode);
+            resolvedBg = slotBg;
+
+            if (cbMode != ColorBlindSupportMode.Off)
+            {
+                resolvedFg = DisplayAttributeStore.BestContrastText(slotBg);
+                ulStyle = (slotIndex % 2 == 0)
+                    ? "solid"
+                    : (cbMode == ColorBlindSupportMode.HighContrast ? "dash" : "dot");
+                ulBold = cbMode == ColorBlindSupportMode.HighContrast;
+                ulColor = resolvedFg;
+            }
+            else
+            {
+                resolvedFg = cfg.Input.TextColorMode switch
+                {
+                    ColorSettingMode.Invert => isDarkApp ? Colors.Black : Colors.White,
+                    ColorSettingMode.InvertBg => InvertRgb(slotBg),
+                    ColorSettingMode.Fixed when DisplayAttributeStore.TryParseColor(cfg.Input.TextColorHex, out var fg) => fg,
+                    _ => DisplayAttributeStore.BestContrastText(slotBg)
+                };
+                ulStyle = cfg.Input.UnderlineStyle;
+                ulBold = cfg.Input.UnderlineBold;
+                if (cfg.Input.UseUnderlineColor && DisplayAttributeStore.TryParseColor(cfg.Input.UnderlineColorHex, out var uc))
+                    ulColor = uc;
+            }
+        }
+
+        run.Background = resolvedBg.HasValue ? new SolidColorBrush(resolvedBg.Value) : Brushes.Transparent;
+        run.Foreground = new SolidColorBrush(resolvedFg);
+
+        if (!string.Equals(ulStyle, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            var pen = new Pen(new SolidColorBrush(ulColor ?? resolvedFg), ulBold ? 2.2 : 1.2);
+            if (string.Equals(ulStyle, "dot", StringComparison.OrdinalIgnoreCase))
+                pen.DashStyle = DashStyles.Dot;
+            else if (string.Equals(ulStyle, "dash", StringComparison.OrdinalIgnoreCase))
+                pen.DashStyle = DashStyles.Dash;
+            var deco = new TextDecoration(TextDecorationLocation.Underline, pen, 0, TextDecorationUnit.FontRecommended, TextDecorationUnit.FontRecommended);
+            run.TextDecorations = new TextDecorationCollection { deco };
+        }
+        else
+        {
+            run.TextDecorations = null;
+        }
+
+        UpdatePreviewBadge(badgeBorder, badgeText, cfg.Bunsetsu, resolvedBg, resolvedFg, isFocused);
+    }
+
+    private static void UpdatePreviewBadge(
+        Border badgeBorder,
+        TextBlock badgeText,
+        BunsetsuVisualSettings bunsetsu,
+        Color? segmentBg,
+        Color segmentFg,
+        bool isFocused)
+    {
+        badgeBorder.Visibility = bunsetsu.ShowBadges ? Visibility.Visible : Visibility.Collapsed;
+        if (!bunsetsu.ShowBadges) return;
+
+        Color bg = segmentBg.HasValue && segmentBg.Value.A > 0
+            ? segmentBg.Value
+            : (isFocused ? Color.FromRgb(0x00, 0x66, 0xCC) : Color.FromRgb(0x2B, 0x3A, 0x52));
+        Color fg = segmentFg;
+        bool isColorBlind = bunsetsu.ColorBlindMode != ColorBlindSupportMode.Off;
+        bool isHighContrast = bunsetsu.ColorBlindMode == ColorBlindSupportMode.HighContrast;
+        Color border = isFocused
+            ? (isHighContrast ? Colors.Black : Colors.White)
+            : (isColorBlind ? fg : Color.FromRgb(0x94, 0xA3, 0xB8));
+
+        badgeBorder.Background = new SolidColorBrush(bg);
+        badgeBorder.BorderBrush = new SolidColorBrush(border);
+        badgeText.Foreground = new SolidColorBrush(fg);
     }
 
     private static void UpdateSwatch(Border swatch, bool enabled, string hex)

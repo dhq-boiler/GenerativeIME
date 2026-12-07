@@ -23,6 +23,12 @@ extern const GUID c_guidDisplayAttributeInput;
 // {5C0F8F4A-2D7E-4A1F-8C9B-3F2A6B4E1D5C}
 extern const GUID c_guidDisplayAttributeBunsetsuFocus;
 
+// Rotating display attribute GUIDs for non-focused bunsetsu segments (slots 0..5).
+// Allows adjacent bunsetsu clauses to render with distinct saturation/palette tints
+// (and optional colorblind-safe underlines) directly inside the host composition.
+constexpr size_t c_bunsetsuSlotCount = 6;
+extern const GUID c_guidDisplayAttributeBunsetsuSlots[c_bunsetsuSlotCount];
+
 // LangBar item GUID (the "あ" mode button): {098029FD-8E37-47EE-9252-0CF677A18C44}
 extern const GUID c_guidLangBarItemButton;
 
@@ -38,6 +44,7 @@ extern const GUID c_guidKeyDebugLog; // Ctrl+F5 — append misconversion state t
 // via ITfCategoryMgr::RegisterGUID, consumed by edit sessions to stamp GUID_PROP_ATTRIBUTE.
 extern TfGuidAtom g_gaDisplayAttributeInput;
 extern TfGuidAtom g_gaDisplayAttributeBunsetsuFocus;
+extern TfGuidAtom g_gaDisplayAttributeBunsetsuSlots[c_bunsetsuSlotCount];
 
 // Japanese (ja-JP)
 constexpr LANGID c_langIdJapanese = 0x0411;

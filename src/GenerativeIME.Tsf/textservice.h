@@ -12,6 +12,7 @@
 enum class EditAction;
 class CLangBarItemButton;
 class CCandidateWindow;
+class CBunsetsuBadgeWindow;
 class LearningStore;
 struct PendingDebertaReorderRequest;
 struct PendingContextPrediction;
@@ -183,6 +184,8 @@ private:
     void LogBadCandidateAttempt();
     POINT QueryCandidateAnchorPos(ITfContext* pContext);
     POINT QueryBunsetsuAnchorPos(ITfContext* pContext, size_t offset, size_t length);
+    std::vector<RECT> QueryBunsetsuRects(ITfContext* pContext, size_t maxCount);
+    void UpdateBunsetsuBadges(ITfContext* pContext);
     HRESULT RequestEditSession(ITfContext* pContext, EditAction action, const std::wstring& text,
                                size_t caretOffsetFromEnd = 0);
 
@@ -228,6 +231,7 @@ private:
     DWORD m_dwCookieConvMode;
     HWND m_hwndMsg; // hidden HWND_MESSAGE window for worker-to-IME PostMessage
     CCandidateWindow* m_pCandWnd; // popup listing conversion candidates; null until Create succeeds
+    CBunsetsuBadgeWindow* m_pBadgeWnd; // transparent 1..9 bunsetsu number badge overlay
     LearningStore* m_pLearning; // persisted reading-to-favorite map
     std::wstring m_lastReading; // reading that produced the current candidate list, for Record() on commit
     // F6-F10 conversions overwrite the composition range with a fixed form

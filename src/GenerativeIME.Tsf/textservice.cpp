@@ -2,12 +2,14 @@
 #include "textservice.h"
 #include "editsession.h"
 #include "displayattribute.h"
+#include "displayattributesettings.h"
 #include "langbaritem.h"
 #include "romajitokana.h"
 #include "debertaranker.h"
 #include "contextprediction.h"
 #include "continuationranking.h"
 #include "candidatewindow.h"
+#include "bunsetsubadgewindow.h"
 #include "symboldictionary.h"
 #include "skkdictionary.h"
 #include "bunsetsu.h"
@@ -409,6 +411,7 @@ CTextService::CTextService()
       , m_dwCookieConvMode(TF_INVALID_COOKIE)
       , m_hwndMsg(nullptr)
       , m_pCandWnd(nullptr)
+      , m_pBadgeWnd(nullptr)
       , m_pLearning(nullptr)
       , m_imeMode(ImeMode::Hiragana)
 {
@@ -543,6 +546,9 @@ STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClien
     swprintf_s(cwbuf, L"[GenerativeIME] CandidateWindow.Create hr=0x%08X\n", static_cast<unsigned>(hrCw));
     OutputDebugStringW(cwbuf);
 
+    if (!m_pBadgeWnd) m_pBadgeWnd = new CBunsetsuBadgeWindow();
+    m_pBadgeWnd->Create();
+
     if (!m_pLearning) m_pLearning = new LearningStore();
     HRESULT hrLs = m_pLearning->Load();
     wchar_t lsbuf[96];
@@ -594,6 +600,12 @@ STDMETHODIMP CTextService::Deactivate()
         m_pCandWnd->Destroy();
         delete m_pCandWnd;
         m_pCandWnd = nullptr;
+    }
+    if (m_pBadgeWnd)
+    {
+        m_pBadgeWnd->Destroy();
+        delete m_pBadgeWnd;
+        m_pBadgeWnd = nullptr;
     }
     if (m_pLearning)
     {
@@ -805,6 +817,12 @@ HRESULT CTextService::InitDisplayAttributeGuidAtom()
                    L"[GenerativeIME] RegisterGUID(BunsetsuFocus) hr=0x%08X atom=0x%08X\n",
                    static_cast<unsigned>(hr2), static_cast<unsigned>(g_gaDisplayAttributeBunsetsuFocus));
         OutputDebugStringW(buf);
+
+        for (size_t i = 0; i < c_bunsetsuSlotCount; ++i)
+        {
+            pCategoryMgr->RegisterGUID(c_guidDisplayAttributeBunsetsuSlots[i],
+                                       &g_gaDisplayAttributeBunsetsuSlots[i]);
+        }
     }
     pCategoryMgr->Release();
     return hr;
@@ -2072,6 +2090,87 @@ POINT CTextService::QueryBunsetsuAnchorPos(ITfContext* pContext, size_t offset, 
     return QueryCandidateAnchorPos(pContext);
 }
 
+std::vector<RECT> CTextService::QueryBunsetsuRects(ITfContext* pContext, size_t maxCount)
+{
+    std::vector<RECT> rects;
+    if (!pContext || !m_pComposition || !InBunsetsuMode() || maxCount == 0)
+        return rects;
+
+    const size_t count = (std::min)(m_bunsetsuList.size(), maxCount);
+    std::vector<BunsetsuRangeQuery> queries;
+    queries.reserve(count);
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const size_t len = m_bunsetsuList[i].Selected().size();
+        queries.push_back({static_cast<ULONG>(offset), static_cast<ULONG>(len)});
+        offset += len;
+    }
+
+    auto sess = new CGetBunsetsuRectsSession(pContext, m_pComposition, std::move(queries), &rects);
+    HRESULT hrSession = S_OK;
+    HRESULT hr = pContext->RequestEditSession(m_tfClientId, sess, TF_ES_SYNC | TF_ES_READ, &hrSession);
+    sess->Release();
+    if (FAILED(hr) || FAILED(hrSession))
+        rects.clear();
+    return rects;
+}
+
+void CTextService::UpdateBunsetsuBadges(ITfContext* pContext)
+{
+    if (!m_pBadgeWnd) return;
+
+    const auto attrs = displayattributesettings::LoadCached();
+    if (!attrs.bunsetsu.showBadges || !InBunsetsuMode() || m_bunsetsuList.size() < 2 || !pContext)
+    {
+        m_pBadgeWnd->Hide();
+        return;
+    }
+
+    const size_t badgeCount = (std::min)(m_bunsetsuList.size(), static_cast<size_t>(9));
+    const std::vector<RECT> rects = QueryBunsetsuRects(pContext, badgeCount);
+    if (rects.size() < badgeCount)
+    {
+        m_pBadgeWnd->Hide();
+        return;
+    }
+
+    const bool isColorBlind = (attrs.bunsetsu.colorBlindMode != displayattributesettings::ColorBlindMode::Off);
+    const bool isHighContrast = (attrs.bunsetsu.colorBlindMode == displayattributesettings::ColorBlindMode::HighContrast);
+
+    std::vector<BunsetsuBadgeItem> items;
+    items.reserve(badgeCount);
+    for (size_t i = 0; i < badgeCount; ++i)
+    {
+        const bool isFocused = (i == m_focusedBunsetsu);
+        const TF_DISPLAYATTRIBUTE& da = isFocused
+            ? attrs.focus
+            : attrs.slots[i % displayattributesettings::kBunsetsuSlotCount];
+
+        COLORREF bg = (da.crBk.type == TF_CT_COLORREF)
+            ? da.crBk.cr
+            : (isFocused ? RGB(0x00, 0x66, 0xCC) : RGB(0x2B, 0x3A, 0x52));
+        COLORREF fg = (da.crText.type == TF_CT_COLORREF)
+            ? da.crText.cr
+            : displayattributesettings::BestContrastText(bg);
+        COLORREF border = isFocused
+            ? (isHighContrast ? RGB(0x00, 0x00, 0x00) : RGB(0xFF, 0xFF, 0xFF))
+            : (isColorBlind ? fg : RGB(0x94, 0xA3, 0xB8));
+
+        BunsetsuBadgeItem item{};
+        item.number = static_cast<int>(i + 1);
+        item.anchorRect = rects[i];
+        item.bgColor = bg;
+        item.fgColor = fg;
+        item.borderColor = border;
+        item.focused = isFocused;
+        item.highContrastBorder = isColorBlind;
+        items.push_back(item);
+    }
+
+    m_pBadgeWnd->ShowBadges(items);
+}
+
 // Replace the composition range with whatever's currently selected in the
 // candidate window. Called on initial show and whenever Up/Down moves the cursor.
 void CTextService::SyncFocusedBunsetsuSelection()
@@ -2113,6 +2212,7 @@ void CTextService::ApplyCandidateSelection(ITfContext* pContext)
         {
             RequestEditSession(pContext, EditAction::Update, combined);
             m_compositionConverted = TRUE;
+            UpdateBunsetsuBadges(pContext);
         }
         return;
     }
@@ -2779,6 +2879,7 @@ void CTextService::LeaveBunsetsuMode()
 {
     m_bunsetsuList.clear();
     m_focusedBunsetsu = 0;
+    if (m_pBadgeWnd) m_pBadgeWnd->Hide();
 }
 
 void CTextService::RepaintBunsetsu(ITfContext* pContext)
@@ -2812,6 +2913,7 @@ void CTextService::RepaintBunsetsu(ITfContext* pContext)
             offset += m_bunsetsuList[i].Selected().size();
         POINT pt = QueryBunsetsuAnchorPos(pContext, offset, cur.Selected().size());
         m_pCandWnd->ShowAt(pt);
+        UpdateBunsetsuBadges(pContext);
     }
     m_compositionConverted = TRUE;
 }
@@ -4084,6 +4186,14 @@ STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID guidInfo, ITfDisplayA
         *ppInfo = new CDisplayAttributeInfoBunsetsuFocus();
         return *ppInfo ? S_OK : E_OUTOFMEMORY;
     }
+    for (size_t i = 0; i < c_bunsetsuSlotCount; ++i)
+    {
+        if (IsEqualGUID(guidInfo, c_guidDisplayAttributeBunsetsuSlots[i]))
+        {
+            *ppInfo = new CDisplayAttributeInfoBunsetsuSlot(i);
+            return *ppInfo ? S_OK : E_OUTOFMEMORY;
+        }
+    }
     return E_INVALIDARG;
 }
 
@@ -4224,6 +4334,17 @@ bool CTextService::ShouldEat(WPARAM wParam) const
         && (GetKeyState(VK_CONTROL) < 0)
         && (GetKeyState(VK_SHIFT) < 0))
         return true;
+    // Multi-bunsetsu jump: Ctrl+1..9 jumps directly to bunsetsu #1..#9 while
+    // Phase B conversion is active. Claiming all 1..9 (even when the digit
+    // exceeds m_bunsetsuList.size()) prevents accidental host tab switches.
+    if (InBunsetsuMode() && m_bunsetsuList.size() >= 2
+        && m_pCandWnd && m_pCandWnd->IsVisible()
+        && (GetKeyState(VK_CONTROL) < 0)
+        && (GetKeyState(VK_MENU) >= 0)
+        && (GetKeyState(VK_SHIFT) >= 0)
+        && wParam >= '1' && wParam <= '9')
+        return true;
+
     // Ctrl-modified keys are host shortcuts (Ctrl+X / C / V / A / Z / S /
     // arrow / etc) and belong to the application, not the IME. Without
     // this passthrough, IsAlphaKey would eat Ctrl+V and silently drop
@@ -4364,6 +4485,7 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
 {
     if (!fForeground)
     {
+        if (m_pBadgeWnd) m_pBadgeWnd->Hide();
         DiscardUnattachedInput();
         TrackPredictionContext(nullptr);
     }
@@ -4477,6 +4599,32 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             LogBadCandidateAttempt();
         else
             LogMisconversionAttempt();
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    // Multi-bunsetsu direct jump: Ctrl+1..9 moves focus straight to clause 1..9.
+    if (InBunsetsuMode() && m_bunsetsuList.size() >= 2
+        && m_pCandWnd && m_pCandWnd->IsVisible()
+        && (GetKeyState(VK_CONTROL) < 0)
+        && (GetKeyState(VK_MENU) >= 0)
+        && (GetKeyState(VK_SHIFT) >= 0)
+        && wParam >= '1' && wParam <= '9')
+    {
+        const size_t target = static_cast<size_t>(wParam - '1');
+        if (target < m_bunsetsuList.size() && target != m_focusedBunsetsu)
+        {
+            SyncFocusedBunsetsuSelection();
+            m_focusedBunsetsu = target;
+            wchar_t logbuf[160];
+            swprintf_s(logbuf,
+                       L"[GenerativeIME] Phase B (Ctrl+%zu): focus -> %zu (reading=%s)\n",
+                       target + 1,
+                       m_focusedBunsetsu,
+                       m_bunsetsuList[m_focusedBunsetsu].reading.c_str());
+            OutputDebugStringW(logbuf);
+            RepaintBunsetsu(pic);
+        }
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -5705,18 +5853,55 @@ HRESULT CTextService::RequestEditSession(ITfContext* pContext, EditAction action
             action == EditAction::EndCommit ? L"commit" : L"cancel", effectiveText));
 
     // When we're in Phase B AND the action is an Update of the live
-    // composition, attach the current focused-bunsetsu offset so the edit
-    // session can split the display attribute and highlight just that
-    // clause. Other actions (Start, EndCommit, EndCancel) don't care.
+    // composition, attach per-bunsetsu display attributes so the focused clause
+    // gets the focus style and (when saturation rotation or colorblind support
+    // is enabled) each non-focused clause gets a rotating slot tint.
     if (InBunsetsuMode() && action == EditAction::Update)
     {
-        size_t start = 0;
-        for (size_t i = 0; i < m_focusedBunsetsu && i < m_bunsetsuList.size(); ++i)
-            start += m_bunsetsuList[i].Selected().size();
-        size_t len = (m_focusedBunsetsu < m_bunsetsuList.size())
-                         ? m_bunsetsuList[m_focusedBunsetsu].Selected().size()
-                         : 0;
-        if (len > 0) pSession->SetBunsetsuFocus(start, len);
+        const auto spec = displayattributesettings::LoadCachedSpec();
+        const bool useSlotRotation =
+            m_bunsetsuList.size() >= 2 &&
+            (spec.bunsetsu.tintRotation ||
+             spec.bunsetsu.colorBlindMode != displayattributesettings::ColorBlindMode::Off);
+
+        if (useSlotRotation)
+        {
+            std::vector<bunsetsuattribute::SegmentSpan> spans;
+            spans.reserve(m_bunsetsuList.size());
+            size_t offset = 0;
+            for (size_t i = 0; i < m_bunsetsuList.size(); ++i)
+            {
+                const size_t len = m_bunsetsuList[i].Selected().size();
+                if (len > 0)
+                {
+                    TfGuidAtom atom = TF_INVALID_GUIDATOM;
+                    if (i == m_focusedBunsetsu)
+                    {
+                        atom = (g_gaDisplayAttributeBunsetsuFocus != TF_INVALID_GUIDATOM)
+                            ? g_gaDisplayAttributeBunsetsuFocus
+                            : g_gaDisplayAttributeInput;
+                    }
+                    else
+                    {
+                        const TfGuidAtom slotAtom = g_gaDisplayAttributeBunsetsuSlots[i % c_bunsetsuSlotCount];
+                        atom = (slotAtom != TF_INVALID_GUIDATOM) ? slotAtom : g_gaDisplayAttributeInput;
+                    }
+                    spans.push_back({static_cast<ULONG>(offset), static_cast<ULONG>(len), atom});
+                }
+                offset += len;
+            }
+            if (!spans.empty()) pSession->SetBunsetsuSegments(std::move(spans));
+        }
+        else
+        {
+            size_t start = 0;
+            for (size_t i = 0; i < m_focusedBunsetsu && i < m_bunsetsuList.size(); ++i)
+                start += m_bunsetsuList[i].Selected().size();
+            size_t len = (m_focusedBunsetsu < m_bunsetsuList.size())
+                             ? m_bunsetsuList[m_focusedBunsetsu].Selected().size()
+                             : 0;
+            if (len > 0) pSession->SetBunsetsuFocus(start, len);
+        }
     }
     else if (action == EditAction::Update &&
              m_pCandWnd && m_pCandWnd->IsVisible() &&

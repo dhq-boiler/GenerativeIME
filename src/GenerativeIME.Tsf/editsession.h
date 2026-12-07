@@ -1,8 +1,10 @@
 #pragma once
 
 #include "globals.h"
+#include "bunsetsuattribute.h"
 #include <msctf.h>
 #include <string>
+#include <vector>
 
 class CTextService;
 
@@ -52,6 +54,11 @@ public:
         m_focusedStart = focusedStart;
         m_focusedLen = focusedLen;
         m_hasFocus = (focusedLen > 0);
+    }
+
+    void SetBunsetsuSegments(std::vector<bunsetsuattribute::SegmentSpan> segments)
+    {
+        m_segments = std::move(segments);
     }
 
     // EndCommit 時、確定範囲末尾から N 文字ぶんカーソルを左にずらす。
@@ -107,6 +114,7 @@ private:
     size_t m_focusedStart = 0;
     size_t m_focusedLen = 0;
     bool m_hasFocus = false;
+    std::vector<bunsetsuattribute::SegmentSpan> m_segments;
     size_t m_caretOffsetFromEnd = 0;
     std::wstring m_cancelReplacement;
     std::string m_conversionEvent;
@@ -164,4 +172,34 @@ private:
     ULONG m_start;
     ULONG m_length;
     POINT* m_outPos;
+};
+
+// Read-only session that queries screen bounding rects for multiple bunsetsu
+// sub-ranges in a single edit lock. Used to position per-bunsetsu number badges
+// (1..9) above each clause, including across wrapped lines.
+struct BunsetsuRangeQuery
+{
+    ULONG start = 0;
+    ULONG length = 0;
+};
+
+class CGetBunsetsuRectsSession : public ITfEditSession
+{
+public:
+    CGetBunsetsuRectsSession(ITfContext* ctx, ITfComposition* comp,
+                             std::vector<BunsetsuRangeQuery> queries,
+                             std::vector<RECT>* outRects);
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override;
+
+private:
+    ~CGetBunsetsuRectsSession();
+    LONG m_cRef;
+    ITfContext* m_ctx;
+    ITfComposition* m_comp;
+    std::vector<BunsetsuRangeQuery> m_queries;
+    std::vector<RECT>* m_outRects;
 };

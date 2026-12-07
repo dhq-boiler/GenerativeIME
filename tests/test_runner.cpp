@@ -5245,3 +5245,75 @@ TEST(display_attribute_settings_defaults_and_parsing)
     EXPECT_TRUE(darkResolved.input.crBk.cr == RGB(255, 255, 255));
     EXPECT_TRUE(darkResolved.input.crText.cr == RGB(0, 0, 0));
 }
+
+
+TEST(bunsetsu_segment_rotation_and_colorblind_support)
+{
+    // 1. Default bunsetsu visual options: badges ON, saturation rotation ON, colorblind OFF
+    const auto def = displayattributesettings::Default();
+    EXPECT_TRUE(def.bunsetsu.showBadges);
+    EXPECT_TRUE(def.bunsetsu.tintRotation);
+    EXPECT_TRUE(def.bunsetsu.colorBlindMode == displayattributesettings::ColorBlindMode::Off);
+
+    // Adjacent slots must produce distinct background colors so clause boundaries are visible.
+    for (size_t i = 0; i < displayattributesettings::kBunsetsuSlotCount; ++i)
+    {
+        const size_t next = (i + 1) % displayattributesettings::kBunsetsuSlotCount;
+        EXPECT_TRUE(def.slots[i].crBk.type == TF_CT_COLORREF);
+        EXPECT_TRUE(def.slots[i].crBk.cr != def.slots[next].crBk.cr);
+    }
+
+    // 2. Disabling tint_rotation falls back every slot to plain input bg.
+    const auto noRot = displayattributesettings::Parse(
+        "bunsetsu.badges = false\r\n"
+        "bunsetsu.tint_rotation = false\r\n"
+        "bunsetsu.colorblind_mode = off\r\n");
+    EXPECT_TRUE(!noRot.bunsetsu.showBadges);
+    EXPECT_TRUE(!noRot.bunsetsu.tintRotation);
+    for (size_t i = 0; i < displayattributesettings::kBunsetsuSlotCount; ++i)
+    {
+        EXPECT_TRUE(noRot.slots[i].crBk.type == noRot.input.crBk.type);
+        EXPECT_TRUE(noRot.slots[i].crBk.cr == noRot.input.crBk.cr);
+    }
+
+    // 3. Color Universal Design (CUD / Okabe-Ito) mode: distinct palette + alternating underlines.
+    const auto cudDark = displayattributesettings::Parse("bunsetsu.colorblind_mode = cud\r\n", /*isDarkApp=*/true);
+    EXPECT_TRUE(cudDark.bunsetsu.colorBlindMode == displayattributesettings::ColorBlindMode::Cud);
+    EXPECT_TRUE(cudDark.focus.crBk.cr == RGB(0x00, 0x5A, 0xB5));
+    EXPECT_TRUE(cudDark.focus.lsStyle == TF_LS_SOLID && cudDark.focus.fBoldLine == TRUE);
+    EXPECT_TRUE(cudDark.slots[0].lsStyle == TF_LS_SOLID);
+    EXPECT_TRUE(cudDark.slots[1].lsStyle == TF_LS_DOT);
+    EXPECT_TRUE(cudDark.slots[0].crBk.cr != cudDark.slots[1].crBk.cr);
+
+    const auto cudLight = displayattributesettings::Parse("bunsetsu.colorblind_mode = cud\r\n", /*isDarkApp=*/false);
+    EXPECT_TRUE(cudLight.slots[0].crBk.cr != cudDark.slots[0].crBk.cr);
+    EXPECT_TRUE(cudLight.slots[0].crText.cr == RGB(17, 24, 39));
+
+    // 4. High Contrast mode: yellow/black focus + luminance/underline alternation.
+    const auto hc = displayattributesettings::Parse("bunsetsu.colorblind_mode = high_contrast\r\n", /*isDarkApp=*/false);
+    EXPECT_TRUE(hc.bunsetsu.colorBlindMode == displayattributesettings::ColorBlindMode::HighContrast);
+    EXPECT_TRUE(hc.focus.crBk.cr == RGB(0xFF, 0xD6, 0x00));
+    EXPECT_TRUE(hc.focus.crText.cr == RGB(0x00, 0x00, 0x00));
+    EXPECT_TRUE(hc.slots[0].lsStyle == TF_LS_SOLID && hc.slots[0].fBoldLine == TRUE);
+    EXPECT_TRUE(hc.slots[1].lsStyle == TF_LS_DASH && hc.slots[1].fBoldLine == TRUE);
+    EXPECT_TRUE(hc.slots[0].crBk.cr != hc.slots[1].crBk.cr);
+
+    // 5. bunsetsuattribute::ApplySegments stamps each clause with its own slot atom and clamps safely.
+    const long docLen = 20;
+    const long compStart = 3;
+    const long compEnd = 11; // 8 chars
+    AttrTestRange full{docLen, compStart, compEnd};
+    AttrTestProperty prop;
+    const std::vector<bunsetsuattribute::SegmentSpan> spans = {
+        {0, 2, 100},
+        {2, 3, 200},
+        {5, 3, 102},
+        {8, 5, 103}, // past end -> must be clamped / skipped
+        {0, 0, 104}, // empty -> must be skipped
+    };
+    EXPECT_TRUE(SUCCEEDED(bunsetsuattribute::ApplySegments(0, &full, &prop, spans)));
+    EXPECT_TRUE(prop.stamps.size() == 3u);
+    EXPECT_TRUE(prop.stamps[0].start == 3 && prop.stamps[0].end == 5 && prop.stamps[0].atom == 100);
+    EXPECT_TRUE(prop.stamps[1].start == 5 && prop.stamps[1].end == 8 && prop.stamps[1].atom == 200);
+    EXPECT_TRUE(prop.stamps[2].start == 8 && prop.stamps[2].end == 11 && prop.stamps[2].atom == 102);
+}

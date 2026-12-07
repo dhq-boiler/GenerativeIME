@@ -4,7 +4,9 @@
 #include <msctf.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -13,12 +15,28 @@
 
 namespace displayattributesettings {
 
+constexpr size_t kBunsetsuSlotCount = 6;
+
 enum class ColorMode
 {
     None,     // App default (TF_CT_NONE)
     Fixed,    // Fixed RGB (TF_CT_COLORREF)
     Invert,   // Invert based on app light/dark appearance
     InvertBg  // Invert the resolved background color (255-R, 255-G, 255-B)
+};
+
+enum class ColorBlindMode
+{
+    Off,          // Standard saturation rotation
+    Cud,          // Color Universal Design (Okabe-Ito palette + alternating underline)
+    HighContrast  // Luminance-only contrast + alternating solid/dash underline
+};
+
+struct BunsetsuVisualSpec
+{
+    bool showBadges = true;
+    bool tintRotation = true;
+    ColorBlindMode colorBlindMode = ColorBlindMode::Off;
 };
 
 struct ColorSpec
@@ -41,12 +59,15 @@ struct DisplayAttributeSpecSet
 {
     SegmentSpec input;
     SegmentSpec focus;
+    BunsetsuVisualSpec bunsetsu;
 };
 
 struct DisplayAttributeSet
 {
     TF_DISPLAYATTRIBUTE input;
     TF_DISPLAYATTRIBUTE focus;
+    std::array<TF_DISPLAYATTRIBUTE, kBunsetsuSlotCount> slots;
+    BunsetsuVisualSpec bunsetsu;
 };
 
 inline DisplayAttributeSpecSet DefaultSpec()
@@ -127,11 +148,248 @@ inline TF_DISPLAYATTRIBUTE ResolveSegment(const SegmentSpec& spec, bool isDarkAp
     return out;
 }
 
+inline void RgbToHsl(COLORREF cr, double& h, double& s, double& l)
+{
+    const double r = GetRValue(cr) / 255.0;
+    const double g = GetGValue(cr) / 255.0;
+    const double b = GetBValue(cr) / 255.0;
+    const double cMax = (std::max)({r, g, b});
+    const double cMin = (std::min)({r, g, b});
+    const double delta = cMax - cMin;
+
+    l = (cMax + cMin) * 0.5;
+    if (delta < 1e-6)
+    {
+        h = 0.0;
+        s = 0.0;
+        return;
+    }
+
+    s = delta / (1.0 - std::fabs(2.0 * l - 1.0));
+    if (cMax == r)
+        h = 60.0 * std::fmod(((g - b) / delta), 6.0);
+    else if (cMax == g)
+        h = 60.0 * (((b - r) / delta) + 2.0);
+    else
+        h = 60.0 * (((r - g) / delta) + 4.0);
+    if (h < 0.0) h += 360.0;
+}
+
+inline COLORREF HslToRgb(double h, double s, double l)
+{
+    s = std::clamp(s, 0.0, 1.0);
+    l = std::clamp(l, 0.0, 1.0);
+    h = std::fmod(h, 360.0);
+    if (h < 0.0) h += 360.0;
+
+    const double c = (1.0 - std::fabs(2.0 * l - 1.0)) * s;
+    const double x = c * (1.0 - std::fabs(std::fmod(h / 60.0, 2.0) - 1.0));
+    const double m = l - c * 0.5;
+
+    double r1 = 0, g1 = 0, b1 = 0;
+    if (h < 60.0)       { r1 = c; g1 = x; b1 = 0; }
+    else if (h < 120.0) { r1 = x; g1 = c; b1 = 0; }
+    else if (h < 180.0) { r1 = 0; g1 = c; b1 = x; }
+    else if (h < 240.0) { r1 = 0; g1 = x; b1 = c; }
+    else if (h < 300.0) { r1 = x; g1 = 0; b1 = c; }
+    else                { r1 = c; g1 = 0; b1 = x; }
+
+    auto toByte = [](double v) -> BYTE {
+        return static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(v * 255.0)), 0, 255));
+    };
+    return RGB(toByte(r1 + m), toByte(g1 + m), toByte(b1 + m));
+}
+
+inline double RelativeLuminance(COLORREF cr)
+{
+    auto lin = [](int v) -> double {
+        const double c = v / 255.0;
+        return (c <= 0.03928) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(GetRValue(cr)) + 0.7152 * lin(GetGValue(cr)) + 0.0722 * lin(GetBValue(cr));
+}
+
+inline COLORREF BestContrastText(COLORREF bg)
+{
+    return (RelativeLuminance(bg) > 0.35) ? RGB(17, 24, 39) : RGB(255, 255, 255);
+}
+
+// Computes the background color for a non-focused bunsetsu slot (0..kBunsetsuSlotCount-1).
+// Adjacent slots intentionally alternate lower/higher saturation (or palette hue/luminance
+// in colorblind-support modes) so clause boundaries remain clearly distinguishable.
+inline COLORREF ComputeBunsetsuSlotBg(COLORREF baseBg, bool isDarkApp, size_t slotIndex, ColorBlindMode mode)
+{
+    const size_t idx = slotIndex % kBunsetsuSlotCount;
+
+    if (mode == ColorBlindMode::Cud)
+    {
+        // Okabe-Ito inspired Color Universal Design palette (distinguishable under
+        // protanopia, deuteranopia, and tritanopia). Dark/light variants maintain
+        // strong contrast against white / near-black text respectively.
+        static constexpr std::array<COLORREF, kBunsetsuSlotCount> kCudDark = {
+            RGB(0x1E, 0x3A, 0x5F), // Deep Blue
+            RGB(0x6B, 0x3E, 0x00), // Burnt Orange
+            RGB(0x0F, 0x4C, 0x5C), // Teal
+            RGB(0x5C, 0x27, 0x51), // Reddish Purple
+            RGB(0x5A, 0x4A, 0x00), // Ochre / Yellow-Brown
+            RGB(0x28, 0x4B, 0x73), // Sky Slate Blue
+        };
+        static constexpr std::array<COLORREF, kBunsetsuSlotCount> kCudLight = {
+            RGB(0xD6, 0xE9, 0xFA), // Soft Blue
+            RGB(0xFC, 0xE1, 0xB6), // Soft Orange
+            RGB(0xC7, 0xEC, 0xEF), // Soft Teal
+            RGB(0xF2, 0xD5, 0xEB), // Soft Reddish Purple
+            RGB(0xFA, 0xEE, 0xAE), // Soft Yellow
+            RGB(0xCE, 0xE0, 0xFA), // Soft Sky Blue
+        };
+        return isDarkApp ? kCudDark[idx] : kCudLight[idx];
+    }
+
+    if (mode == ColorBlindMode::HighContrast)
+    {
+        // Pure luminance alternation (hue-independent) for severe color vision
+        // deficiency or low-vision users. Paired with alternating solid/dash underline.
+        static constexpr std::array<COLORREF, kBunsetsuSlotCount> kHcDark = {
+            RGB(0x14, 0x14, 0x14),
+            RGB(0x3F, 0x3F, 0x46),
+            RGB(0x14, 0x14, 0x14),
+            RGB(0x3F, 0x3F, 0x46),
+            RGB(0x14, 0x14, 0x14),
+            RGB(0x3F, 0x3F, 0x46),
+        };
+        static constexpr std::array<COLORREF, kBunsetsuSlotCount> kHcLight = {
+            RGB(0xE5, 0xE7, 0xEB),
+            RGB(0xBD, 0xC5, 0xD1),
+            RGB(0xE5, 0xE7, 0xEB),
+            RGB(0xBD, 0xC5, 0xD1),
+            RGB(0xE5, 0xE7, 0xEB),
+            RGB(0xBD, 0xC5, 0xD1),
+        };
+        return isDarkApp ? kHcDark[idx] : kHcLight[idx];
+    }
+
+    // Standard saturation rotation around baseBg.
+    // Interleaved levels ensure adjacent clauses always have a noticeable step.
+    static constexpr std::array<double, kBunsetsuSlotCount> kSatLevels = {
+        0.16, 0.44, 0.26, 0.56, 0.20, 0.48
+    };
+    static constexpr std::array<double, kBunsetsuSlotCount> kLightOffsets = {
+        0.00, 0.06, 0.02, 0.09, 0.04, 0.07
+    };
+
+    double h = 0.0, s = 0.0, l = 0.0;
+    RgbToHsl(baseBg, h, s, l);
+
+    // If baseBg is achromatic (black/white/gray), seed a calm slate-blue hue so
+    // saturation rotation visibly separates bunsetsu boundaries.
+    if (s < 0.06)
+    {
+        h = 215.0;
+        const double targetS = kSatLevels[idx];
+        double targetL = l;
+        if (l < 0.14)
+        {
+            // Near-black base: lift luminance slightly into a rich dark tint.
+            targetL = 0.12 + kLightOffsets[idx] * 1.4;
+        }
+        else if (l > 0.88)
+        {
+            // Near-white base: lower luminance slightly into a soft pastel tint.
+            targetL = 0.90 - kLightOffsets[idx] * 1.2;
+        }
+        else
+        {
+            targetL = std::clamp(l + ((idx % 2 == 0) ? -0.03 : 0.05), 0.12, 0.90);
+        }
+        return HslToRgb(h, targetS, targetL);
+    }
+
+    // Chromatic base: preserve the user's hue and rotate saturation (with a
+    // gentle luminance step so even high-saturation bases show clear boundaries).
+    const double satDelta = (kSatLevels[idx] - 0.30) * 0.95;
+    const double targetS = std::clamp(s + satDelta, 0.10, 0.95);
+    const double lDir = (l < 0.5) ? 1.0 : -1.0;
+    const double targetL = std::clamp(l + lDir * kLightOffsets[idx], 0.10, 0.92);
+    return HslToRgb(h, targetS, targetL);
+}
+
+inline TF_DISPLAYATTRIBUTE ResolveBunsetsuFocus(const DisplayAttributeSpecSet& spec, bool isDarkApp)
+{
+    if (spec.bunsetsu.colorBlindMode == ColorBlindMode::Cud)
+    {
+        TF_DISPLAYATTRIBUTE out{};
+        out.crBk = MakeColorRef(RGB(0x00, 0x5A, 0xB5));
+        out.crText = MakeColorRef(RGB(0xFF, 0xFF, 0xFF));
+        out.lsStyle = TF_LS_SOLID;
+        out.fBoldLine = TRUE;
+        out.crLine = MakeColorRef(RGB(0xFF, 0xD1, 0x66));
+        out.bAttr = TF_ATTR_TARGET_CONVERTED;
+        return out;
+    }
+    if (spec.bunsetsu.colorBlindMode == ColorBlindMode::HighContrast)
+    {
+        TF_DISPLAYATTRIBUTE out{};
+        out.crBk = MakeColorRef(RGB(0xFF, 0xD6, 0x00));
+        out.crText = MakeColorRef(RGB(0x00, 0x00, 0x00));
+        out.lsStyle = TF_LS_SOLID;
+        out.fBoldLine = TRUE;
+        out.crLine = MakeColorRef(RGB(0x00, 0x00, 0x00));
+        out.bAttr = TF_ATTR_TARGET_CONVERTED;
+        return out;
+    }
+    return ResolveSegment(spec.focus, isDarkApp);
+}
+
+inline TF_DISPLAYATTRIBUTE ResolveBunsetsuSlot(
+    const DisplayAttributeSpecSet& spec,
+    bool isDarkApp,
+    size_t slotIndex)
+{
+    TF_DISPLAYATTRIBUTE base = ResolveSegment(spec.input, isDarkApp);
+    const bool useRotation = spec.bunsetsu.tintRotation || spec.bunsetsu.colorBlindMode != ColorBlindMode::Off;
+    if (!useRotation)
+        return base;
+
+    const COLORREF baseBg = (base.crBk.type == TF_CT_COLORREF)
+        ? base.crBk.cr
+        : (isDarkApp ? RGB(0x1E, 0x1E, 0x1E) : RGB(0xF3, 0xF4, 0xF6));
+    const COLORREF slotBg = ComputeBunsetsuSlotBg(baseBg, isDarkApp, slotIndex, spec.bunsetsu.colorBlindMode);
+
+    TF_DISPLAYATTRIBUTE out = base;
+    out.crBk = MakeColorRef(slotBg);
+
+    if (spec.bunsetsu.colorBlindMode != ColorBlindMode::Off)
+    {
+        const COLORREF fg = BestContrastText(slotBg);
+        out.crText = MakeColorRef(fg);
+        // Non-color boundary cue: alternate solid and dotted/dashed underline.
+        out.lsStyle = (slotIndex % 2 == 0)
+            ? TF_LS_SOLID
+            : (spec.bunsetsu.colorBlindMode == ColorBlindMode::HighContrast ? TF_LS_DASH : TF_LS_DOT);
+        out.fBoldLine = (spec.bunsetsu.colorBlindMode == ColorBlindMode::HighContrast) ? TRUE : FALSE;
+        out.crLine = MakeColorRef(fg);
+    }
+    else if (spec.input.text.mode == ColorMode::InvertBg)
+    {
+        out.crText = MakeColorRef(
+            RGB(255 - GetRValue(slotBg), 255 - GetGValue(slotBg), 255 - GetBValue(slotBg)));
+    }
+    else if (spec.input.text.mode == ColorMode::None)
+    {
+        out.crText = MakeColorRef(BestContrastText(slotBg));
+    }
+
+    return out;
+}
+
 inline DisplayAttributeSet Resolve(const DisplayAttributeSpecSet& spec, bool isDarkApp)
 {
     DisplayAttributeSet out{};
     out.input = ResolveSegment(spec.input, isDarkApp);
-    out.focus = ResolveSegment(spec.focus, isDarkApp);
+    out.focus = ResolveBunsetsuFocus(spec, isDarkApp);
+    for (size_t i = 0; i < kBunsetsuSlotCount; ++i)
+        out.slots[i] = ResolveBunsetsuSlot(spec, isDarkApp, i);
+    out.bunsetsu = spec.bunsetsu;
     return out;
 }
 
@@ -258,6 +516,27 @@ inline bool ParseBool(std::string_view raw, BOOL& out)
     return false;
 }
 
+inline bool ParseColorBlindMode(std::string_view raw, ColorBlindMode& out)
+{
+    const std::string s = ToLowerAscii(TrimAscii(raw));
+    if (s == "off" || s == "none" || s == "default")
+    {
+        out = ColorBlindMode::Off;
+        return true;
+    }
+    if (s == "cud" || s == "okabe_ito" || s == "colorblind" || s == "on")
+    {
+        out = ColorBlindMode::Cud;
+        return true;
+    }
+    if (s == "high_contrast" || s == "highcontrast" || s == "hc" || s == "monochrome")
+    {
+        out = ColorBlindMode::HighContrast;
+        return true;
+    }
+    return false;
+}
+
 inline DisplayAttributeSpecSet ParseSpec(std::string_view content)
 {
     DisplayAttributeSpecSet result = DefaultSpec();
@@ -288,6 +567,26 @@ inline DisplayAttributeSpecSet ParseSpec(std::string_view content)
 
         const std::string key = ToLowerAscii(TrimAscii(std::string_view(trimmed).substr(0, eq)));
         const std::string_view val = std::string_view(trimmed).substr(eq + 1);
+
+        if (key.rfind("bunsetsu.", 0) == 0)
+        {
+            const std::string field = key.substr(9);
+            if (field == "badges")
+            {
+                BOOL b = TRUE;
+                if (ParseBool(val, b)) result.bunsetsu.showBadges = (b != FALSE);
+            }
+            else if (field == "tint_rotation")
+            {
+                BOOL b = TRUE;
+                if (ParseBool(val, b)) result.bunsetsu.tintRotation = (b != FALSE);
+            }
+            else if (field == "colorblind_mode")
+            {
+                ParseColorBlindMode(val, result.bunsetsu.colorBlindMode);
+            }
+            continue;
+        }
 
         SegmentSpec* target = nullptr;
         std::string field;
@@ -393,7 +692,9 @@ inline DisplayAttributeSet LoadCached()
         spec.focus.text.mode == ColorMode::Invert ||
         spec.focus.text.mode == ColorMode::InvertBg ||
         spec.focus.bg.mode == ColorMode::Invert ||
-        spec.focus.underlineColor.mode == ColorMode::Invert;
+        spec.focus.underlineColor.mode == ColorMode::Invert ||
+        spec.bunsetsu.tintRotation ||
+        spec.bunsetsu.colorBlindMode != ColorBlindMode::Off;
     const bool isDark = needsAppearance ? DetectActiveAppDarkAppearance() : false;
     return Resolve(spec, isDark);
 }

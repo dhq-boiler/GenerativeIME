@@ -2,8 +2,16 @@
 #include <msctf.h>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 namespace bunsetsuattribute {
+
+struct SegmentSpan
+{
+    ULONG start = 0;
+    ULONG length = 0;
+    TfGuidAtom atom = TF_INVALID_GUIDATOM;
+};
 
 template<class Property, class Range>
 HRESULT SetAttributeOnRange(TfEditCookie ec, Property* pProp, Range* pRange, TfGuidAtom atom)
@@ -124,6 +132,61 @@ HRESULT Apply(
             if (ClampSubRangeToFull(ec, pPost, pFull))
                 SetAttributeOnRange(ec, pProp, pPost, inputAtom);
             pPost->Release();
+        }
+    }
+
+    return S_OK;
+}
+
+// Stamp an arbitrary list of non-overlapping [start, start + length) sub-ranges
+// inside pFull with their respective DisplayAttribute atoms. Clamps every sub-range
+// strictly within [pFull.start, pFull.end] and skips empty or invalid-atom spans.
+template<class Range, class Property>
+HRESULT ApplySegments(
+    TfEditCookie ec,
+    Range* pFull,
+    Property* pProp,
+    const std::vector<SegmentSpan>& segments)
+{
+    if (!pFull || !pProp) return E_INVALIDARG;
+
+    BOOL fullEmpty = TRUE;
+    if (FAILED(pFull->IsEmpty(ec, &fullEmpty)) || fullEmpty)
+        return S_OK;
+
+    TF_HALTCOND haltEnd{};
+    const TF_HALTCOND* pHaltEnd = nullptr;
+    if constexpr (std::is_base_of_v<ITfRange, Range>)
+    {
+        haltEnd.pHaltRange = pFull;
+        haltEnd.aHaltPos = TF_ANCHOR_END;
+        haltEnd.dwFlags = 0;
+        pHaltEnd = &haltEnd;
+    }
+
+    auto toLongClamped = [](ULONG v) -> LONG {
+        const ULONG maxLong = static_cast<ULONG>((std::numeric_limits<LONG>::max)());
+        return static_cast<LONG>(v > maxLong ? maxLong : v);
+    };
+
+    for (const auto& seg : segments)
+    {
+        if (seg.length == 0 || seg.atom == TF_INVALID_GUIDATOM)
+            continue;
+
+        Range* pSub = nullptr;
+        if (SUCCEEDED(pFull->Clone(&pSub)) && pSub)
+        {
+            LONG shifted = 0;
+            if (seg.start > 0)
+                pSub->ShiftStart(ec, toLongClamped(seg.start), &shifted, pHaltEnd);
+            if (SUCCEEDED(pSub->Collapse(ec, TF_ANCHOR_START)))
+            {
+                pSub->ShiftEnd(ec, toLongClamped(seg.length), &shifted, pHaltEnd);
+                if (ClampSubRangeToFull(ec, pSub, pFull))
+                    SetAttributeOnRange(ec, pProp, pSub, seg.atom);
+            }
+            pSub->Release();
         }
     }
 

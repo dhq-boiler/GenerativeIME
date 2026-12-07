@@ -72,6 +72,33 @@ namespace
         pFull->Release();
         return hr;
     }
+
+    HRESULT ApplyBunsetsuSegmentsToComposition(
+        TfEditCookie ec, ITfContext* pContext, ITfComposition* pComposition,
+        const std::vector<bunsetsuattribute::SegmentSpan>& segments)
+    {
+        if (!pContext || !pComposition) return E_UNEXPECTED;
+        if (segments.empty())
+            return ApplyInputAttributeToComposition(ec, pContext, pComposition);
+
+        ITfRange* pFull = nullptr;
+        HRESULT hr = pComposition->GetRange(&pFull);
+        if (FAILED(hr) || !pFull) return hr;
+
+        ITfProperty* pProp = nullptr;
+        hr = pContext->GetProperty(GUID_PROP_ATTRIBUTE, &pProp);
+        if (FAILED(hr) || !pProp)
+        {
+            pFull->Release();
+            return hr;
+        }
+
+        hr = bunsetsuattribute::ApplySegments(ec, pFull, pProp, segments);
+
+        pProp->Release();
+        pFull->Release();
+        return hr;
+    }
 }
 
 CEditSession::CEditSession(CTextService* pService, ITfContext* pContext, EditAction action, const std::wstring& text)
@@ -262,7 +289,9 @@ HRESULT CEditSession::DoStartAndUpdate(TfEditCookie ec)
     }
 
     m_pService->SetComposition(pComposition);
-    if (m_hasFocus)
+    if (!m_segments.empty())
+        ApplyBunsetsuSegmentsToComposition(ec, m_pContext, pComposition, m_segments);
+    else if (m_hasFocus)
         ApplyBunsetsuAttributesToComposition(ec, m_pContext, pComposition,
                                              static_cast<ULONG>(m_focusedStart), static_cast<ULONG>(m_focusedLen));
     else
@@ -335,7 +364,9 @@ HRESULT CEditSession::DoUpdate(TfEditCookie ec)
 
     // Re-stamp the attribute: SetText replaces the range contents and TSF
     // does not carry the property forward to the freshly-inserted characters.
-    if (m_hasFocus)
+    if (!m_segments.empty())
+        ApplyBunsetsuSegmentsToComposition(ec, m_pContext, pComposition, m_segments);
+    else if (m_hasFocus)
         ApplyBunsetsuAttributesToComposition(ec, m_pContext, pComposition,
                                              static_cast<ULONG>(m_focusedStart), static_cast<ULONG>(m_focusedLen));
     else
@@ -510,6 +541,98 @@ STDMETHODIMP CGetBunsetsuRectSession::DoEditSession(TfEditCookie ec)
     pSub->Release();
     pView->Release();
     return hr;
+}
+
+// ---------------------------------------------------------------------------
+// CGetBunsetsuRectsSession
+// ---------------------------------------------------------------------------
+
+CGetBunsetsuRectsSession::CGetBunsetsuRectsSession(
+    ITfContext* ctx, ITfComposition* comp,
+    std::vector<BunsetsuRangeQuery> queries,
+    std::vector<RECT>* outRects)
+    : m_cRef(1), m_ctx(ctx), m_comp(comp),
+      m_queries(std::move(queries)), m_outRects(outRects)
+{
+    if (m_ctx) m_ctx->AddRef();
+    if (m_comp) m_comp->AddRef();
+    InterlockedIncrement(&g_cRefDll);
+}
+
+CGetBunsetsuRectsSession::~CGetBunsetsuRectsSession()
+{
+    if (m_comp) m_comp->Release();
+    if (m_ctx) m_ctx->Release();
+    InterlockedDecrement(&g_cRefDll);
+}
+
+STDMETHODIMP CGetBunsetsuRectsSession::QueryInterface(REFIID riid, void** ppvObj)
+{
+    if (!ppvObj) return E_INVALIDARG;
+    *ppvObj = nullptr;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession))
+    {
+        *ppvObj = static_cast<ITfEditSession*>(this);
+        AddRef();
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+STDMETHODIMP_(ULONG) CGetBunsetsuRectsSession::AddRef()
+{
+    return InterlockedIncrement(&m_cRef);
+}
+
+STDMETHODIMP_(ULONG) CGetBunsetsuRectsSession::Release()
+{
+    LONG c = InterlockedDecrement(&m_cRef);
+    if (c == 0) delete this;
+    return c;
+}
+
+STDMETHODIMP CGetBunsetsuRectsSession::DoEditSession(TfEditCookie ec)
+{
+    if (!m_ctx || !m_comp || !m_outRects) return E_INVALIDARG;
+    m_outRects->clear();
+
+    ITfContextView* pView = nullptr;
+    HRESULT hr = m_ctx->GetActiveView(&pView);
+    if (FAILED(hr) || !pView) return hr;
+
+    ITfRange* pFull = nullptr;
+    hr = m_comp->GetRange(&pFull);
+    if (FAILED(hr) || !pFull)
+    {
+        pView->Release();
+        return hr;
+    }
+
+    TF_HALTCOND haltEnd{ pFull, TF_ANCHOR_END, 0 };
+    m_outRects->reserve(m_queries.size());
+    for (const auto& q : m_queries)
+    {
+        RECT rc = {};
+        ITfRange* pSub = nullptr;
+        if (SUCCEEDED(pFull->Clone(&pSub)) && pSub)
+        {
+            LONG shifted = 0;
+            if (q.start > 0)
+                pSub->ShiftStart(ec, static_cast<LONG>(q.start), &shifted, &haltEnd);
+            pSub->Collapse(ec, TF_ANCHOR_START);
+            if (q.length > 0)
+                pSub->ShiftEnd(ec, static_cast<LONG>(q.length), &shifted, &haltEnd);
+            BOOL clipped = FALSE;
+            if (FAILED(pView->GetTextExt(ec, pSub, &rc, &clipped)))
+                rc = {};
+            pSub->Release();
+        }
+        m_outRects->push_back(rc);
+    }
+
+    pFull->Release();
+    pView->Release();
+    return S_OK;
 }
 
 HRESULT CEditSession::DoEnd(TfEditCookie ec, bool cancel)

@@ -164,6 +164,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClCompile Include="romajitokana.cpp" />
     <ClCompile Include="debertaranker.cpp" />
     <ClCompile Include="candidatewindow.cpp" />
+    <ClCompile Include="bunsetsubadgewindow.cpp" />
     <ClCompile Include="symboldictionary.cpp" />
     <ClCompile Include="learningstore.cpp" />
     <ClCompile Include="conversionevents.cpp" />
@@ -191,6 +192,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClInclude Include="continuationranking.h" />
     <ClInclude Include="dictionarycontext.h" />
     <ClInclude Include="candidatewindow.h" />
+    <ClInclude Include="bunsetsubadgewindow.h" />
     <ClInclude Include="symboldictionary.h" />
     <ClInclude Include="learningstore.h" />
     <ClInclude Include="conversionevents.h" />

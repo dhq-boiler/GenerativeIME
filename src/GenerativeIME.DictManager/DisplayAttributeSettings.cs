@@ -13,6 +13,20 @@ public enum ColorSettingMode
     Fixed
 }
 
+public enum ColorBlindSupportMode
+{
+    Off,
+    Cud,
+    HighContrast
+}
+
+public sealed class BunsetsuVisualSettings
+{
+    public bool ShowBadges { get; set; } = true;
+    public bool TintRotation { get; set; } = true;
+    public ColorBlindSupportMode ColorBlindMode { get; set; } = ColorBlindSupportMode.Off;
+}
+
 public sealed class SegmentDisplayStyle
 {
     public ColorSettingMode TextColorMode { get; set; } = ColorSettingMode.None;
@@ -29,6 +43,7 @@ public sealed class DisplayAttributeConfig
 {
     public SegmentDisplayStyle Focus { get; set; } = new();
     public SegmentDisplayStyle Input { get; set; } = new();
+    public BunsetsuVisualSettings Bunsetsu { get; set; } = new();
 
     public static DisplayAttributeConfig Default() => new()
     {
@@ -183,6 +198,12 @@ public static class DisplayAttributeStore
             var key = line[..eq].Trim().ToLowerInvariant();
             var val = line[(eq + 1)..].Trim();
 
+            if (key.StartsWith("bunsetsu.", StringComparison.Ordinal))
+            {
+                ApplyBunsetsuField(cfg.Bunsetsu, key[9..], val);
+                continue;
+            }
+
             SegmentDisplayStyle? target = null;
             string field;
             if (key.StartsWith("focus.", StringComparison.Ordinal))
@@ -219,8 +240,12 @@ public static class DisplayAttributeStore
         sb.AppendLine("# GenerativeIME composition display attributes");
         sb.AppendLine("# Color format: #RRGGBB | invert | invert_bg | none");
         sb.AppendLine("# Underline format: none | solid | dot | dash | squiggle");
+        sb.AppendLine("# Bunsetsu colorblind_mode: off | cud | high_contrast");
         AppendSegment(sb, "focus", cfg.Focus);
         AppendSegment(sb, "input", cfg.Input);
+        sb.Append("bunsetsu.badges=").AppendLine(cfg.Bunsetsu.ShowBadges ? "true" : "false");
+        sb.Append("bunsetsu.tint_rotation=").AppendLine(cfg.Bunsetsu.TintRotation ? "true" : "false");
+        sb.Append("bunsetsu.colorblind_mode=").AppendLine(FormatColorBlindMode(cfg.Bunsetsu.ColorBlindMode));
 
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
@@ -314,5 +339,161 @@ public static class DisplayAttributeStore
         sb.Append(prefix).Append(".underline=").AppendLine(ulStyle);
         sb.Append(prefix).Append(".underline_bold=").AppendLine(s.UnderlineBold ? "true" : "false");
         sb.Append(prefix).Append(".underline_color=").AppendLine(ulColor);
+    }
+
+    private static void ApplyBunsetsuField(BunsetsuVisualSettings target, string field, string val)
+    {
+        var lower = val.ToLowerInvariant();
+        switch (field)
+        {
+            case "badges":
+                if (lower is "true" or "1" or "yes") target.ShowBadges = true;
+                else if (lower is "false" or "0" or "no") target.ShowBadges = false;
+                break;
+
+            case "tint_rotation":
+                if (lower is "true" or "1" or "yes") target.TintRotation = true;
+                else if (lower is "false" or "0" or "no") target.TintRotation = false;
+                break;
+
+            case "colorblind_mode":
+                if (lower is "off" or "none" or "default")
+                    target.ColorBlindMode = ColorBlindSupportMode.Off;
+                else if (lower is "cud" or "okabe_ito" or "colorblind" or "on")
+                    target.ColorBlindMode = ColorBlindSupportMode.Cud;
+                else if (lower is "high_contrast" or "highcontrast" or "hc" or "monochrome")
+                    target.ColorBlindMode = ColorBlindSupportMode.HighContrast;
+                break;
+        }
+    }
+
+    public static string FormatColorBlindMode(ColorBlindSupportMode mode) => mode switch
+    {
+        ColorBlindSupportMode.Cud => "cud",
+        ColorBlindSupportMode.HighContrast => "high_contrast",
+        _ => "off"
+    };
+
+    public static ColorBlindSupportMode ParseColorBlindModeTag(string tag) => tag.ToLowerInvariant() switch
+    {
+        "cud" => ColorBlindSupportMode.Cud,
+        "high_contrast" => ColorBlindSupportMode.HighContrast,
+        _ => ColorBlindSupportMode.Off
+    };
+
+    private static void RgbToHsl(Color c, out double h, out double s, out double l)
+    {
+        double r = c.R / 255.0;
+        double g = c.G / 255.0;
+        double b = c.B / 255.0;
+        double cMax = Math.Max(r, Math.Max(g, b));
+        double cMin = Math.Min(r, Math.Min(g, b));
+        double delta = cMax - cMin;
+
+        l = (cMax + cMin) * 0.5;
+        if (delta < 1e-6)
+        {
+            h = 0.0;
+            s = 0.0;
+            return;
+        }
+
+        s = delta / (1.0 - Math.Abs(2.0 * l - 1.0));
+        if (cMax == r) h = 60.0 * (((g - b) / delta) % 6.0);
+        else if (cMax == g) h = 60.0 * (((b - r) / delta) + 2.0);
+        else h = 60.0 * (((r - g) / delta) + 4.0);
+        if (h < 0.0) h += 360.0;
+    }
+
+    private static Color HslToRgb(double h, double s, double l)
+    {
+        s = Math.Clamp(s, 0.0, 1.0);
+        l = Math.Clamp(l, 0.0, 1.0);
+        h %= 360.0;
+        if (h < 0.0) h += 360.0;
+
+        double c = (1.0 - Math.Abs(2.0 * l - 1.0)) * s;
+        double x = c * (1.0 - Math.Abs((h / 60.0) % 2.0 - 1.0));
+        double m = l - c * 0.5;
+
+        double r1 = 0, g1 = 0, b1 = 0;
+        if (h < 60.0) { r1 = c; g1 = x; }
+        else if (h < 120.0) { r1 = x; g1 = c; }
+        else if (h < 180.0) { g1 = c; b1 = x; }
+        else if (h < 240.0) { g1 = x; b1 = c; }
+        else if (h < 300.0) { r1 = x; b1 = c; }
+        else { r1 = c; b1 = x; }
+
+        static byte ToByte(double v) => (byte)Math.Clamp((int)Math.Round(v * 255.0), 0, 255);
+        return Color.FromRgb(ToByte(r1 + m), ToByte(g1 + m), ToByte(b1 + m));
+    }
+
+    public static double RelativeLuminance(Color c)
+    {
+        static double Lin(byte v)
+        {
+            double x = v / 255.0;
+            return x <= 0.03928 ? x / 12.92 : Math.Pow((x + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Lin(c.R) + 0.7152 * Lin(c.G) + 0.0722 * Lin(c.B);
+    }
+
+    public static Color BestContrastText(Color bg) =>
+        RelativeLuminance(bg) > 0.35 ? Color.FromRgb(0x11, 0x18, 0x27) : Colors.White;
+
+    public static Color ComputeBunsetsuSlotBg(Color baseBg, bool isDarkApp, int slotIndex, ColorBlindSupportMode mode)
+    {
+        int idx = ((slotIndex % 6) + 6) % 6;
+        if (mode == ColorBlindSupportMode.Cud)
+        {
+            Color[] dark =
+            [
+                Color.FromRgb(0x1E, 0x3A, 0x5F),
+                Color.FromRgb(0x6B, 0x3E, 0x00),
+                Color.FromRgb(0x0F, 0x4C, 0x5C),
+                Color.FromRgb(0x5C, 0x27, 0x51),
+                Color.FromRgb(0x5A, 0x4A, 0x00),
+                Color.FromRgb(0x28, 0x4B, 0x73),
+            ];
+            Color[] light =
+            [
+                Color.FromRgb(0xD6, 0xE9, 0xFA),
+                Color.FromRgb(0xFC, 0xE1, 0xB6),
+                Color.FromRgb(0xC7, 0xEC, 0xEF),
+                Color.FromRgb(0xF2, 0xD5, 0xEB),
+                Color.FromRgb(0xFA, 0xEE, 0xAE),
+                Color.FromRgb(0xCE, 0xE0, 0xFA),
+            ];
+            return isDarkApp ? dark[idx] : light[idx];
+        }
+
+        if (mode == ColorBlindSupportMode.HighContrast)
+        {
+            return isDarkApp
+                ? (idx % 2 == 0 ? Color.FromRgb(0x14, 0x14, 0x14) : Color.FromRgb(0x3F, 0x3F, 0x46))
+                : (idx % 2 == 0 ? Color.FromRgb(0xE5, 0xE7, 0xEB) : Color.FromRgb(0xBD, 0xC5, 0xD1));
+        }
+
+        double[] satLevels = [0.16, 0.44, 0.26, 0.56, 0.20, 0.48];
+        double[] lightOffsets = [0.00, 0.06, 0.02, 0.09, 0.04, 0.07];
+
+        RgbToHsl(baseBg, out double h, out double s, out double l);
+        if (s < 0.06)
+        {
+            h = 215.0;
+            double targetS = satLevels[idx];
+            double targetL = l < 0.14
+                ? 0.12 + lightOffsets[idx] * 1.4
+                : l > 0.88
+                    ? 0.90 - lightOffsets[idx] * 1.2
+                    : Math.Clamp(l + (idx % 2 == 0 ? -0.03 : 0.05), 0.12, 0.90);
+            return HslToRgb(h, targetS, targetL);
+        }
+
+        double satDelta = (satLevels[idx] - 0.30) * 0.95;
+        double outS = Math.Clamp(s + satDelta, 0.10, 0.95);
+        double lDir = l < 0.5 ? 1.0 : -1.0;
+        double outL = Math.Clamp(l + lDir * lightOffsets[idx], 0.10, 0.92);
+        return HslToRgb(h, outS, outL);
     }
 }

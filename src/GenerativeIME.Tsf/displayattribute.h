@@ -55,9 +55,32 @@ private:
     LONG m_cRef;
 };
 
+// Rotating non-focused bunsetsu attribute (slots 0..c_bunsetsuSlotCount-1).
+// Each slot resolves its background tint (and optional colorblind-safe underline)
+// from displayattributesettings::LoadCached().slots[m_slotIndex].
+class CDisplayAttributeInfoBunsetsuSlot : public ITfDisplayAttributeInfo
+{
+public:
+    explicit CDisplayAttributeInfoBunsetsuSlot(size_t slotIndex);
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    STDMETHODIMP GetGUID(GUID* pguid) override;
+    STDMETHODIMP GetDescription(BSTR* pbstrDesc) override;
+    STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* ptfDisplayAttr) override;
+    STDMETHODIMP SetAttributeInfo(const TF_DISPLAYATTRIBUTE* ptfDisplayAttr) override;
+    STDMETHODIMP Reset() override;
+
+private:
+    ~CDisplayAttributeInfoBunsetsuSlot();
+    LONG m_cRef;
+    size_t m_slotIndex;
+};
+
 // IEnumTfDisplayAttributeInfo returned from CTextService::EnumDisplayAttributeInfo.
-// Enumerates the Input attribute and the BunsetsuFocus attribute (in that
-// order).
+// Enumerates Input, BunsetsuFocus, and BunsetsuSlot[0..c_bunsetsuSlotCount-1].
 class CEnumDisplayAttributeInfo : public IEnumTfDisplayAttributeInfo
 {
 public:
