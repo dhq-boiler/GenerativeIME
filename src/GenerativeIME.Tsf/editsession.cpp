@@ -1,4 +1,5 @@
 #include "bracketedit.h"
+#include "bunsetsuattribute.h"
 #include "romajirecovery.h"
 #include "editsession.h"
 #include "textservice.h"
@@ -62,43 +63,14 @@ namespace
             return hr;
         }
 
-        // Build [pre, focused, post] by cloning the full range and shifting
-        // anchors. ShiftStart / ShiftEnd take character counts and return
-        // how many they actually moved (clamped at range boundaries).
-        ITfRange* pPre = nullptr;
-        ITfRange* pFocused = nullptr;
-        ITfRange* pPost = nullptr;
-        pFull->Clone(&pPre);
-        pFull->Clone(&pFocused);
-        pFull->Clone(&pPost);
-
-        if (pPre)
-        {
-            LONG shifted = 0;
-            pPre->ShiftEnd(ec, static_cast<LONG>(focusedStart), &shifted, nullptr);
-            SetAttributeOnRange(ec, pProp, pPre, g_gaDisplayAttributeInput);
-            pPre->Release();
-        }
-        if (pFocused)
-        {
-            LONG shifted = 0;
-            pFocused->ShiftStart(ec, static_cast<LONG>(focusedStart), &shifted, nullptr);
-            pFocused->Collapse(ec, TF_ANCHOR_START);
-            pFocused->ShiftEnd(ec, static_cast<LONG>(focusedLen), &shifted, nullptr);
-            SetAttributeOnRange(ec, pProp, pFocused, g_gaDisplayAttributeBunsetsuFocus);
-            pFocused->Release();
-        }
-        if (pPost)
-        {
-            LONG shifted = 0;
-            pPost->ShiftStart(ec, static_cast<LONG>(focusedStart + focusedLen), &shifted, nullptr);
-            SetAttributeOnRange(ec, pProp, pPost, g_gaDisplayAttributeInput);
-            pPost->Release();
-        }
+        hr = bunsetsuattribute::Apply(
+            ec, pFull, pProp,
+            focusedStart, focusedLen,
+            g_gaDisplayAttributeInput, g_gaDisplayAttributeBunsetsuFocus);
 
         pProp->Release();
         pFull->Release();
-        return S_OK;
+        return hr;
     }
 }
 
@@ -498,22 +470,33 @@ STDMETHODIMP CGetBunsetsuRectSession::DoEditSession(TfEditCookie ec)
     HRESULT hr = m_ctx->GetActiveView(&pView);
     if (FAILED(hr) || !pView) return hr;
 
-    ITfRange* pSub = nullptr;
-    hr = m_comp->GetRange(&pSub);
-    if (FAILED(hr) || !pSub)
+    ITfRange* pFull = nullptr;
+    hr = m_comp->GetRange(&pFull);
+    if (FAILED(hr) || !pFull)
     {
         pView->Release();
         return hr;
     }
 
-    // Trim the cloned range to [m_start, m_start + m_length) before asking
-    // for its on-screen rect. ShiftStart / ShiftEnd return how many chars
-    // they actually moved (clamped at the range's natural boundaries) so a
-    // request past the end just gives us the tail rect, which is fine.
+    ITfRange* pSub = nullptr;
+    hr = pFull->Clone(&pSub);
+    if (FAILED(hr) || !pSub)
+    {
+        pFull->Release();
+        pView->Release();
+        return hr;
+    }
+
+    // Clamp the sub-range to the composition's end anchor so we never read
+    // outside the composition into trailing document text or line breaks.
+    TF_HALTCOND haltEnd{ pFull, TF_ANCHOR_END, 0 };
     LONG shifted = 0;
-    pSub->ShiftStart(ec, static_cast<LONG>(m_start), &shifted, nullptr);
+    if (m_start > 0)
+        pSub->ShiftStart(ec, static_cast<LONG>(m_start), &shifted, &haltEnd);
     pSub->Collapse(ec, TF_ANCHOR_START);
-    pSub->ShiftEnd(ec, static_cast<LONG>(m_length), &shifted, nullptr);
+    if (m_length > 0)
+        pSub->ShiftEnd(ec, static_cast<LONG>(m_length), &shifted, &haltEnd);
+    pFull->Release();
 
     RECT rc = {};
     BOOL clipped = FALSE;

@@ -196,6 +196,7 @@ xcopy /Y /D "$(ProjectDir)..\..\third_party\mecab\unidic-lite\*" "$(OutDir)unidi
     <ClInclude Include="skkdictionary.h" />
     <ClInclude Include="bunsetsu.h" />
     <ClInclude Include="bracketedit.h" />
+    <ClInclude Include="bunsetsuattribute.h" />
     <ClInclude Include="masks.h" />
     <ClInclude Include="alphaspell.h" />
     <ClInclude Include="emojitext.h" />

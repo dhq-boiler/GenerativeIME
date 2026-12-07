@@ -1,4 +1,5 @@
 #include "../src/GenerativeIME.Tsf/bracketedit.h"
+#include "../src/GenerativeIME.Tsf/bunsetsuattribute.h"
 #include "../src/GenerativeIME.Tsf/romajirecovery.h"
 // Core-logic unit tests for GenerativeIME. Compiled as a standalone EXE so
 // we can run the IME's pure / mostly-pure modules without going through
@@ -5069,4 +5070,122 @@ TEST(misconversion_20261202_numeric_counters_and_curated_heads)
     EXPECT_TRUE(std::find(kyouno.begin(), kyouno.end(), L"京野") != kyouno.end());
     const auto udon = d->Lookup(L"うどん");
     EXPECT_TRUE(std::find(udon.begin(), udon.end(), L"饂飩") != udon.end());
+}
+
+
+namespace {
+struct AttrStamp { size_t start; size_t end; TfGuidAtom atom; };
+struct AttrTestRange {
+    size_t docLen;
+    size_t start;
+    size_t end;
+    bool honorHaltCond = false;
+    HRESULT IsEmpty(TfEditCookie, BOOL* empty) { *empty = (start == end) ? TRUE : FALSE; return S_OK; }
+    HRESULT Clone(AttrTestRange** out) { *out = new AttrTestRange(*this); return S_OK; }
+    HRESULT Collapse(TfEditCookie, TfAnchor anchor) {
+        if (anchor == TF_ANCHOR_START) end = start; else start = end;
+        return S_OK;
+    }
+    ULONG Release() { delete this; return 0; }
+    HRESULT ShiftStart(TfEditCookie, LONG n, LONG* shifted, const TF_HALTCOND*) {
+        long long next = static_cast<long long>(start) + n;
+        if (next < 0) next = 0;
+        if (static_cast<size_t>(next) > docLen) next = static_cast<long long>(docLen);
+        *shifted = static_cast<LONG>(next - static_cast<long long>(start));
+        start = static_cast<size_t>(next);
+        if (start > end) end = start; // TSF ShiftStart pushes end past itself
+        return S_OK;
+    }
+    HRESULT ShiftEnd(TfEditCookie, LONG n, LONG* shifted, const TF_HALTCOND*) {
+        long long next = static_cast<long long>(end) + n;
+        if (next < 0) next = 0;
+        if (static_cast<size_t>(next) > docLen) next = static_cast<long long>(docLen);
+        *shifted = static_cast<LONG>(next - static_cast<long long>(end));
+        end = static_cast<size_t>(next);
+        if (end < start) start = end;
+        return S_OK;
+    }
+    HRESULT CompareStart(TfEditCookie, AttrTestRange* other, TfAnchor anchor, LONG* out) {
+        const size_t rhs = (anchor == TF_ANCHOR_START) ? other->start : other->end;
+        *out = (start < rhs) ? -1 : ((start > rhs) ? 1 : 0);
+        return S_OK;
+    }
+    HRESULT CompareEnd(TfEditCookie, AttrTestRange* other, TfAnchor anchor, LONG* out) {
+        const size_t rhs = (anchor == TF_ANCHOR_START) ? other->start : other->end;
+        *out = (end < rhs) ? -1 : ((end > rhs) ? 1 : 0);
+        return S_OK;
+    }
+    HRESULT ShiftEndToRange(TfEditCookie, AttrTestRange* other, TfAnchor anchor) {
+        end = (anchor == TF_ANCHOR_START) ? other->start : other->end;
+        if (end < start) start = end;
+        return S_OK;
+    }
+};
+struct AttrTestProperty {
+    std::vector<AttrStamp> stamps;
+    HRESULT SetValue(TfEditCookie, AttrTestRange* range, const VARIANT* v) {
+        stamps.push_back({range->start, range->end, static_cast<TfGuidAtom>(v->lVal)});
+        return S_OK;
+    }
+};
+}
+
+TEST(bunsetsu_display_attribute_never_escapes_composition_into_trailing_newlines)
+{
+    constexpr TfGuidAtom kInput = 101;
+    constexpr TfGuidAtom kFocus = 202;
+    // Document: "本文" (0..2) + composition "1じめん竊" (2..7) + "\r\n次の行" (7..12)
+    const size_t docLen = 12;
+    const size_t compStart = 2;
+    const size_t compEnd = 7;
+
+    // Middle bunsetsu focused ("めん": offset 2, len 2). Previously pPre lacked
+    // Collapse(TF_ANCHOR_START) and shifted end to 7+2=9, crossing "\r\n" and
+    // hanging WPF CompositionAdorner.AddMultipleCompositionLines.
+    {
+        AttrTestRange full{docLen, compStart, compEnd};
+        AttrTestProperty prop;
+        EXPECT_TRUE(SUCCEEDED(bunsetsuattribute::Apply(0, &full, &prop, 2, 2, kInput, kFocus)));
+        EXPECT_TRUE((prop.stamps.size()) == (3u));
+        if (prop.stamps.size() == 3u) {
+            EXPECT_TRUE((prop.stamps[0].start) == (2u)); EXPECT_TRUE((prop.stamps[0].end) == (4u)); EXPECT_TRUE((prop.stamps[0].atom) == (kInput));
+            EXPECT_TRUE((prop.stamps[1].start) == (4u)); EXPECT_TRUE((prop.stamps[1].end) == (6u)); EXPECT_TRUE((prop.stamps[1].atom) == (kFocus));
+            EXPECT_TRUE((prop.stamps[2].start) == (6u)); EXPECT_TRUE((prop.stamps[2].end) == (7u)); EXPECT_TRUE((prop.stamps[2].atom) == (kInput));
+        }
+    }
+
+    // First bunsetsu focused ("1じ": offset 0, len 2): no empty pre stamp.
+    {
+        AttrTestRange full{docLen, compStart, compEnd};
+        AttrTestProperty prop;
+        EXPECT_TRUE(SUCCEEDED(bunsetsuattribute::Apply(0, &full, &prop, 0, 2, kInput, kFocus)));
+        EXPECT_TRUE((prop.stamps.size()) == (2u));
+        if (prop.stamps.size() == 2u) {
+            EXPECT_TRUE((prop.stamps[0].start) == (2u)); EXPECT_TRUE((prop.stamps[0].end) == (4u)); EXPECT_TRUE((prop.stamps[0].atom) == (kFocus));
+            EXPECT_TRUE((prop.stamps[1].start) == (4u)); EXPECT_TRUE((prop.stamps[1].end) == (7u)); EXPECT_TRUE((prop.stamps[1].atom) == (kInput));
+        }
+    }
+
+    // Last bunsetsu focused ("竊": offset 4, len 1): no empty post stamp.
+    {
+        AttrTestRange full{docLen, compStart, compEnd};
+        AttrTestProperty prop;
+        EXPECT_TRUE(SUCCEEDED(bunsetsuattribute::Apply(0, &full, &prop, 4, 1, kInput, kFocus)));
+        EXPECT_TRUE((prop.stamps.size()) == (2u));
+        if (prop.stamps.size() == 2u) {
+            EXPECT_TRUE((prop.stamps[0].start) == (2u)); EXPECT_TRUE((prop.stamps[0].end) == (6u)); EXPECT_TRUE((prop.stamps[0].atom) == (kInput));
+            EXPECT_TRUE((prop.stamps[1].start) == (6u)); EXPECT_TRUE((prop.stamps[1].end) == (7u)); EXPECT_TRUE((prop.stamps[1].atom) == (kFocus));
+        }
+    }
+
+    // Out-of-bounds focus values must stay clamped within [compStart, compEnd].
+    {
+        AttrTestRange full{docLen, compStart, compEnd};
+        AttrTestProperty prop;
+        EXPECT_TRUE(SUCCEEDED(bunsetsuattribute::Apply(0, &full, &prop, 3, 20, kInput, kFocus)));
+        EXPECT_TRUE((prop.stamps.size()) == (2u));
+        for (const auto& s : prop.stamps) {
+            EXPECT_TRUE(s.start >= compStart && s.end <= compEnd && s.start < s.end);
+        }
+    }
 }
