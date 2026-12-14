@@ -42,3 +42,10 @@
 加工内容: JIS X0208と常用漢字の日本語音訓（不足2字は名乗り・部首名）を抽出。JMdictの語義・読み・表記制限と品詞を適用し、ひらがな読みと表記の組を抽出。現代語・文語の活用形を規則生成し語幹と語尾へ分解。検索専用形、区切り記号を含む読み・表記、不明な活用分類は除外。意味・例文・SKIP等の第三者検索コードは利用しない。
 
 再生成: `python scripts/build_coverage_dictionary.py --kanjidic <kanjidic2.xml.gz> --jmdict <JMdict_e.gz>`。対象一覧は `corpus/coverage/characters.tsv`、未対応の語形は `corpus/coverage/unsupported.tsv`、生成統計・出典ハッシュは `tests/kanken-generation-summary.json`。生成後は独立例・全対象候補照合・コーパス回帰を実施して同梱辞書を更新する。
+
+## 候補表示用の漢字画数表
+
+`src/GenerativeIME.Tsf/kanjistrokes.inc` は James William BREEN / EDRDG の KANJIDIC2 から、各漢字の Unicode 符号位置と最初の `misc/stroke_count` を抽出し、符号位置順に整列した加工物。画数表を [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) で配布する。
+
+- 原典は [KANJIDIC2](https://www.edrdg.org/kanjidic/kanjidic2.xml.gz)。使用した gzip の SHA256 は `91a70dff7bb2e4617027574e889c10bf96b907233d682baa4d9cf07e4c626157`。
+- 再生成コマンドは `python scripts/build_kanji_strokes.py --source <kanjidic2.xml.gz>`。

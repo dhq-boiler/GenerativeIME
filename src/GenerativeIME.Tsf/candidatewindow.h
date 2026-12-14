@@ -33,14 +33,15 @@ public:
     void SelectNext();
     void SelectPrev();
     void SelectIndex(int index);
+    void SelectDisplayIndex(int index);
     void PageNext();
     void PagePrev();
     // Index of the selected candidate among the items currently rendered on
     // screen (0-based). Used to map number keys to candidate offsets.
-    int GetSelectedDisplayOffset() const { return m_selected - m_pageStart; }
+    int GetSelectedDisplayOffset() const { return m_selectedRow - m_pageStart; }
     int GetPageStart() const { return m_pageStart; }
     size_t Count() const { return m_candidates.size(); }
-    int GetSelectedIndex() const { return m_selected; }
+    int GetSelectedIndex() const { return m_displayOrder.empty() ? 0 : m_displayOrder[m_selectedRow]; }
     std::wstring GetSelected() const;
     const std::vector<std::wstring>& GetCandidates() const { return m_candidates; }
 
@@ -74,8 +75,9 @@ private:
     int m_rowHeight;
     int m_width;
     std::vector<std::wstring> m_candidates;
+    std::vector<int> m_displayOrder;
     std::wstring m_headerLabel;
-    int m_selected;
+    int m_selectedRow;
     int m_pageStart; // index of first candidate currently rendered
 
     // Device-independent (live for the window's whole life).

@@ -2,12 +2,70 @@
 #include "emojitext.h"
 #include "globals.h"
 #include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <numeric>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 
 namespace
 {
+    struct KanjiStrokeCount
+    {
+        char32_t codepoint;
+        unsigned char strokes;
+    };
+
+    constexpr KanjiStrokeCount kKanjiStrokes[] = {
+#include "kanjistrokes.inc"
+    };
+
+    uint64_t TotalKanjiStrokes(const std::wstring& word)
+    {
+        uint64_t total = 0;
+        for (size_t i = 0; i < word.size(); ++i)
+        {
+            char32_t cp = word[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < word.size())
+            {
+                const char32_t low = word[i + 1];
+                if (low < 0xDC00 || low > 0xDFFF) return 0;
+                cp = 0x10000 + ((cp - 0xD800) << 10) + low - 0xDC00;
+                ++i;
+            }
+            const auto end = std::end(kKanjiStrokes);
+            auto found = std::lower_bound(std::begin(kKanjiStrokes), end, cp,
+                [](const KanjiStrokeCount& entry, char32_t key) { return entry.codepoint < key; });
+            if (found == end || found->codepoint != cp) return 0;
+            total += found->strokes;
+        }
+        return total;
+    }
+
+    std::vector<int> BuildDisplayOrder(const std::vector<std::wstring>& candidates)
+    {
+        struct RankedCandidate { int index; uint64_t strokes; };
+        std::vector<RankedCandidate> ranked;
+        std::vector<int> kanjiSlots;
+        std::vector<int> order(candidates.size());
+        std::iota(order.begin(), order.end(), 0);
+        for (int i : order)
+        {
+            auto strokes = TotalKanjiStrokes(candidates[i]);
+            if (strokes == 0) continue;
+            ranked.push_back({i, strokes});
+            kanjiSlots.push_back(i);
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right)
+        {
+            return left.strokes < right.strokes;
+        });
+        for (size_t i = 0; i < ranked.size(); ++i)
+            order[kanjiSlots[i]] = ranked[i].index;
+        return order;
+    }
+
     constexpr wchar_t kWndClass[] = L"GenerativeIME_CandWnd_v2"; // bump on class style change
     constexpr int kPaddingX = 12;
     constexpr int kPaddingY = 6;
@@ -46,7 +104,7 @@ CCandidateWindow::CCandidateWindow()
     : m_hwnd(nullptr)
       , m_rowHeight(20)
       , m_width(kMinWidth)
-      , m_selected(0)
+      , m_selectedRow(0)
       , m_pageStart(0)
 {
 }
@@ -239,8 +297,10 @@ void CCandidateWindow::SetCandidates(const std::vector<std::wstring>& candidates
 {
     m_headerLabel = L"変換候補 · Space / ↓ で選択";
     m_candidates = candidates;
-    m_selected = 0;
-    m_pageStart = 0;
+    m_displayOrder = BuildDisplayOrder(m_candidates);
+    m_selectedRow = static_cast<int>(std::find(m_displayOrder.begin(), m_displayOrder.end(), 0)
+                                  - m_displayOrder.begin());
+    m_pageStart = (m_selectedRow / kMaxRows) * kMaxRows;
     Resize();
     if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, TRUE);
     RefreshUiaTitle();
@@ -267,11 +327,11 @@ void CCandidateWindow::RefreshUiaTitle()
     std::wstring title = L"GIME_CANDS|";
     title += std::to_wstring(m_candidates.size());
     title += L"|";
-    title += std::to_wstring(m_selected);
-    for (const auto& c : m_candidates)
+    title += std::to_wstring(m_selectedRow);
+    for (int index : m_displayOrder)
     {
         title.push_back(L'|');
-        title += c;
+        title += m_candidates[index];
     }
     if (!m_headerLabel.empty()) title += L"|" + m_headerLabel;
     SetWindowTextW(m_hwnd, title.c_str());
@@ -288,10 +348,10 @@ void CCandidateWindow::Resize()
     const int annotSpan = static_cast<int>(MeasureAnnotationWidth(kEmojiAnnot) + 0.5f) + kAnnotGap;
     for (size_t i = 0; i < m_candidates.size(); ++i)
     {
-        // Prefix " N. " (or "    " when index > 9) so we can render index hints later.
-        std::wstring line = std::to_wstring(i + 1) + L". " + m_candidates[i];
+        const auto& candidate = m_candidates[m_displayOrder[i]];
+        std::wstring line = std::to_wstring(i % kMaxRows + 1) + L". " + candidate;
         int w = static_cast<int>(MeasureLineWidth(line) + 0.5f);
-        if (emojitext::IsEmoji(m_candidates[i])) w += annotSpan;
+        if (emojitext::IsEmoji(candidate)) w += annotSpan;
         if (w > widest) widest = w;
     }
     m_width = widest + kPaddingX * 2;
@@ -325,39 +385,29 @@ bool CCandidateWindow::IsVisible() const
 void CCandidateWindow::SelectNext()
 {
     if (m_candidates.empty()) return;
-    m_selected = (m_selected + 1) % static_cast<int>(m_candidates.size());
-    // Auto-scroll: if we walked off the bottom of the visible window, move
-    // the page start so the new selection lands on the first row of a fresh
-    // page (or wraps to page 0 when we cycled back to candidate 0).
-    if (m_selected < m_pageStart || m_selected >= m_pageStart + kMaxRows)
-    {
-        m_pageStart = (m_selected / kMaxRows) * kMaxRows;
-        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
-    }
-    else if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
-    RefreshUiaTitle();
+    SelectDisplayIndex((m_selectedRow + 1) % static_cast<int>(m_candidates.size()));
 }
 
 void CCandidateWindow::SelectPrev()
 {
     if (m_candidates.empty()) return;
-    m_selected = (m_selected - 1 + static_cast<int>(m_candidates.size())) % static_cast<int>(m_candidates.size());
-    if (m_selected < m_pageStart || m_selected >= m_pageStart + kMaxRows)
-    {
-        m_pageStart = (m_selected / kMaxRows) * kMaxRows;
-        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
-    }
-    else if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
-    RefreshUiaTitle();
+    SelectDisplayIndex(m_selectedRow > 0 ? m_selectedRow - 1 : static_cast<int>(m_candidates.size()) - 1);
 }
 
 void CCandidateWindow::SelectIndex(int index)
 {
+    auto row = std::find(m_displayOrder.begin(), m_displayOrder.end(), index);
+    if (row != m_displayOrder.end())
+        SelectDisplayIndex(static_cast<int>(row - m_displayOrder.begin()));
+}
+
+void CCandidateWindow::SelectDisplayIndex(int index)
+{
     if (index < 0 || static_cast<size_t>(index) >= m_candidates.size()) return;
-    m_selected = index;
-    if (m_selected < m_pageStart || m_selected >= m_pageStart + kMaxRows)
+    m_selectedRow = index;
+    if (m_selectedRow < m_pageStart || m_selectedRow >= m_pageStart + kMaxRows)
     {
-        m_pageStart = (m_selected / kMaxRows) * kMaxRows;
+        m_pageStart = (m_selectedRow / kMaxRows) * kMaxRows;
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
     }
     else if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -369,10 +419,7 @@ void CCandidateWindow::PageNext()
     if (m_candidates.empty()) return;
     int nextStart = m_pageStart + kMaxRows;
     if (nextStart >= static_cast<int>(m_candidates.size())) nextStart = 0; // wrap
-    m_pageStart = nextStart;
-    m_selected = m_pageStart;
-    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
-    RefreshUiaTitle();
+    SelectDisplayIndex(nextStart);
 }
 
 void CCandidateWindow::PagePrev()
@@ -385,16 +432,13 @@ void CCandidateWindow::PagePrev()
         int total = static_cast<int>(m_candidates.size());
         prevStart = ((total - 1) / kMaxRows) * kMaxRows;
     }
-    m_pageStart = prevStart;
-    m_selected = m_pageStart;
-    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
-    RefreshUiaTitle();
+    SelectDisplayIndex(prevStart);
 }
 
 std::wstring CCandidateWindow::GetSelected() const
 {
-    if (m_selected < 0 || static_cast<size_t>(m_selected) >= m_candidates.size()) return L"";
-    return m_candidates[m_selected];
+    if (m_selectedRow < 0 || static_cast<size_t>(m_selectedRow) >= m_candidates.size()) return L"";
+    return m_candidates[GetSelectedIndex()];
 }
 
 LRESULT CALLBACK CCandidateWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -481,7 +525,7 @@ void CCandidateWindow::Paint()
     for (int row = 0; row < rowsThisPage; ++row)
     {
         int globalIdx = m_pageStart + row;
-        bool selected = (globalIdx == m_selected);
+        bool selected = (globalIdx == m_selectedRow);
 
         if (selected)
         {
@@ -499,14 +543,15 @@ void CCandidateWindow::Paint()
                              static_cast<float>(kPaddingX + 22), static_cast<float>(y + m_rowHeight)),
                  selected ? kSelIndexColor : kIndexColor);
 
-        DrawLine(m_candidates[globalIdx],
+        const auto& candidate = m_candidates[m_displayOrder[globalIdx]];
+        DrawLine(candidate,
                  D2D1::RectF(static_cast<float>(kPaddingX + 26), static_cast<float>(y),
                              rc.right - kPaddingX, static_cast<float>(y + m_rowHeight)),
                  selected ? kSelTextColor : kTextColor);
 
         // Right-edge type tag so 16px glyphs are identifiable at a glance
         // (❕ vs ❗) and it's obvious the row commits an emoji character.
-        if (emojitext::IsEmoji(m_candidates[globalIdx]))
+        if (emojitext::IsEmoji(candidate))
         {
             float annotW = MeasureAnnotationWidth(kEmojiAnnot);
             DrawAnnotation(kEmojiAnnot,
@@ -515,7 +560,7 @@ void CCandidateWindow::Paint()
                            selected ? kSelIndexColor : kIndexColor);
         }
 
-        if (row + 1 < rowsThisPage && !selected && (globalIdx + 1) != m_selected)
+        if (row + 1 < rowsThisPage && !selected && (globalIdx + 1) != m_selectedRow)
         {
             m_pBrush->SetColor(ToColorF(kSepColor));
             float sepY = static_cast<float>(y + m_rowHeight) - 0.5f;

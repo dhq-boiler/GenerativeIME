@@ -4844,7 +4844,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         && (!m_romajiBuffer.empty()
             || m_imeMode == ImeMode::Hiragana
             || m_imeMode == ImeMode::FullKatakana)
-        && (wParam == '0' || m_predictionActive ||
+        && (wParam == '0' || (m_predictionActive && !m_compositionConverted) ||
             !m_pCandWnd || !m_pCandWnd->IsVisible()))
     {
         // UNSHIFTED digit inside an active composition (ShouldEat gate
@@ -4857,11 +4857,9 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         // IsSymbolKey branch below; without the shift check, the second
         // key of「!!」was swallowed as「1」(「！１」bug).
         //
-        // Conversion-candidate window visible (and not a prediction popup,
-        // where the user is mid-typing and digits are still input): defer
-        // to the 1-9 candidate-pick branch further down — this else-if
-        // chain used to swallow the digit into the buffer first, so
-        // number-row candidate selection never fired for romaji input.
+        // While typing, a prediction popup still allows digits in the reading.
+        // Once a prediction is adopted, its visible rows use the same 1-9
+        // shortcuts as conversion candidates in the candidate-pick branch below.
         // '0' has no pick row, so it stays buffer input either way.
         bool committed = CommitConvertedIfAny(pic);
         m_romajiBuffer.push_back(static_cast<wchar_t>(wParam));
@@ -5695,8 +5693,10 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         int idx = m_pCandWnd->GetPageStart() + static_cast<int>(wParam - '1');
         if (idx < static_cast<int>(m_pCandWnd->Count()))
         {
-            m_pCandWnd->SelectIndex(idx);
-            { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
+            m_pCandWnd->SelectDisplayIndex(idx);
+            m_conversionEvents.Action(L"candidate_select");
+            if (m_predictionActive) NavigatePrediction(0, pic);
+            else ApplyCandidateSelection(pic);
             if (InBunsetsuMode())
             {
                 // Phase B: mirror the VK_RETURN bunsetsu-commit path. The
