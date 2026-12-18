@@ -11,54 +11,59 @@
 
 namespace
 {
-    struct KanjiStrokeCount
+    struct KanjiInfo
     {
         char32_t codepoint;
         unsigned char strokes;
+        unsigned char difficulty;
     };
 
-    constexpr KanjiStrokeCount kKanjiStrokes[] = {
+    constexpr KanjiInfo kKanjiInfo[] = {
 #include "kanjistrokes.inc"
     };
 
-    uint64_t TotalKanjiStrokes(const std::wstring& word)
+    bool GetKanjiRank(const std::wstring& word, unsigned char& difficulty, uint64_t& total)
     {
-        uint64_t total = 0;
+        difficulty = 0;
+        total = 0;
         for (size_t i = 0; i < word.size(); ++i)
         {
             char32_t cp = word[i];
             if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < word.size())
             {
                 const char32_t low = word[i + 1];
-                if (low < 0xDC00 || low > 0xDFFF) return 0;
+                if (low < 0xDC00 || low > 0xDFFF) return false;
                 cp = 0x10000 + ((cp - 0xD800) << 10) + low - 0xDC00;
                 ++i;
             }
-            const auto end = std::end(kKanjiStrokes);
-            auto found = std::lower_bound(std::begin(kKanjiStrokes), end, cp,
-                [](const KanjiStrokeCount& entry, char32_t key) { return entry.codepoint < key; });
-            if (found == end || found->codepoint != cp) return 0;
+            const auto end = std::end(kKanjiInfo);
+            auto found = std::lower_bound(std::begin(kKanjiInfo), end, cp,
+                [](const KanjiInfo& entry, char32_t key) { return entry.codepoint < key; });
+            if (found == end || found->codepoint != cp) return false;
+            difficulty = (std::max)(difficulty, found->difficulty);
             total += found->strokes;
         }
-        return total;
+        return total != 0;
     }
 
     std::vector<int> BuildDisplayOrder(const std::vector<std::wstring>& candidates)
     {
-        struct RankedCandidate { int index; uint64_t strokes; };
+        struct RankedCandidate { int index; unsigned char difficulty; uint64_t strokes; };
         std::vector<RankedCandidate> ranked;
         std::vector<int> kanjiSlots;
         std::vector<int> order(candidates.size());
         std::iota(order.begin(), order.end(), 0);
-        for (int i : order)
+        // 先頭を並べ替えると、学習や文脈で選ばれた候補が別ページに移ってしまう。
+        for (int i = 1; i < static_cast<int>(order.size()); ++i)
         {
-            auto strokes = TotalKanjiStrokes(candidates[i]);
-            if (strokes == 0) continue;
-            ranked.push_back({i, strokes});
+            RankedCandidate candidate{i};
+            if (!GetKanjiRank(candidates[i], candidate.difficulty, candidate.strokes)) continue;
+            ranked.push_back(candidate);
             kanjiSlots.push_back(i);
         }
         std::stable_sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right)
         {
+            if (left.difficulty != right.difficulty) return left.difficulty < right.difficulty;
             return left.strokes < right.strokes;
         });
         for (size_t i = 0; i < ranked.size(); ++i)
@@ -298,9 +303,8 @@ void CCandidateWindow::SetCandidates(const std::vector<std::wstring>& candidates
     m_headerLabel = L"変換候補 · Space / ↓ で選択";
     m_candidates = candidates;
     m_displayOrder = BuildDisplayOrder(m_candidates);
-    m_selectedRow = static_cast<int>(std::find(m_displayOrder.begin(), m_displayOrder.end(), 0)
-                                  - m_displayOrder.begin());
-    m_pageStart = (m_selectedRow / kMaxRows) * kMaxRows;
+    m_selectedRow = 0;
+    m_pageStart = 0;
     Resize();
     if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, TRUE);
     RefreshUiaTitle();

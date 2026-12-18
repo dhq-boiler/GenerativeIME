@@ -43,9 +43,10 @@
 
 再生成: `python scripts/build_coverage_dictionary.py --kanjidic <kanjidic2.xml.gz> --jmdict <JMdict_e.gz>`。対象一覧は `corpus/coverage/characters.tsv`、未対応の語形は `corpus/coverage/unsupported.tsv`、生成統計・出典ハッシュは `tests/kanken-generation-summary.json`。生成後は独立例・全対象候補照合・コーパス回帰を実施して同梱辞書を更新する。
 
-## 候補表示用の漢字画数表
+## 候補表示用の漢字画数・難易度表
 
 `src/GenerativeIME.Tsf/kanjistrokes.inc` は James William BREEN / EDRDG の KANJIDIC2 から、各漢字の Unicode 符号位置と最初の `misc/stroke_count` を抽出し、符号位置順に整列した加工物。画数表を [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) で配布する。
 
 - 原典は [KANJIDIC2](https://www.edrdg.org/kanjidic/kanjidic2.xml.gz)。使用した gzip の SHA256 は `91a70dff7bb2e4617027574e889c10bf96b907233d682baa4d9cf07e4c626157`。
-- 再生成コマンドは `python scripts/build_kanji_strokes.py --source <kanjidic2.xml.gz>`。
+- 難易度は [mimneko/kanji-data](https://github.com/mimneko/kanji-data/tree/0be3577f7939ec85d2b4e373a7a94262e7449e13)（CC0-1.0）の「漢検漢字辞典漢字.csv」の「漢字テキスト」と「漢検級」を照合。10級から1級までの順に数値化し、1/準1級は準1級と1級の間、配当外と未収録は最後に置いた。
+- 再生成コマンドは `python scripts/build_kanji_strokes.py --source <kanjidic2.xml.gz> --kanken <漢検漢字辞典漢字.csv>`。

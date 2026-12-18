@@ -198,7 +198,7 @@ static const std::vector<ContextCase>& ContextCases()
     return cases;
 }
 
-static const std::vector<std::wstring>& StrokeCandidates()
+static const std::vector<std::wstring>& KankenCandidates()
 {
     static const std::vector<std::wstring> candidates = {
         L"警察", L"かな", L"明日", L"\U00020B9F", L"山", L"食べる", L"日本", L"川",
@@ -207,7 +207,7 @@ static const std::vector<std::wstring>& StrokeCandidates()
     return candidates;
 }
 
-static void RerankStrokeCandidates(CTextService& service)
+static void RerankKankenCandidates(CTextService& service)
 {
     auto* result = new PendingContinuationRanking;
     result->seq = service.m_continuationSeq;
@@ -351,10 +351,10 @@ static int Preview()
                     service->LeaveBunsetsuMode();
                     service->m_predictionActive = false;
                     service->m_compositionConverted = true;
-                    state->candidates->SetCandidates(StrokeCandidates());
+                    state->candidates->SetCandidates(KankenCandidates());
                     RECT rect{}; GetWindowRect(window, &rect);
                     state->candidates->ShowAt({rect.left + 32, rect.top + 320});
-                    if (LOWORD(wParam) == 1010) RerankStrokeCandidates(*service);
+                    if (LOWORD(wParam) == 1010) RerankKankenCandidates(*service);
                     SetWindowTextW(state->editor, state->candidates->GetSelected().c_str());
                 }
                 return 0;
@@ -400,8 +400,8 @@ static int Preview()
     CreateWindowW(L"BUTTON", L"設計と実装を＋すすめよう", WS_CHILD | WS_VISIBLE, 24, 195, 300, 34, window, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"本を＋すすめよう", WS_CHILD | WS_VISIBLE, 340, 195, 250, 34, window, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"次の文脈を確認", WS_CHILD | WS_VISIBLE, 600, 195, 170, 34, window, reinterpret_cast<HMENU>(1008), nullptr, nullptr);
-    CreateWindowW(L"BUTTON", L"画数順の初回表示", WS_CHILD | WS_VISIBLE, 24, 240, 220, 34, window, reinterpret_cast<HMENU>(1009), nullptr, nullptr);
-    CreateWindowW(L"BUTTON", L"画数順の再表示", WS_CHILD | WS_VISIBLE, 260, 240, 220, 34, window, reinterpret_cast<HMENU>(1010), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"漢検順の初回表示", WS_CHILD | WS_VISIBLE, 24, 240, 220, 34, window, reinterpret_cast<HMENU>(1009), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"漢検順の再表示", WS_CHILD | WS_VISIBLE, 260, 240, 220, 34, window, reinterpret_cast<HMENU>(1010), nullptr, nullptr);
     ShowWindow(window, SW_SHOWNOACTIVATE);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
@@ -412,7 +412,7 @@ static int Preview()
     return 0;
 }
 
-static void TestStrokeOrder(int& total, int& failed)
+static void TestKankenOrder(int& total, int& failed)
 {
     const auto check = [&](bool ok, const char* label)
     {
@@ -421,7 +421,7 @@ static void TestStrokeOrder(int& total, int& failed)
         std::printf("%s %s\n", ok ? "PASS" : "FAIL", label);
     };
     CCandidateWindow candidates;
-    check(SUCCEEDED(candidates.Create()) && candidates.GetHwnd(), "stroke order candidate HWND is available");
+    check(SUCCEEDED(candidates.Create()) && candidates.GetHwnd(), "Kanken order candidate HWND is available");
 
     InputContext input;
     input.executeEdits = true;
@@ -445,53 +445,56 @@ static void TestStrokeOrder(int& total, int& failed)
     };
     const std::wstring header = L"|変換候補 · Space / ↓ で選択";
     const std::wstring initialRows =
-        L"|一|かな|山|川|火|食べる|木|\U00020B9F|一\U0002FFFF|日本|明日|龍|\U00020B9F野|警察|\U0001F600";
+        L"|警察|かな|一|山|川|食べる|火|木|一\U0002FFFF|日本|明日|\U00020B9F|\U00020B9F野|龍|\U0001F600";
     const std::wstring rerankedRows =
-        L"|一|かな|川|山|火|食べる|木|\U00020B9F|一\U0002FFFF|日本|明日|龍|\U00020B9F野|警察|\U0001F600";
+        L"|龍|かな|一|川|山|食べる|火|木|一\U0002FFFF|日本|明日|警察|\U00020B9F|\U00020B9F野|\U0001F600";
 
-    candidates.SetCandidates(StrokeCandidates());
+    candidates.SetCandidates({L"龍", L"一警", L"日本", L"明日", L"警", L"一"});
+    check(windowTitle() == L"GIME_CANDS|6|0|龍|一|日本|明日|警|一警" + header,
+        "Kanken order uses the hardest character even at the end, then total strokes");
+    candidates.SetCandidates(KankenCandidates());
     candidates.ShowAt({20, 20});
     service->ApplyCandidateSelection(&input);
-    check(candidates.IsVisible() && windowTitle() == L"GIME_CANDS|15|13" + initialRows + header,
-        "stroke order title sorts across pages, retains equal ranks and fixed rows, and counts supplementary kanji");
-    check(candidates.GetCandidates() == StrokeCandidates() && candidates.GetSelectedIndex() == 0 &&
-        candidates.GetPageStart() == 9 && candidates.GetSelectedDisplayOffset() == 4 && range.text == L"警察",
-        "stroke order opens at the page and row of the first logical candidate");
+    check(candidates.IsVisible() && windowTitle() == L"GIME_CANDS|15|0" + initialRows + header,
+        "Kanken order title sorts across pages, retains equal ranks and fixed rows, and counts supplementary kanji");
+    check(candidates.GetCandidates() == KankenCandidates() && candidates.GetSelectedIndex() == 0 &&
+        candidates.GetPageStart() == 0 && candidates.GetSelectedDisplayOffset() == 0 && range.text == L"警察",
+        "Kanken order opens with the recommendation selected on the first row of page one");
 
-    RerankStrokeCandidates(*service);
-    check(windowTitle() == L"GIME_CANDS|15|11" + rerankedRows + header &&
+    RerankKankenCandidates(*service);
+    check(windowTitle() == L"GIME_CANDS|15|0" + rerankedRows + header &&
         candidates.GetCandidates().front() == L"龍" && candidates.GetSelectedIndex() == 0 && range.text == L"龍",
-        "stroke order continuation rebuilds display rows and retains the new logical first candidate");
+        "Kanken order continuation rebuilds display rows and retains the new logical first candidate");
 
-    candidates.SetCandidates(StrokeCandidates());
-    check(key(VK_DOWN) && range.text == L"\U0001F600" && key(VK_DOWN) && range.text == L"一" &&
+    candidates.SetCandidates(KankenCandidates());
+    check(key(VK_UP) && range.text == L"\U0001F600" && key(VK_DOWN) && range.text == L"警察" &&
         candidates.GetPageStart() == 0 && key(VK_UP) && range.text == L"\U0001F600" && candidates.GetPageStart() == 9,
-        "stroke order arrows wrap in display order in both directions");
-    check(key(VK_NEXT) && range.text == L"一" && candidates.GetPageStart() == 0 &&
+        "Kanken order arrows wrap in display order in both directions");
+    check(key(VK_NEXT) && range.text == L"警察" && candidates.GetPageStart() == 0 &&
         key(VK_PRIOR) && range.text == L"日本" && candidates.GetPageStart() == 9 && candidates.GetSelectedDisplayOffset() == 0,
-        "stroke order page keys wrap to the first row of each page");
+        "Kanken order page keys wrap to the first row of each page");
     check(key('9') && candidates.IsVisible() && range.text == L"日本" && composition.endCount == 0,
-        "stroke order number beyond the partial page leaves selection active");
+        "Kanken order number beyond the partial page leaves selection active");
     check(key('2') && !candidates.IsVisible() && range.text == L"明日" && service->m_lastCommittedText == L"明日" &&
         composition.endCount == 1,
-        "stroke order number key commits the displayed row on the second page");
+        "Kanken order number key commits the displayed row on the second page");
 
     composition.endCount = 0;
     service->m_pComposition = &composition;
-    service->m_bunsetsuList = {{L"てすと", {L"試験"}, 0}, {L"かんじ", StrokeCandidates(), 0}};
+    service->m_bunsetsuList = {{L"てすと", {L"試験"}, 0}, {L"かんじ", KankenCandidates(), 0}};
     service->m_focusedBunsetsu = 1;
     service->RepaintBunsetsu(&input);
-    RerankStrokeCandidates(*service);
-    check(windowTitle() == L"GIME_CANDS|15|11" + rerankedRows + header && range.text == L"試験龍",
-        "stroke order focused clause also refreshes its sorted rows after continuation ranking");
+    RerankKankenCandidates(*service);
+    check(windowTitle() == L"GIME_CANDS|15|0" + rerankedRows + header && range.text == L"試験龍",
+        "Kanken order focused clause also refreshes its sorted rows after continuation ranking");
     service->m_bunsetsuList[1].selected = 6;
     service->RepaintBunsetsu(&input);
     check(candidates.GetSelectedIndex() == 6 && candidates.GetSelectedDisplayOffset() == 0 && range.text == L"試験日本" &&
         key(VK_DOWN) && service->m_bunsetsuList[1].selected == 2 && range.text == L"試験明日",
-        "stroke order clause repaint and arrows map display rows to logical clause choices");
-    check(key('3') && service->m_lastCommittedText == L"試験龍" && range.text == L"試験龍" &&
+        "Kanken order clause repaint and arrows map display rows to logical clause choices");
+    check(key('3') && service->m_lastCommittedText == L"試験警察" && range.text == L"試験警察" &&
         !service->InBunsetsuMode() && composition.endCount == 1,
-        "stroke order clause number commits the entire joined composition");
+        "Kanken order clause number commits the entire joined composition");
 
     composition.endCount = 0;
     service->m_pComposition = &composition;
@@ -506,14 +509,14 @@ static void TestStrokeOrder(int& total, int& failed)
     range.text = L"せ";
     service->HandleContextPrediction(new PendingContextPrediction{service->m_predictionSeq, L"se",
         service->m_predictionWords, service->m_predictionReadings, L"変換", L"", {0, 2, 1}});
-    check(windowTitle() == L"GIME_CANDS|3|2|正|制度|精度|文脈からの予測 · Tab / ↓ で選択" && range.text == L"せ" &&
-        !service->m_compositionConverted, "stroke order prediction redisplay follows strokes without adopting automatically");
+    check(windowTitle() == L"GIME_CANDS|3|0|精度|正|制度|文脈からの予測 · Tab / ↓ で選択" && range.text == L"せ" &&
+        !service->m_compositionConverted, "Kanken order prediction redisplay selects the recommendation without adopting automatically");
     check(key(VK_DOWN) && candidates.GetSelectedIndex() == 0 && range.text == L"精度" && service->m_lastReading == L"せいど" &&
         key(VK_UP) && candidates.GetSelectedIndex() == 2 && range.text == L"制度" && service->m_lastReading == L"せいどこうじょう",
-        "stroke order prediction arrows adopt and navigate with the matching logical reading");
-    check(key('1') && range.text == L"正" && service->m_lastCommittedText == L"正" &&
+        "Kanken order prediction arrows adopt and navigate with the matching logical reading");
+    check(key('2') && range.text == L"正" && service->m_lastCommittedText == L"正" &&
         service->m_lastCommittedReading == L"せい" && composition.endCount == 1,
-        "stroke order prediction number commits the displayed word and its matching reading");
+        "Kanken order prediction number commits the displayed word and its matching reading");
 
     composition.endCount = 0;
     service->m_pComposition = &composition;
@@ -527,7 +530,7 @@ static void TestStrokeOrder(int& total, int& failed)
     range.text = L"せ";
     check(candidates.IsVisible() && key('1') && service->m_romajiBuffer == L"se1" &&
         range.text == L"せ１" && !service->m_compositionConverted && composition.endCount == 0,
-        "stroke order prediction before adoption keeps the number in the reading");
+        "Kanken order prediction before adoption keeps the number in the reading");
 
     service->m_pComposition = nullptr;
     service->m_pCandWnd = nullptr;
@@ -617,7 +620,7 @@ static int Run()
     InputContext input;
     const wchar_t* expected[] = {L"かいぎ", L"カイギ", L"ｶｲｷﾞ", L"ｋａｉｇｉ", L"kaigi"};
     int total = 0, failed = 0;
-    TestStrokeOrder(total, failed);
+    TestKankenOrder(total, failed);
     TestResizeCommit(total, failed);
     // EQ: raw input, whole-reading candidate, and multi-clause candidates.
     // ST: each F6-F10 form followed by Enter or the implicit commit handler.
