@@ -125,7 +125,7 @@ namespace bunsetsu
             return (m.pos == L"動詞" &&
                     (m.lemma == L"見る" || m.lemma == L"居る" || m.lemma == L"置く" ||
                      m.lemma == L"仕舞う" || m.lemma == L"来る" || m.lemma == L"有る" ||
-                     m.lemma == L"頂く")) ||
+                     m.lemma == L"頂く" || m.lemma == L"行く")) ||
                    (m.pos == L"形容詞" && m.lemma == L"欲しい");
         }
 
@@ -240,7 +240,10 @@ namespace bunsetsu
                 if (!dictionary->HasDirectEntry(joined)) continue;
                 const auto candidates = dictionary->Lookup(joined);
                 if (candidates.empty()) continue;
-                auto restored = analyzer.Analyze(candidates.front());
+                // The noun 得手 cannot supply the verb stem in 得ている.
+                const bool getVerb = joined == L"えて" && parts[i].pos == L"感動詞" &&
+                    parts[i + 2].lemma == L"居る";
+                auto restored = analyzer.Analyze(getVerb ? L"得て" : candidates.front());
                 // Merging the connective into a noun loses the following
                 // auxiliary's grammatical context; keep its verb identity.
                 if (restored.size() != 2 || restored[0].pos != L"動詞" ||
@@ -529,6 +532,10 @@ namespace bunsetsu
                     // A loanword spelling such as テイル must not consume a
                     // connective followed by a recognized auxiliary verb.
                     if (auxiliaryVerb[j]) break;
+                    // A negative ending followed by と is not the loanword ナイト.
+                    if (j > 0 && in[j].cType == L"助動詞-ナイ" && in[j].surface == L"ない" &&
+                        j + 1 < in.size() && in[j + 1].pos == L"助詞" && in[j + 1].surface == L"と" &&
+                        (in[j - 1].pos == L"動詞" || in[j - 1].pos == L"助動詞")) break;
                     joined += in[j].surface;
                     if (joined.size() > 48) break;
                     if (!skk->HasDirectEntry(joined)) continue;
@@ -817,6 +824,10 @@ namespace bunsetsu
                 // fish, 無い as the archaic literary negative, etc. are still
                 // reachable via the fallback hits below, just not at the head.
                 b.candidates = {m.surface};
+                if (m.surface == L"き" && morphIndex + 2 < morphemes.size() &&
+                    morphemes[morphIndex + 1].surface == L"が" &&
+                    morphemes[morphIndex + 2].lemma == L"為る")
+                    b.candidates.insert(b.candidates.begin(), L"気");
                 auto kata = ToKatakana(m.surface);
                 if (kata != m.surface)
                     b.candidates.push_back(std::move(kata));

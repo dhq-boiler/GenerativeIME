@@ -1045,7 +1045,16 @@ void CTextService::DebertaReorder(const std::wstring& reading,
 
 void CTextService::TryConvertAsync(ITfContext* pContext)
 {
-    if (!pContext || !m_hwndMsg) return;
+    if (!pContext) return;
+    // Rebuilding from the romaji buffer would lose the user's adjusted boundaries.
+    if (InBunsetsuMode() && m_compositionConverted && m_pComposition)
+    {
+        RepaintBunsetsu(pContext);
+        return;
+    }
+    if (!m_hwndMsg) return;
+    if (InBunsetsuMode()) LeaveBunsetsuMode();
+    m_fkeyConvertedText.clear();
 
     // An explicit conversion supersedes any speculative predictions — the
     // candidate window is about to show conversion results, so key routing
@@ -1255,6 +1264,19 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     mecab && mecab->IsReady() && !skk->IsUserDictReading(reading))
                 {
                     tail = bunsetsu::MergeMecabVerbForms(reading, *mecab, tail, skk);
+                    // A learned phrase can outlive a bad segmentation. Whole-word
+                    // lookup alone then leaves no way to choose the corrected form.
+                    if (cands.size() == 1 && tail.empty())
+                    {
+                        const auto parts = bunsetsu::SplitMecab(reading, *mecab, skk);
+                        std::wstring covered;
+                        for (const auto& part : parts) covered += part.reading;
+                        if (covered == reading)
+                        {
+                            addUnique(bunsetsu::JoinSelected(parts));
+                            cands = m_pLearning->Reorder(reading, cands);
+                        }
+                    }
                 }
                 for (auto& c : tail) addUnique(std::move(c));
             }
@@ -2871,6 +2893,8 @@ void CTextService::EnterBunsetsuMode(std::vector<Bunsetsu> parts,
                                      ITfContext* pContext)
 {
     if (parts.empty()) return;
+    m_predictionActive = false;
+    m_predictionReadings.clear();
     // Apply per-bunsetsu learning so the previously-picked kanji form
     // for each reading lands at index 0. Without this, VK_RETURN's
     // m_pLearning->Record on commit was a one-way street — the data
@@ -4331,6 +4355,12 @@ static wchar_t ResolveSymbolChar(WPARAM wParam, LPARAM lParam)
     return (n > 0) ? buf[0] : L'\0';
 }
 
+bool CTextService::CanSplitWholeReading() const
+{
+    return !InBunsetsuMode() && m_compositionConverted && m_lastReading.size() >= 2 &&
+        m_pCandWnd && m_pCandWnd->IsVisible() && GetKeyState(VK_SHIFT) < 0;
+}
+
 // Half/Full-width key handling (VK_KANJI / VK_OEM_AUTO / VK_OEM_ENLW) was
 // removed: intercepting those keys destabilized the whole shell — explorer.exe
 // and even DebugView went unresponsive, likely because eating the OS-level
@@ -4437,11 +4467,8 @@ bool CTextService::ShouldEat(WPARAM wParam) const
         if (wParam == VK_TAB) return true;
         if (wParam == VK_NEXT || wParam == VK_PRIOR) return true;
         if (wParam >= '1' && wParam <= '9') return true;
-        // Phase B: ←/→ navigate between bunsetsu. Alt+←/→ shrink/grow
-        // the focused bunsetsu by one character. Without ShouldEat
-        // returning true, OnKeyDown wouldn't see them and the host app
-        // would move the caret inside the composition instead.
-        if (!m_bunsetsuList.empty() && (wParam == VK_LEFT || wParam == VK_RIGHT))
+        if ((wParam == VK_LEFT || wParam == VK_RIGHT) &&
+            (InBunsetsuMode() || CanSplitWholeReading()))
             return true;
         // Shift+Delete: opt-out the highlighted candidate (blacklist).
         if (wParam == VK_DELETE && (GetKeyState(VK_SHIFT) < 0)) return true;
@@ -4925,6 +4952,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         }
         m_romajiBuffer.erase(m_romajiBuffer.size() - drop);
         m_compositionConverted = FALSE;
+        // A new whole-reading list cannot be indexed into the previous clauses.
+        LeaveBunsetsuMode();
         if (m_pCandWnd) m_pCandWnd->Hide();
         std::wstring display = DisplayForMode(m_romajiBuffer, m_imeMode);
         if (pic)
@@ -5303,12 +5332,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         }
         *pfEaten = TRUE;
     }
-    else if ((wParam == VK_LEFT || wParam == VK_RIGHT) &&
-        !InBunsetsuMode() &&
-        m_pCandWnd && m_pCandWnd->IsVisible() &&
-        (GetKeyState(VK_SHIFT) < 0) &&
-        !m_lastReading.empty() &&
-        m_lastReading.size() >= 2)
+    else if ((wParam == VK_LEFT || wParam == VK_RIGHT) && CanSplitWholeReading())
     {
         // Shift+←/→ pressed while showing a whole-reading single candidate
         // (SKK direct hit for「パーキンソン病」/「アルツハイマー病」/loan

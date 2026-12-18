@@ -136,6 +136,23 @@ struct FkeyConversionTest
 static const std::vector<std::pair<std::wstring, std::wstring>>& MisconversionCases()
 {
     static const std::vector<std::pair<std::wstring, std::wstring>> cases = {
+        {L"siteikuto", L"していくと"}, {L"nazotteikuto", L"なぞっていくと"},
+        {L"kaiteikitai", L"書いていきたい"}, {L"yondeiku", L"読んでいく"},
+        {L"iku", L"行く"}, {L"naito", L"ナイト"},
+        {L"toranaito", L"取らないと"}, {L"iranaito", L"要らないと"},
+        {L"eteiru", L"得ている"}, {L"eteimasu", L"得ています"},
+        {L"iemasu", L"言えます"}, {L"ienai", L"言えない"}, {L"iemasita", L"言えました"},
+        {L"kigasiteimasu", L"気がしています"}, {L"kigasiteite", L"気がしていて"},
+        {L"siteokimasu", L"しておきます"}, {L"aruiteita", L"歩いていた"},
+        {L"mukiatteiru", L"向き合っている"}, {L"hayatteirunoka", L"流行っているのか"},
+        {L"syouganai", L"しょうがない"},
+        {L"gianteisyutukenn", L"議案提出権"}, {L"kaitukeyoryoku", L"買付余力"},
+        {L"riekisouhantorihikikisei", L"利益相反取引規制"},
+        {L"kyodouhann", L"挙動犯"}, {L"seitoukoui", L"正当行為"},
+        {L"sonkaizai", L"損壊罪"}, {L"kekkahann", L"結果犯"},
+        {L"katatekenn", L"片手剣"}, {L"kakutounouryoku", L"格闘能力"},
+        {L"netamoto", L"ネタ元"}, {L"sinba-zyonn", L"新バージョン"},
+        {L"nangoume", L"何合目"}, {L"funjinn", L"粉塵"}, {L"kaihatu", L"開発"},
         {L"oiteokimasu", L"置いておきます"}, {L"tabeteoku", L"食べておく"},
         {L"yondeoita", L"読んでおいた"}, {L"oitehosii", L"置いてほしい"},
         {L"tabetehosikatta", L"食べてほしかった"}, {L"yondehosikunai", L"読んでほしくない"},
@@ -517,12 +534,91 @@ static void TestStrokeOrder(int& total, int& failed)
     service->Release();
 }
 
+static void TestResizeCommit(int& total, int& failed)
+{
+    BYTE original[256]{};
+    const bool saved = GetKeyboardState(original) != FALSE;
+    enum class Path { SplitWhole, GrowBack, EditReading, Reopen };
+    for (Path scenario : {Path::SplitWhole, Path::GrowBack, Path::EditReading, Path::Reopen})
+    {
+        InputContext input;
+        input.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->TrackPredictionContext(&input);
+        service->m_romajiBuffer = L"kaigi";
+        service->m_lastReading = L"かいぎ";
+        const auto press = [&](WPARAM vk, bool shift = false)
+        {
+            BYTE state[256]{};
+            if (shift) state[VK_SHIFT] = state[VK_LSHIFT] = 0x80;
+            BOOL claimed = FALSE, eaten = FALSE;
+            return saved && SetKeyboardState(state) &&
+                SUCCEEDED(service->OnTestKeyDown(&input, vk, 0, &claimed)) && claimed &&
+                SUCCEEDED(service->OnKeyDown(&input, vk, 0, &eaten)) && eaten;
+        };
+        bool ok = SUCCEEDED(candidates.Create());
+        if (scenario == Path::SplitWhole)
+        {
+            candidates.SetCandidates({L"会議", L"懐疑"});
+            candidates.ShowAt({20, 20});
+            service->ApplyCandidateSelection(&input);
+        }
+        else
+        {
+            service->m_bunsetsuList = {{L"かいぎ", {L"会議", L"懐疑"}, 0}};
+            service->RepaintBunsetsu(&input);
+        }
+        ok = ok && press(VK_SPACE) && range.text == L"懐疑" && press(VK_LEFT, true) &&
+            service->m_bunsetsuList.size() == 2 && service->m_lastReading == L"かい";
+        if (scenario == Path::GrowBack)
+            ok = ok && press(VK_RIGHT, true) && service->m_bunsetsuList.size() == 1 &&
+                service->m_lastReading == L"かいぎ";
+        if (scenario == Path::EditReading)
+        {
+            ok = ok && press(VK_BACK) && !service->InBunsetsuMode() && range.text == L"かい";
+        }
+        if (scenario == Path::EditReading || scenario == Path::Reopen)
+            service->InitMessageWindow();
+        if (scenario == Path::Reopen) candidates.Hide();
+        const auto before = candidates.GetSelected();
+        ok = ok && press(VK_SPACE) && candidates.IsVisible();
+        if (scenario == Path::Reopen)
+            ok = ok && candidates.GetSelected() == before && service->m_lastReading == L"かい";
+        if (scenario == Path::EditReading || scenario == Path::Reopen) ok = ok && press(VK_SPACE);
+        const auto selected = candidates.GetSelected();
+        const bool split = scenario == Path::SplitWhole || scenario == Path::Reopen;
+        if (scenario != Path::EditReading) ok = ok && selected != before;
+        ok = ok && (!split || service->m_bunsetsuList.size() == 2);
+        const auto expected = selected + (ok && split
+            ? service->m_bunsetsuList[1].Selected() : std::wstring{});
+        ok = ok && !selected.empty() && expected != L"懐疑" && range.text == expected &&
+            press(VK_RETURN) && range.text == expected && service->m_lastCommittedText == expected &&
+            composition.endCount == 1 && !service->InBunsetsuMode();
+        if (saved) SetKeyboardState(original);
+        ++total;
+        failed += !ok;
+        std::printf("%s resize and reselect commits the displayed text (scenario %d)\n", ok ? "PASS" : "FAIL", static_cast<int>(scenario));
+        if (scenario == Path::EditReading || scenario == Path::Reopen)
+            service->UninitMessageWindow();
+        service->m_pComposition = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+}
+
 static int Run()
 {
     InputContext input;
     const wchar_t* expected[] = {L"かいぎ", L"カイギ", L"ｶｲｷﾞ", L"ｋａｉｇｉ", L"kaigi"};
     int total = 0, failed = 0;
     TestStrokeOrder(total, failed);
+    TestResizeCommit(total, failed);
     // EQ: raw input, whole-reading candidate, and multi-clause candidates.
     // ST: each F6-F10 form followed by Enter or the implicit commit handler.
     for (int mode = 0; mode < 3; ++mode)
@@ -1258,6 +1354,36 @@ static int Run()
         service->UninitMessageWindow();
         service->m_pCandWnd = nullptr; service->m_pComposition = nullptr; service->Release();
     }
+    {
+        LearningStore store;
+        CCandidateWindow candidates;
+        Composition composition;
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->m_pLearning = &store;
+        service->InitMessageWindow();
+        service->m_romajiBuffer = L"kigasiteite";
+        const std::wstring reading = L"きがしていて", preferred = L"気がしていて";
+        bool ok = SUCCEEDED(store.Record(reading, reading));
+        service->TryConvertAsync(&input);
+        const auto& words = candidates.GetCandidates();
+        ok = ok && candidates.GetSelected() == reading &&
+            std::find(words.begin(), words.end(), preferred) != words.end();
+        ++total; failed += !ok;
+        std::printf("%s learned phrase retains the corrected clause alternative\n", ok ? "PASS" : "FAIL");
+        ok = SUCCEEDED(store.Blacklist(reading, preferred));
+        service->TryConvertAsync(&input);
+        ok = ok && candidates.GetSelected() == reading &&
+            std::find(words.begin(), words.end(), preferred) == words.end();
+        ++total; failed += !ok;
+        std::printf("%s excluded clause alternative stays out of learned phrases\n", ok ? "PASS" : "FAIL");
+        service->UninitMessageWindow();
+        service->m_pLearning = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->m_pComposition = nullptr;
+        service->Release();
+    }
     for (const auto& [romaji, expected] : MisconversionCases())
     {
         CCandidateWindow candidates;
@@ -1271,7 +1397,7 @@ static int Run()
         const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : candidates.GetSelected();
         const bool ok = shown == expected && service->m_lastCommittedText.empty() && composition.endCount == 0 && service->m_romajiBuffer == romaji;
         ++total; failed += !ok;
-        std::printf("%s misconversion actual conversion path reading-romaji-chars=%zu\n", ok ? "PASS" : "FAIL", romaji.size());
+        std::printf("%s misconversion actual conversion path reading-romaji-chars=%zu %ls\n", ok ? "PASS" : "FAIL", romaji.size(), romaji.c_str());
         if (!ok)
         {
             for (wchar_t ch : shown) std::printf(" U+%04X", static_cast<unsigned>(ch));

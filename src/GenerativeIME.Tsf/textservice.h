@@ -108,6 +108,7 @@ private:
     void SyncImeStateFromCompartments();
     void SetImeOpenClose(BOOL on);
     bool ShouldEat(WPARAM wParam) const;
+    bool CanSplitWholeReading() const;
     bool CanAcceptInput(ITfContext* context) const;
     void DiscardUnattachedInput();
     // Main "convert current composition" entry point (Space key, 変換 key,

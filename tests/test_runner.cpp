@@ -15,6 +15,7 @@
 #include <clocale>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <windows.h>
 #include <msctf.h>
@@ -3932,6 +3933,37 @@ TEST(misconversion_preparatory_and_desiderative_expressions_keep_kana)
         const auto parts = bunsetsu::SplitMecab(reading, *m, d);
         EXPECT_TRUE(!parts.empty());
         if (!parts.empty()) EXPECT_TRUE(std::find(parts.back().candidates.begin(), parts.back().candidates.end(), alternate) != parts.back().candidates.end());
+    }
+}
+
+TEST(misconversion_verb_endings_do_not_become_loanwords)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"たべないと", L"食べないと"}, {L"いかないと", L"行かないと"},
+        {L"しないと", L"しないと"}, {L"ないと", L"ナイト"},
+        {L"えている", L"得ている"}, {L"いえている", L"言えている"},
+        {L"まもっていきます", L"守っていきます"}, {L"そだっていく", L"育っていく"},
+        {L"いく", L"行く"}, {L"いっている", L"行っている"}})
+    {
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+    }
+}
+
+TEST(misconversion_alternative_spellings_remain_selectable)
+{
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(d && d->IsLoaded());
+    for (const auto& [reading, first, alternate] : std::vector<std::tuple<std::wstring, std::wstring, std::wstring>>{
+        {L"いえます", L"言えます", L"癒えます"}, {L"いえない", L"言えない", L"癒えない"},
+        {L"しょうがない", L"しょうがない", L"仕様がない"},
+        {L"かいつけよりょく", L"買付余力", L"買い付け余力"}})
+    {
+        const auto candidates = d->Lookup(reading);
+        EXPECT_TRUE(!candidates.empty() && candidates.front() == first);
+        EXPECT_TRUE(std::find(candidates.begin(), candidates.end(), alternate) != candidates.end());
     }
 }
 
