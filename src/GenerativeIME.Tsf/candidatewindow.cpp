@@ -75,7 +75,6 @@ namespace
     constexpr int kPaddingX = 12;
     constexpr int kPaddingY = 6;
     constexpr int kMinWidth = 160;
-    constexpr int kMaxRows = 9;
     constexpr int kCornerRadius = 6;
 
     constexpr float kFontSize = 18.0f; // DIP == px (RT pinned to 96 DPI)
@@ -360,20 +359,54 @@ void CCandidateWindow::Resize()
     }
     m_width = widest + kPaddingX * 2;
 
-    int rows = static_cast<int>((std::min)((size_t)kMaxRows, m_candidates.size()));
-    if (rows < 1) rows = 1;
-    int height = (rows + 1) * m_rowHeight + kPaddingY * 2;
-    SetWindowPos(m_hwnd, nullptr, 0, 0, m_width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (IsVisible()) Place(false);
+}
+
+RECT CCandidateWindow::FitToWorkArea(RECT range, SIZE desired, RECT work)
+{
+    const LONG width = (std::min)(desired.cx, work.right - work.left);
+    const LONG height = (std::min)(desired.cy, work.bottom - work.top);
+    const LONG x = std::clamp(range.left, work.left, work.right - width);
+    const LONG below = range.bottom + (range.bottom > range.top ? 2 : 0);
+    const LONG above = range.top - 2 - height;
+    const LONG y = std::clamp(below + height <= work.bottom ? below : above,
+                              work.top, work.bottom - height);
+    return {x, y, x + width, y + height};
+}
+
+void CCandidateWindow::Place(bool show)
+{
+    // 余白を足した座標は上下に並んだ別モニターに入ることがある。
+    const POINT anchor{m_anchor.left, m_anchor.top};
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &info))
+    {
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &info.rcWork, 0)) return;
+    }
+    const RECT& work = info.rcWork;
+    const int available = (work.bottom - work.top - 2 * kPaddingY) / m_rowHeight - 1;
+    m_pageSize = std::clamp(available, 1, kMaxRows);
+    m_pageStart = (m_selectedRow / m_pageSize) * m_pageSize;
+    const int rows = std::clamp(static_cast<int>(m_candidates.size()), 1, m_pageSize);
+    const SIZE desired{m_width, (rows + 1) * m_rowHeight + 2 * kPaddingY};
+    const RECT bounds = FitToWorkArea(m_anchor, desired, work);
+    SetWindowPos(m_hwnd, HWND_TOPMOST, bounds.left, bounds.top,
+                 bounds.right - bounds.left, bounds.bottom - bounds.top,
+                 SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_NOZORDER));
     ApplyRoundedRegion();
-    if (m_pRT) m_pRT->Resize(D2D1::SizeU(m_width, height));
+    InvalidateRect(m_hwnd, nullptr, TRUE);
+}
+
+void CCandidateWindow::ShowForRange(RECT range)
+{
+    if (!m_hwnd || m_candidates.empty()) return;
+    m_anchor = range;
+    Place(true);
 }
 
 void CCandidateWindow::ShowAt(POINT screenPos)
 {
-    if (!m_hwnd || m_candidates.empty()) return;
-    SetWindowPos(m_hwnd, HWND_TOPMOST, screenPos.x, screenPos.y,
-                 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(m_hwnd, nullptr, TRUE);
+    ShowForRange({screenPos.x, screenPos.y, screenPos.x, screenPos.y});
 }
 
 void CCandidateWindow::Hide()
@@ -409,9 +442,9 @@ void CCandidateWindow::SelectDisplayIndex(int index)
 {
     if (index < 0 || static_cast<size_t>(index) >= m_candidates.size()) return;
     m_selectedRow = index;
-    if (m_selectedRow < m_pageStart || m_selectedRow >= m_pageStart + kMaxRows)
+    if (m_selectedRow < m_pageStart || m_selectedRow >= m_pageStart + m_pageSize)
     {
-        m_pageStart = (m_selectedRow / kMaxRows) * kMaxRows;
+        m_pageStart = (m_selectedRow / m_pageSize) * m_pageSize;
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, TRUE);
     }
     else if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -421,7 +454,7 @@ void CCandidateWindow::SelectDisplayIndex(int index)
 void CCandidateWindow::PageNext()
 {
     if (m_candidates.empty()) return;
-    int nextStart = m_pageStart + kMaxRows;
+    int nextStart = m_pageStart + m_pageSize;
     if (nextStart >= static_cast<int>(m_candidates.size())) nextStart = 0; // wrap
     SelectDisplayIndex(nextStart);
 }
@@ -429,12 +462,12 @@ void CCandidateWindow::PageNext()
 void CCandidateWindow::PagePrev()
 {
     if (m_candidates.empty()) return;
-    int prevStart = m_pageStart - kMaxRows;
+    int prevStart = m_pageStart - m_pageSize;
     if (prevStart < 0)
     {
         // wrap to the last full or partial page
         int total = static_cast<int>(m_candidates.size());
-        prevStart = ((total - 1) / kMaxRows) * kMaxRows;
+        prevStart = ((total - 1) / m_pageSize) * m_pageSize;
     }
     SelectDisplayIndex(prevStart);
 }
@@ -471,6 +504,10 @@ LRESULT CCandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             EndPaint(hwnd, &ps);
             return 0;
         }
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        if (IsVisible()) Place(false);
+        break;
     case WM_SIZE:
         if (m_pRT) m_pRT->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
         return 0;
@@ -525,7 +562,7 @@ void CCandidateWindow::Paint()
         rc.right - kPaddingX, static_cast<float>(y + m_rowHeight)), kTextColor);
     y += m_rowHeight;
     int total = static_cast<int>(m_candidates.size());
-    int rowsThisPage = (std::min)(kMaxRows, total - m_pageStart);
+    int rowsThisPage = (std::min)(m_pageSize, total - m_pageStart);
     for (int row = 0; row < rowsThisPage; ++row)
     {
         int globalIdx = m_pageStart + row;

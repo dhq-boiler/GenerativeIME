@@ -412,6 +412,70 @@ static int Preview()
     return 0;
 }
 
+static void TestCandidatePlacement(int& total, int& failed)
+{
+    auto check = [&](bool ok, const char* label)
+    {
+        ++total;
+        failed += !ok;
+        std::printf("%s candidate placement: %s\n", ok ? "PASS" : "FAIL", label);
+    };
+    const RECT work{-1880, -1080, 0, -40};
+    const auto fit = [&](RECT range, SIZE size, RECT expected)
+    {
+        const RECT result = CCandidateWindow::FitToWorkArea(range, size, work);
+        return EqualRect(&result, &expected);
+    };
+    check(fit({-500,-800,-400,-780}, {300,200}, {-500,-778,-200,-578}),
+          "room below the input preserves the left edge and gap");
+    check(fit({-10,-260,0,-242}, {300,200}, {-300,-240,0,-40}),
+          "exact fit below stays below and avoids the right edge");
+    check(fit({-10,-259,0,-241}, {300,200}, {-300,-461,0,-261}),
+          "one pixel less space moves the popup above the input");
+    check(fit({-1920,-1080,-1900,-1060}, {300,200}, {-1880,-1058,-1580,-858}),
+          "left taskbar and negative monitor coordinates");
+    check(fit({-20,-60,0,-40}, {3000,2000}, work),
+          "oversized popup fits both dimensions");
+
+    std::vector<RECT> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL
+    {
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info))
+            reinterpret_cast<std::vector<RECT>*>(data)->push_back(info.rcWork);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&monitors));
+    CCandidateWindow window;
+    check(!monitors.empty() && SUCCEEDED(window.Create()) && window.GetHwnd(), "real HWND and monitor available");
+    std::printf("monitors tested: %zu\n", monitors.size());
+    for (const RECT& area : monitors)
+    {
+        RECT actual{};
+        auto inside = [&]()
+        {
+            return window.IsVisible() && GetWindowRect(window.GetHwnd(), &actual) &&
+                actual.left >= area.left && actual.right <= area.right &&
+                actual.top >= area.top && actual.bottom <= area.bottom && !IsRectEmpty(&actual);
+        };
+        const RECT input{area.right - 8, area.bottom - 20, area.right, area.bottom};
+        window.SetCandidates({L"候補"});
+        window.ShowForRange(input);
+        check(inside() && actual.right == area.right && actual.bottom == input.top - 2,
+              "bottom right placement on the input monitor");
+        const RECT initial = actual;
+        window.SetCandidates(std::vector<std::wstring>(12, std::wstring(1024, L'語')));
+        window.SetPredictionLabel(true);
+        check(inside() && actual.left == area.left && actual.right == area.right,
+              "live prediction resize caps the long candidate width");
+        window.SetCandidates({L"候補"});
+        check(inside() && EqualRect(&initial, &actual), "shrinking restores the original anchor");
+        window.ShowAt({area.left, area.top});
+        check(inside() && actual.left == area.left && actual.top == area.top,
+              "moving to the top left keeps the popup inside");
+    }
+    window.Destroy();
+}
+
 static void TestKankenOrder(int& total, int& failed)
 {
     const auto check = [&](bool ok, const char* label)
@@ -620,6 +684,7 @@ static int Run()
     InputContext input;
     const wchar_t* expected[] = {L"かいぎ", L"カイギ", L"ｶｲｷﾞ", L"ｋａｉｇｉ", L"kaigi"};
     int total = 0, failed = 0;
+    TestCandidatePlacement(total, failed);
     TestKankenOrder(total, failed);
     TestResizeCommit(total, failed);
     // EQ: raw input, whole-reading candidate, and multi-clause candidates.

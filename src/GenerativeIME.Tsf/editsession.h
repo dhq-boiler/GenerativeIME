@@ -23,7 +23,7 @@ enum class EditAction
 class CGetRectSession : public ITfEditSession
 {
 public:
-    CGetRectSession(ITfContext* ctx, ITfComposition* comp, POINT* outPos);
+    CGetRectSession(ITfContext* ctx, ITfComposition* comp, RECT* outRect);
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
     STDMETHODIMP_(ULONG) AddRef() override;
@@ -35,7 +35,7 @@ private:
     LONG m_cRef;
     ITfContext* m_ctx;
     ITfComposition* m_comp;
-    POINT* m_outPos; // caller-owned; we write the bottom-left of the range
+    RECT* m_outRect;
 };
 
 class CEditSession : public ITfEditSession
@@ -157,7 +157,7 @@ class CGetBunsetsuRectSession : public ITfEditSession
 {
 public:
     CGetBunsetsuRectSession(ITfContext* ctx, ITfComposition* comp,
-                            ULONG start, ULONG length, POINT* outPos);
+                            ULONG start, ULONG length, RECT* outRect);
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
     STDMETHODIMP_(ULONG) AddRef() override;
@@ -171,7 +171,7 @@ private:
     ITfComposition* m_comp;
     ULONG m_start;
     ULONG m_length;
-    POINT* m_outPos;
+    RECT* m_outRect;
 };
 
 // Read-only session that queries screen bounding rects for multiple bunsetsu

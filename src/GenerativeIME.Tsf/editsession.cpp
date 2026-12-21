@@ -378,8 +378,8 @@ HRESULT CEditSession::DoUpdate(TfEditCookie ec)
 // CGetRectSession
 // ---------------------------------------------------------------------------
 
-CGetRectSession::CGetRectSession(ITfContext* ctx, ITfComposition* comp, POINT* outPos)
-    : m_cRef(1), m_ctx(ctx), m_comp(comp), m_outPos(outPos)
+CGetRectSession::CGetRectSession(ITfContext* ctx, ITfComposition* comp, RECT* outRect)
+    : m_cRef(1), m_ctx(ctx), m_comp(comp), m_outRect(outRect)
 {
     if (m_ctx) m_ctx->AddRef();
     if (m_comp) m_comp->AddRef();
@@ -420,7 +420,7 @@ STDMETHODIMP_(ULONG) CGetRectSession::Release()
 
 STDMETHODIMP CGetRectSession::DoEditSession(TfEditCookie ec)
 {
-    if (!m_ctx || !m_comp || !m_outPos) return E_UNEXPECTED;
+    if (!m_ctx || !m_comp || !m_outRect) return E_UNEXPECTED;
     ITfContextView* pView = nullptr;
     HRESULT hr = m_ctx->GetActiveView(&pView);
     if (FAILED(hr) || !pView) return hr;
@@ -438,9 +438,7 @@ STDMETHODIMP CGetRectSession::DoEditSession(TfEditCookie ec)
     hr = pView->GetTextExt(ec, pRange, &rc, &clipped);
     if (SUCCEEDED(hr))
     {
-        // Anchor the candidate popup just below the composition's bottom-left.
-        m_outPos->x = rc.left;
-        m_outPos->y = rc.bottom + 2;
+        *m_outRect = rc;
     }
 
     pRange->Release();
@@ -453,8 +451,8 @@ STDMETHODIMP CGetRectSession::DoEditSession(TfEditCookie ec)
 // ---------------------------------------------------------------------------
 
 CGetBunsetsuRectSession::CGetBunsetsuRectSession(ITfContext* ctx, ITfComposition* comp,
-                                                 ULONG start, ULONG length, POINT* outPos)
-    : m_cRef(1), m_ctx(ctx), m_comp(comp), m_start(start), m_length(length), m_outPos(outPos)
+                                                 ULONG start, ULONG length, RECT* outRect)
+    : m_cRef(1), m_ctx(ctx), m_comp(comp), m_start(start), m_length(length), m_outRect(outRect)
 {
     if (m_ctx) m_ctx->AddRef();
     if (m_comp) m_comp->AddRef();
@@ -495,7 +493,7 @@ STDMETHODIMP_(ULONG) CGetBunsetsuRectSession::Release()
 
 STDMETHODIMP CGetBunsetsuRectSession::DoEditSession(TfEditCookie ec)
 {
-    if (!m_ctx || !m_comp || !m_outPos) return E_UNEXPECTED;
+    if (!m_ctx || !m_comp || !m_outRect) return E_UNEXPECTED;
 
     ITfContextView* pView = nullptr;
     HRESULT hr = m_ctx->GetActiveView(&pView);
@@ -534,8 +532,7 @@ STDMETHODIMP CGetBunsetsuRectSession::DoEditSession(TfEditCookie ec)
     hr = pView->GetTextExt(ec, pSub, &rc, &clipped);
     if (SUCCEEDED(hr))
     {
-        m_outPos->x = rc.left;
-        m_outPos->y = rc.bottom + 2;
+        *m_outRect = rc;
     }
 
     pSub->Release();

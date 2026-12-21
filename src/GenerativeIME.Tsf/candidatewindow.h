@@ -27,6 +27,8 @@ public:
     void SetCandidates(const std::vector<std::wstring>& candidates);
     void SetPredictionLabel(bool contextual);
     void ShowAt(POINT screenPos);
+    void ShowForRange(RECT range);
+    static RECT FitToWorkArea(RECT range, SIZE desired, RECT work);
     void Hide();
     bool IsVisible() const;
 
@@ -39,6 +41,7 @@ public:
     // Index of the selected candidate among the items currently rendered on
     // screen (0-based). Used to map number keys to candidate offsets.
     int GetSelectedDisplayOffset() const { return m_selectedRow - m_pageStart; }
+    int PageSize() const { return m_pageSize; }
     int GetPageStart() const { return m_pageStart; }
     size_t Count() const { return m_candidates.size(); }
     int GetSelectedIndex() const { return m_displayOrder.empty() ? 0 : m_displayOrder[m_selectedRow]; }
@@ -50,6 +53,7 @@ private:
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     void Paint();
     void Resize();
+    void Place(bool show);
     void ApplyRoundedRegion();
 
     // Lazily (re)creates the HwndRenderTarget + brush. Device resources die
@@ -74,6 +78,9 @@ private:
     HWND m_hwnd;
     int m_rowHeight;
     int m_width;
+    RECT m_anchor{};
+    static constexpr int kMaxRows = 9;
+    int m_pageSize = kMaxRows;
     std::vector<std::wstring> m_candidates;
     std::vector<int> m_displayOrder;
     std::wstring m_headerLabel;

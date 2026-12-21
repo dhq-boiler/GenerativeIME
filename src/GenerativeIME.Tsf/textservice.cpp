@@ -1105,8 +1105,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             m_lastReading = display;
             m_pCandWnd->SetCandidates(puncts);
             CaptureConversionEvent(L"proposal", L"punctuation");
-            POINT pt = QueryCandidateAnchorPos(pContext);
-            m_pCandWnd->ShowAt(pt);
+            m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
             return;
         }
@@ -1182,8 +1181,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             m_lastReading = display;
             m_pCandWnd->SetCandidates(variants);
             CaptureConversionEvent(L"proposal", L"letter_variants");
-            POINT pt = QueryCandidateAnchorPos(pContext);
-            m_pCandWnd->ShowAt(pt);
+            m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
 
             // LLM-driven acronym expansion (Ollama path) lived here through
@@ -1293,8 +1291,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             m_lastReading = reading;
             m_pCandWnd->SetCandidates(cands);
             CaptureConversionEvent(L"proposal", L"learning_skk_mecab");
-            POINT pt = QueryCandidateAnchorPos(pContext);
-            m_pCandWnd->ShowAt(pt);
+            m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
             wchar_t logbuf[200];
             swprintf_s(logbuf,
@@ -1359,8 +1356,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             m_lastReading = reading;
             m_pCandWnd->SetCandidates(cands);
             CaptureConversionEvent(L"proposal", L"document_vocabulary_skk");
-            POINT pt = QueryCandidateAnchorPos(pContext);
-            m_pCandWnd->ShowAt(pt);
+            m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
             wchar_t logbuf[200];
             swprintf_s(logbuf,
@@ -1466,8 +1462,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
         m_lastReading = reading;
         m_pCandWnd->SetCandidates(cands);
         CaptureConversionEvent(L"proposal", L"symbols_skk");
-        POINT pt = QueryCandidateAnchorPos(pContext);
-        m_pCandWnd->ShowAt(pt);
+        m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
         ApplyCandidateSelection(pContext);
         return;
     }
@@ -1573,8 +1568,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             m_lastReading = reading;
             m_pCandWnd->SetCandidates(skkHits);
             CaptureConversionEvent(L"proposal", L"skk_mecab_learning");
-            POINT pt = QueryCandidateAnchorPos(pContext);
-            m_pCandWnd->ShowAt(pt);
+            m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
 
             // Fire async DeBERTa MLM rerank over the SKK prefix. Replaces
@@ -1626,8 +1620,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 m_lastReading = reading;
                 m_pCandWnd->SetCandidates(cands);
                 CaptureConversionEvent(L"proposal", L"kana_mask");
-                POINT pt = QueryCandidateAnchorPos(pContext);
-                m_pCandWnd->ShowAt(pt);
+                m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
                 ApplyCandidateSelection(pContext);
                 return;
             }
@@ -1661,8 +1654,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                 m_lastReading = reading;
                 m_pCandWnd->SetCandidates(cands);
                 CaptureConversionEvent(L"proposal", L"alphabet_spelling");
-                POINT pt = QueryCandidateAnchorPos(pContext);
-                m_pCandWnd->ShowAt(pt);
+                m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
                 ApplyCandidateSelection(pContext);
                 return;
             }
@@ -1781,8 +1773,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     return;
                 }
 
-                POINT pt = QueryCandidateAnchorPos(pContext);
-                m_pCandWnd->ShowAt(pt);
+                m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
                 ApplyCandidateSelection(pContext);
                 // Rare-lemma Ollama supplement used to fire here; that path
                 // is gone with the Phase 4 撤去. The async DeBERTa rerank
@@ -1809,8 +1800,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             m_lastReading = reading;
             m_pCandWnd->SetCandidates({combined});
             CaptureConversionEvent(L"proposal", L"skk_greedy");
-            POINT pt = QueryCandidateAnchorPos(pContext);
-            m_pCandWnd->ShowAt(pt);
+            m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
             return;
         }
@@ -2084,55 +2074,64 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
     delete pending;
 }
 
-POINT CTextService::QueryCandidateAnchorPos(ITfContext* pContext)
+RECT CTextService::QueryCandidateAnchorRect(ITfContext* pContext)
 {
-    POINT pt = {0, 0};
+    RECT rect{};
     if (pContext && m_pComposition)
     {
-        auto sess = new CGetRectSession(pContext, m_pComposition, &pt);
+        auto sess = new CGetRectSession(pContext, m_pComposition, &rect);
         HRESULT hrSession = S_OK;
         HRESULT hr = pContext->RequestEditSession(m_tfClientId, sess,
                                                   TF_ES_SYNC | TF_ES_READ, &hrSession);
         sess->Release();
-        if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && (pt.x != 0 || pt.y != 0))
+        if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && rect.bottom > rect.top)
         {
-            return pt;
+            return rect;
         }
     }
     GUITHREADINFO gti = {sizeof(gti)};
     if (GetGUIThreadInfo(0, &gti) && gti.hwndCaret)
     {
-        pt.x = gti.rcCaret.left;
-        pt.y = gti.rcCaret.bottom + 2;
-        ClientToScreen(gti.hwndCaret, &pt);
-        return pt;
+        rect = gti.rcCaret;
+        MapWindowPoints(gti.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rect), 2);
+        return rect;
     }
-    GetCursorPos(&pt);
-    pt.y += 20;
-    return pt;
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    // キャレットを公開しないアプリでは、マウスが別の画面に残っていることがある。
+    HWND focus = gti.hwndFocus ? gti.hwndFocus : GetForegroundWindow();
+    MONITORINFO info{sizeof(info)};
+    if (focus && GetMonitorInfoW(MonitorFromWindow(focus, MONITOR_DEFAULTTONEAREST), &info)
+        && !PtInRect(&info.rcMonitor, cursor))
+    {
+        const RECT& work = info.rcWork;
+        cursor = {(work.left + work.right) / 2, (work.top + work.bottom) / 2};
+    }
+    return {cursor.x, cursor.y, cursor.x, cursor.y + 18};
 }
 
 // Phase B: rect of a substring of the composition. Used to anchor the
 // candidate window under the currently focused bunsetsu instead of the
 // composition's left edge. Falls back to the composition-left anchor if
 // the substring rect query came back empty.
-POINT CTextService::QueryBunsetsuAnchorPos(ITfContext* pContext, size_t offset, size_t length)
+RECT CTextService::QueryBunsetsuAnchorRect(ITfContext* pContext, size_t offset, size_t length)
 {
-    POINT pt = {0, 0};
+    RECT rect{};
     if (pContext && m_pComposition && length > 0)
     {
         auto sess = new CGetBunsetsuRectSession(
-            pContext, m_pComposition, static_cast<ULONG>(offset), static_cast<ULONG>(length), &pt);
+            pContext, m_pComposition, static_cast<ULONG>(offset), static_cast<ULONG>(length), &rect);
         HRESULT hrSession = S_OK;
         HRESULT hr = pContext->RequestEditSession(m_tfClientId, sess,
                                                   TF_ES_SYNC | TF_ES_READ, &hrSession);
         sess->Release();
-        if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && (pt.x != 0 || pt.y != 0))
+        if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && rect.bottom > rect.top)
         {
-            return pt;
+            return rect;
         }
     }
-    return QueryCandidateAnchorPos(pContext);
+    return QueryCandidateAnchorRect(pContext);
 }
 
 std::vector<RECT> CTextService::QueryBunsetsuRects(ITfContext* pContext, size_t maxCount)
@@ -2364,8 +2363,7 @@ void CTextService::UpdatePrediction(ITfContext* pContext)
     words.resize((std::min)(words.size(), contextprediction::kVisibleSize));
     m_pCandWnd->SetCandidates(words);
     m_pCandWnd->SetPredictionLabel(false);
-    POINT pt = QueryCandidateAnchorPos(pContext);
-    m_pCandWnd->ShowAt(pt);
+    m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
     m_predictionActive = true;
     if (m_hwndMsg && contextprediction::HasContext(
             contextprediction::ContextLength(m_docContext, L""), m_docVocab.size()))
@@ -2958,8 +2956,7 @@ void CTextService::RepaintBunsetsu(ITfContext* pContext)
         size_t offset = 0;
         for (size_t i = 0; i < m_focusedBunsetsu; ++i)
             offset += m_bunsetsuList[i].Selected().size();
-        POINT pt = QueryBunsetsuAnchorPos(pContext, offset, cur.Selected().size());
-        m_pCandWnd->ShowAt(pt);
+        m_pCandWnd->ShowForRange(QueryBunsetsuAnchorRect(pContext, offset, cur.Selected().size()));
         UpdateBunsetsuBadges(pContext);
     }
     m_compositionConverted = TRUE;
@@ -5715,7 +5712,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         // Number key: jump to that row of the current page (the rendered
         // index is 1-based per page, not per full candidate list).
         int idx = m_pCandWnd->GetPageStart() + static_cast<int>(wParam - '1');
-        if (idx < static_cast<int>(m_pCandWnd->Count()))
+        if (idx < m_pCandWnd->GetPageStart() + m_pCandWnd->PageSize() &&
+            idx < static_cast<int>(m_pCandWnd->Count()))
         {
             m_pCandWnd->SelectDisplayIndex(idx);
             m_conversionEvents.Action(L"candidate_select");

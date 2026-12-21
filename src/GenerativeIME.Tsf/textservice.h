@@ -183,8 +183,8 @@ private:
     // ングで叩く用途。学習トラッカーには触らない(未確定なので学習に
     // まだ入っていない)。I/O 失敗時は無音で no-op。
     void LogBadCandidateAttempt();
-    POINT QueryCandidateAnchorPos(ITfContext* pContext);
-    POINT QueryBunsetsuAnchorPos(ITfContext* pContext, size_t offset, size_t length);
+    RECT QueryCandidateAnchorRect(ITfContext* pContext);
+    RECT QueryBunsetsuAnchorRect(ITfContext* pContext, size_t offset, size_t length);
     std::vector<RECT> QueryBunsetsuRects(ITfContext* pContext, size_t maxCount);
     void UpdateBunsetsuBadges(ITfContext* pContext);
     HRESULT RequestEditSession(ITfContext* pContext, EditAction action, const std::wstring& text,
