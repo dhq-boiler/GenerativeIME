@@ -18,6 +18,7 @@ struct Bunsetsu
     std::wstring reading;
     std::vector<std::wstring> candidates;
     size_t selected = 0;
+    size_t contentLength = 0;
 
     // `selected` mirrors the candidate window's index, and async list swaps
     // (Ollama results landing mid-Phase-B) can leave it pointing past this

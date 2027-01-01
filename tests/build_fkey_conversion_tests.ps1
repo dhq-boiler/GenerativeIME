@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'scripts/buildenv.ps1')
+$env:PATH = "$($BuildEnv.VswhereDir);$env:PATH"
 $src = Join-Path $root 'src/GenerativeIME.Tsf'
 $out = Join-Path $src 'build/x64/Debug'
 $obj = Join-Path $out 'fkey-test-obj'
@@ -26,5 +27,13 @@ $continuationOut = Join-Path $out 'models/continuation-ja'
 New-Item -ItemType Directory -Force $continuationOut | Out-Null
 Copy-Item (Join-Path $root 'third_party/models/continuation-ja/model.onnx') $continuationOut -Force
 Copy-Item (Join-Path $root 'third_party/models/continuation-ja/spm.model') $continuationOut -Force
+Copy-Item "$ort/lib/onnxruntime.dll" $out -Force
+foreach ($dll in 'abseil_dll.dll','libprotobufd.dll','mecab.dll') {
+    Copy-Item "$lib/../bin/$dll" $out -Force
+}
+Get-ChildItem (Join-Path $root 'third_party/skk/SKK-JISYO.*.utf8') | Copy-Item -Destination $out -Force
+Copy-Item (Join-Path $root 'third_party/skk/coverage-paradigms.tsv') $out -Force
+New-Item -ItemType Directory -Force "$out/unidic-lite" | Out-Null
+Copy-Item (Join-Path $root 'third_party/mecab/unidic-lite/*') "$out/unidic-lite" -Recurse -Force
 & "$out/fkey_conversion_test.exe"
 exit $LASTEXITCODE

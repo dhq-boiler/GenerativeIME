@@ -5,6 +5,11 @@
 
 namespace contextscoring
 {
+    inline bool ProtectedVerb(const std::wstring& left, const std::wstring& right)
+    {
+        return left.ends_with(L"を") && right.starts_with(L"する");
+    }
+
     inline bool Eligible(const std::wstring& reading, const std::vector<std::wstring>& words,
                          const std::wstring& left, const std::wstring& right)
     {
@@ -12,7 +17,7 @@ namespace contextscoring
         const auto ctx = contextranking::SentenceContext(left, right);
         if (ctx.first.empty() && ctx.second.empty()) return false;
         // A short masked span does not establish whether a homophone can take an object.
-        if (ctx.first.ends_with(L"を") && ctx.second.starts_with(L"する")) return false;
+        if (ProtectedVerb(ctx.first, ctx.second)) return false;
         auto lexical = [](const std::wstring& word) {
             return std::any_of(word.begin(), word.end(), [](wchar_t c) { return c >= L'一' && c <= L'龯'; });
         };

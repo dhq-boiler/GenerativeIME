@@ -3441,6 +3441,10 @@ namespace bunsetsu
                 ++contentEnd;
             }
 
+            if (contentEnd < end)
+                for (size_t i = start; i < contentEnd; ++i)
+                    merged.contentLength += parts[i].reading.size();
+
             // If the content head spans multiple morphemes (e.g. 日本 + 語 + の),
             // also query SKK for the joined content reading and attach the suffix tail.
             if (skk && skk->IsLoaded() && contentEnd - start >= 2)

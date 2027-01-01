@@ -174,6 +174,7 @@ static void AppendDebugLine(const wchar_t* line);
 // to the IME thread which deletes after HandleDebertaReorderDone.
 struct PendingDebertaReorderRequest
 {
+    bool preserveContext = false;
     conversionevents::Session events;
     std::wstring rankingMethod = L"deberta_masked_pll_plus_learning";
     CTextService* service;
@@ -211,6 +212,7 @@ struct PendingDebertaReorderRequest
 // them selectively (skipping bunsetsu the user has already touched).
 struct PendingBunsetsuDebertaReorderRequest
 {
+    bool preserveContext = false;
     conversionevents::Session events;
     std::wstring rankingMethod = L"deberta_masked_pll_plus_learning";
     CTextService* service;
@@ -1395,6 +1397,8 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                         cands.push_back(std::move(c));
                 }
             }
+            if (m_pLearning) cands = m_pLearning->Reorder(reading, cands);
+            const size_t reorderable = cands.size();
             for (auto& mv : masks::Variants(reading))
             {
                 if (std::find(cands.begin(), cands.end(), mv) == cands.end())
@@ -1415,6 +1419,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                        L"[GenerativeIME] DocVocab fast path: reading=%s word=%s (%zu total cands)\n",
                        reading.c_str(), dv->second.c_str(), cands.size());
             OutputDebugStringW(logbuf);
+            StartDebertaReorderAsync(pContext, reading, cands, reorderable, L"", L"");
             return;
         }
     }
@@ -1866,6 +1871,69 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
     OutputDebugStringW(L"[GenerativeIME] convert: no candidates for this reading\n");
 }
 
+// The worker must never own an apartment-bound TSF reference or post to a recycled HWND.
+template<class Request, class Compute>
+struct ReorderWork
+{
+    std::unique_ptr<Request> request;
+    std::shared_ptr<ContextPredictionMailbox> mailbox;
+    HMODULE module;
+    UINT message;
+    Compute compute;
+
+    static DWORD WINAPI Run(void* data)
+    {
+        HMODULE module;
+        {
+            std::unique_ptr<ReorderWork> work(static_cast<ReorderWork*>(data));
+            module = work->module;
+            try
+            {
+                work->compute();
+                auto& box = *work->mailbox;
+                std::lock_guard<std::mutex> lock(box.mutex);
+                if (box.receiver && PostMessageW(box.receiver, work->message, 0,
+                        reinterpret_cast<LPARAM>(work->request.get())))
+                    work->request.release();
+            }
+            catch (...) { OutputDebugStringW(L"[GenerativeIME] reorder failed; retaining original order\n"); }
+        }
+        FreeLibraryAndExitThread(module, 0);
+    }
+};
+
+template<class Request, class Compute>
+static void QueueReorder(HWND receiver, std::shared_ptr<ContextPredictionMailbox>& mailbox,
+    std::shared_ptr<ITfContext>& current, ITfContext* context, UINT message, Request* request, Compute compute)
+{
+    std::unique_ptr<Request> owner(request);
+    if (!mailbox)
+    {
+        mailbox = std::make_shared<ContextPredictionMailbox>();
+        mailbox->receiver = receiver;
+    }
+    if (context) context->AddRef();
+    current.reset(context, [](ITfContext* c) { if (c) c->Release(); });
+    using Work = ReorderWork<Request, Compute>;
+    auto* work = new Work{std::move(owner), mailbox, nullptr, message, std::move(compute)};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&Work::Run), &work->module))
+    {
+        delete work;
+        current.reset();
+        return;
+    }
+    HANDLE thread = CreateThread(nullptr, 0, Work::Run, work, 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else
+    {
+        const auto module = work->module;
+        delete work;
+        current.reset();
+        FreeLibrary(module);
+    }
+}
+
 void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
                                             const std::wstring& reading,
                                             const std::vector<std::wstring>& displayed,
@@ -1878,7 +1946,7 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
 
     const auto context = contextranking::Context(m_docContext, m_recentContext);
     unsigned seq = ++m_debertaSeq;
-    auto* req = new PendingDebertaReorderRequest(this, pContext, reading,
+    auto* req = new PendingDebertaReorderRequest(this, nullptr, reading,
                                                  prev.empty() ? context.first : prev,
                                                  next.empty() ? context.second : next,
                                                  displayed, reorderableCount, seq);
@@ -1886,14 +1954,16 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
     if (m_pLearning) req->learned = m_pLearning->GetFav(reading, AppContext::Capture());
     const std::vector<std::wstring> eligible(displayed.begin(), displayed.begin() + reorderableCount);
     const auto compound = dictionarycontext::PreferredCandidate(req->prev, reading, eligible, MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
-    HWND hwnd = m_hwndMsg;
+
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa reorder: begin (async)\n");
 
-    std::thread([req, hwnd, compound]()
+    QueueReorder(m_hwndMsg, m_reorderMailbox, m_wordContext, pContext,
+        WM_DEBERTA_REORDER_DONE, req, [req, compound]()
     {
         if (!compound.empty())
         {
+            req->preserveContext = !req->next.empty();
             const std::vector<std::wstring> prefix(req->displayed.begin(), req->displayed.begin() + req->reorderableCount);
             req->rankingMethod = L"dictionary_compound";
             req->permutedPrefix = contextranking::PreferKatakana(dictionarycontext::Promote(prefix, compound));
@@ -1906,19 +1976,22 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
             const auto preferred = contextscoring::TryRank(req->reading, prefix, req->learned,
                 req->prev, req->next, scored);
             if (preferred != prefix) req->permutedPrefix = preferred;
+            req->preserveContext = !req->next.empty() && (scored ||
+                contextscoring::ProtectedVerb(req->prev, req->next));
             req->rankingMethod = scored ? L"confirmed_context" : L"dictionary_spelling";
         }
-
-        if (!PostMessageW(hwnd, WM_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
-        {
-            delete req;
-        }
-    }).detach();
+    });
 }
 
 void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pending)
 {
     if (!pending) return;
+    auto context = pending->seq == m_debertaSeq ? std::move(m_wordContext) : nullptr;
+    if (!pending->tfContext && context)
+    {
+        pending->tfContext = context.get();
+        pending->tfContext->AddRef();
+    }
 
     if (pending->rankingMethod != L"dictionary_compound" && pending->rankingMethod != L"dictionary_spelling" &&
         pending->rankingMethod != L"confirmed_context")
@@ -1961,7 +2034,7 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
     }
     if (pending->permutedPrefix.empty())
     {
-        StartContinuationRanking(pending->reorderableCount);
+        if (!pending->preserveContext) StartContinuationRanking(pending->reorderableCount);
         delete pending;
         return;
     }
@@ -1981,7 +2054,7 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
     m_pCandWnd->SetCandidates(reordered);
     CaptureConversionEvent(L"reranked_proposal", pending->rankingMethod);
     if (pending->tfContext) ApplyCandidateSelection(pending->tfContext);
-    StartContinuationRanking(pending->reorderableCount);
+    if (!pending->preserveContext) StartContinuationRanking(pending->reorderableCount);
     delete pending;
 }
 
@@ -1991,6 +2064,98 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
 // candidate (initial SKK/MeCab pick). Not the fully-committed context yet —
 // keeps this pass self-contained; a follow-up can stitch in
 // m_lastCommittedText for the very first bunsetsu.
+static std::wstring ClauseFavorite(LearningStore* store, const Bunsetsu& part, const AppContext& app)
+{
+    if (!store) return {};
+    auto fav = store->GetFav(part.reading, app);
+    if (!fav.empty() || !part.contentLength || part.contentLength >= part.reading.size()) return fav;
+    fav = store->GetFav(part.reading.substr(0, part.contentLength), app);
+    if (fav.empty()) return {};
+    fav += part.reading.substr(part.contentLength);
+    return std::find(part.candidates.begin(), part.candidates.end(), fav) != part.candidates.end()
+        ? fav : std::wstring{};
+}
+
+static void ApplyClauseLearning(Bunsetsu& part, LearningStore* store)
+{
+    if (store && !part.candidates.empty())
+    {
+        if (part.contentLength && part.contentLength < part.reading.size())
+        {
+            const auto suffix = part.reading.substr(part.contentLength);
+            const auto stem = part.reading.substr(0, part.contentLength);
+            // A whole-clause preference takes precedence over the noun on its own.
+            std::vector<std::wstring> stems;
+            for (const auto& word : part.candidates)
+                if (word.size() > suffix.size() && word.ends_with(suffix))
+                    stems.push_back(word.substr(0, word.size() - suffix.size()));
+            auto ordered = store->Reorder(stem, stems);
+            auto it = ordered.begin();
+            std::erase_if(part.candidates, [&](const std::wstring& word) {
+                if (word.size() <= suffix.size() || !word.ends_with(suffix)) return false;
+                return std::find(ordered.begin(), ordered.end(),
+                    word.substr(0, word.size() - suffix.size())) == ordered.end();
+            });
+            for (auto& word : part.candidates)
+                if (word.size() > suffix.size() && word.ends_with(suffix) && it != ordered.end())
+                    word = *it++ + suffix;
+        }
+        part.candidates = store->Reorder(part.reading, part.candidates);
+        part.selected = 0;
+    }
+    part.candidates = contextranking::PreferKatakana(part.candidates);
+}
+
+static void AvoidExcludedBoundary(std::vector<Bunsetsu>& parts, LearningStore& store)
+{
+    std::wstring reading;
+    std::vector<size_t> ends;
+    for (const auto& part : parts)
+    {
+        if (!reading.empty()) ends.push_back(reading.size());
+        reading += part.reading;
+    }
+    if (reading.empty() || !store.IsBoundaryBlacklisted(reading, ends)) return;
+    auto* analyzer = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    // Prefer an existing neighbouring boundary over an arbitrary character split.
+    for (size_t i = ends.size(); i > 0; --i)
+    {
+        auto alternative = ends;
+        alternative.erase(alternative.begin() + i - 1);
+        if (store.IsBoundaryBlacklisted(reading, alternative)) continue;
+        const auto merged = parts[i - 1].reading + parts[i].reading;
+        parts[i - 1] = bunsetsu::MakeBunsetsuFromReading(merged, analyzer, skk);
+        parts.erase(parts.begin() + i);
+        return;
+    }
+    for (size_t split = reading.size() - 1; split > 0; --split)
+    {
+        if (store.IsBoundaryBlacklisted(reading, {split})) continue;
+        parts = {bunsetsu::MakeBunsetsuFromReading(reading.substr(0, split), analyzer, skk),
+                 bunsetsu::MakeBunsetsuFromReading(reading.substr(split), analyzer, skk)};
+        return;
+    }
+    parts = {{reading, {reading}}};
+}
+
+static std::wstring ClauseCompound(const std::wstring& prev, const Bunsetsu& part)
+{
+    auto* analyzer = MecabAnalyzer::GetGlobal();
+    auto* skk = SkkDictionary::GetGlobal();
+    const auto direct = dictionarycontext::PreferredCandidate(prev, part.reading, part.candidates, analyzer, skk);
+    if (!direct.empty() || !part.contentLength || part.contentLength >= part.reading.size() ||
+        !skk || skk->IsUserDictReading(part.reading)) return direct;
+    const auto suffix = part.reading.substr(part.contentLength);
+    std::vector<std::wstring> stems;
+    for (const auto& word : part.candidates)
+        if (word.size() > suffix.size() && word.ends_with(suffix))
+            stems.push_back(word.substr(0, word.size() - suffix.size()));
+    const auto preferred = dictionarycontext::PreferredCandidate(prev, part.reading.substr(0, part.contentLength),
+        stems, analyzer, skk);
+    return preferred.empty() ? preferred : preferred + suffix;
+}
+
 void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 {
     if (!m_hwndMsg) return;
@@ -1999,7 +2164,7 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
     // Skipping it would also bypass the continuation ranking started by the reply.
 
     unsigned seq = ++m_bunsetsuDebertaSeq;
-    auto* req = new PendingBunsetsuDebertaReorderRequest(this, pContext, seq);
+    auto* req = new PendingBunsetsuDebertaReorderRequest(this, nullptr, seq);
     req->rankingMethod = L"dictionary_spelling";
     req->events = m_conversionEvents;
 
@@ -2015,7 +2180,7 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
     {
         const auto& b = m_bunsetsuList[i];
         req->readings.push_back(b.reading);
-        req->learned.push_back(m_pLearning ? m_pLearning->GetFav(b.reading, appContext) : L"");
+        req->learned.push_back(ClauseFavorite(m_pLearning, b, appContext));
         std::wstring prev = context.first;
         std::wstring next;
         for (size_t j = 0; j < i; ++j)
@@ -2025,18 +2190,19 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
         next += context.second;
         if (prev.size() > 60) prev.erase(0, prev.size() - 60);
         if (next.size() > 40) next.resize(40);
-        compounds.push_back(dictionarycontext::PreferredCandidate(prev, b.reading, b.candidates, MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal()));
+        compounds.push_back(ClauseCompound(prev, b));
         req->prevs.push_back(std::move(prev));
         req->nexts.push_back(std::move(next));
         req->snapshotCands.push_back(b.candidates);
     }
     req->permutedCands.assign(m_bunsetsuList.size(), {});
-    HWND hwnd = m_hwndMsg;
+
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: begin (async)\n");
 
     const bool committed = !context.first.empty() || !context.second.empty();
-    std::thread([req, hwnd, committed, compounds = std::move(compounds)]()
+    QueueReorder(m_hwndMsg, m_reorderMailbox, m_clauseContext, pContext,
+        WM_BUNSETSU_DEBERTA_REORDER_DONE, req, [req, committed, hasRight = !context.second.empty(), compounds = std::move(compounds)]()
     {
         bool scored = false;
         for (size_t i = 0; i < req->readings.size(); ++i)
@@ -2047,26 +2213,32 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
             const auto preferred = committed && !scored && compounds[i].empty()
                 ? contextscoring::TryRank(req->readings[i], cands, req->learned[i], req->prevs[i], req->nexts[i], scored)
                 : contextranking::PreferKatakana(dictionarycontext::Promote(cands, compounds[i]));
+            // Following clauses are provisional and cannot confirm a fallback to the raw reading.
+            if ((hasRight && scored) ||
+                contextscoring::ProtectedVerb(req->prevs[i], req->nexts[i]) || !compounds[i].empty())
+                req->preserveContext = true;
             if (scored && req->rankingMethod == L"dictionary_spelling") req->rankingMethod = L"confirmed_context";
-            if (preferred != cands) req->permutedCands[i] = preferred;
+            if (preferred != cands && (hasRight || !compounds[i].empty() || preferred.front() != req->readings[i]))
+                req->permutedCands[i] = preferred;
             if (!compounds[i].empty())
             {
                 req->rankingMethod = L"dictionary_compound_and_deberta";
                 req->events.Action(L"dictionary_compound_preferred:" + compounds[i]);
             }
         }
-
-        if (!PostMessageW(hwnd, WM_BUNSETSU_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
-        {
-            delete req;
-        }
-    }).detach();
+    });
 }
 
 void CTextService::HandleBunsetsuDebertaReorderDone(
     PendingBunsetsuDebertaReorderRequest* pending)
 {
     if (!pending) return;
+    auto context = pending->seq == m_bunsetsuDebertaSeq ? std::move(m_clauseContext) : nullptr;
+    if (!pending->tfContext && context)
+    {
+        pending->tfContext = context.get();
+        pending->tfContext->AddRef();
+    }
 
     if (pending->rankingMethod != L"dictionary_compound_and_deberta" && pending->rankingMethod != L"dictionary_spelling" &&
         pending->rankingMethod != L"confirmed_context")
@@ -2133,7 +2305,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: applying\n");
         if (pending->tfContext) RepaintBunsetsu(pending->tfContext);
     }
-    StartContinuationRanking();
+    if (!pending->preserveContext) StartContinuationRanking();
     delete pending;
 }
 
@@ -2532,6 +2704,7 @@ void CTextService::StartContinuationRanking(size_t reorderableCount)
         std::wstring prefix = previous;
         for (const auto& part : m_bunsetsuList)
         {
+            req->learned.push_back(ClauseFavorite(m_pLearning, part, AppContext::Capture()));
             req->readings.push_back(part.reading);
             req->snapshot.push_back(part.candidates);
             req->previous.push_back(prefix.size() > 60 ? prefix.substr(prefix.size() - 60) : prefix);
@@ -2543,9 +2716,8 @@ void CTextService::StartContinuationRanking(size_t reorderableCount)
         req->readings.push_back(m_lastReading);
         req->snapshot.push_back(m_pCandWnd->GetCandidates());
         req->previous.push_back(previous);
+        req->learned.push_back(m_pLearning ? m_pLearning->GetFav(m_lastReading, AppContext::Capture()) : L"");
     }
-    for (const auto& reading : req->readings)
-        req->learned.push_back(m_pLearning ? m_pLearning->GetFav(reading, AppContext::Capture()) : L"");
     req->result.resize(req->snapshot.size());
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -2956,20 +3128,8 @@ void CTextService::EnterBunsetsuMode(std::vector<Bunsetsu> parts,
     if (parts.empty()) return;
     m_predictionActive = false;
     m_predictionReadings.clear();
-    // Apply per-bunsetsu learning so the previously-picked kanji form
-    // for each reading lands at index 0. Without this, VK_RETURN's
-    // m_pLearning->Record on commit was a one-way street — the data
-    // was being written but never read back at conversion time.
-    if (m_pLearning)
-    {
-        for (auto& b : parts)
-        {
-            if (b.reading.empty() || b.candidates.empty()) continue;
-            b.candidates = m_pLearning->Reorder(b.reading, b.candidates);
-            b.selected = 0;
-        }
-    }
-    for (auto& b : parts) b.candidates = contextranking::PreferKatakana(b.candidates);
+    if (m_pLearning) AvoidExcludedBoundary(parts, *m_pLearning);
+    for (auto& part : parts) ApplyClauseLearning(part, m_pLearning);
     m_bunsetsuList = std::move(parts);
     m_focusedBunsetsu = 0;
     RepaintBunsetsu(pContext);
@@ -3374,12 +3534,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
         std::wstring newNxt = nxtReading.substr(1);
 
         Bunsetsu newFocused = bunsetsu::MakeBunsetsuFromReading(newCur, mecab, skk);
-        if (m_pLearning && !newFocused.candidates.empty())
-        {
-            newFocused.candidates = m_pLearning->Reorder(newFocused.reading, newFocused.candidates);
-            newFocused.candidates = contextranking::PreferKatakana(newFocused.candidates);
-            newFocused.selected = 0;
-        }
+        ApplyClauseLearning(newFocused, m_pLearning);
         if (newNxt.empty())
         {
             // The next bunsetsu's reading was fully absorbed. Erase FIRST
@@ -3389,12 +3544,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
         else
         {
             auto rebuilt = bunsetsu::MakeBunsetsuFromReading(newNxt, mecab, skk);
-            if (m_pLearning && !rebuilt.candidates.empty())
-            {
-                rebuilt.candidates = m_pLearning->Reorder(rebuilt.reading, rebuilt.candidates);
-                rebuilt.candidates = contextranking::PreferKatakana(rebuilt.candidates);
-                rebuilt.selected = 0;
-            }
+            ApplyClauseLearning(rebuilt, m_pLearning);
             m_bunsetsuList[m_focusedBunsetsu + 1] = std::move(rebuilt);
         }
         m_bunsetsuList[m_focusedBunsetsu] = std::move(newFocused);
@@ -3431,6 +3581,8 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
             m_bunsetsuList.push_back(std::move(tail));
         }
         m_bunsetsuList[m_focusedBunsetsu] = bunsetsu::MakeBunsetsuFromReading(newCur, mecab, skk);
+        ApplyClauseLearning(m_bunsetsuList[m_focusedBunsetsu], m_pLearning);
+        ApplyClauseLearning(m_bunsetsuList[m_focusedBunsetsu + 1], m_pLearning);
     }
 
     wchar_t logbuf[200];
@@ -4251,6 +4403,14 @@ HRESULT CTextService::InitMessageWindow()
 
 void CTextService::UninitMessageWindow()
 {
+    if (m_reorderMailbox)
+    {
+        std::lock_guard<std::mutex> lock(m_reorderMailbox->mutex);
+        m_reorderMailbox->receiver = nullptr;
+    }
+    m_reorderMailbox.reset();
+    m_wordContext.reset();
+    m_clauseContext.reset();
     if (m_continuationMailbox)
     {
         std::lock_guard<std::mutex> lock(m_continuationMailbox->mutex);
@@ -4266,6 +4426,10 @@ void CTextService::UninitMessageWindow()
     if (m_hwndMsg)
     {
         MSG message{};
+        while (PeekMessageW(&message, m_hwndMsg, WM_DEBERTA_REORDER_DONE, WM_DEBERTA_REORDER_DONE, PM_REMOVE))
+            delete reinterpret_cast<PendingDebertaReorderRequest*>(message.lParam);
+        while (PeekMessageW(&message, m_hwndMsg, WM_BUNSETSU_DEBERTA_REORDER_DONE, WM_BUNSETSU_DEBERTA_REORDER_DONE, PM_REMOVE))
+            delete reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(message.lParam);
         while (PeekMessageW(&message, m_hwndMsg, WM_CONTINUATION_RANKING_DONE, WM_CONTINUATION_RANKING_DONE, PM_REMOVE))
             delete reinterpret_cast<PendingContinuationRanking*>(message.lParam);
         while (PeekMessageW(&message, m_hwndMsg, WM_CONTEXT_PREDICTION_DONE, WM_CONTEXT_PREDICTION_DONE, PM_REMOVE))

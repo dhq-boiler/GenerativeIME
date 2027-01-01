@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,17 +41,66 @@ def live(rows, version):
         cases.write_text("".join(f"{keys}\t{text}\n" for text, _, keys in rows), encoding="utf8")
         script = Path(__file__).with_name("live_input.ps1")
         result = subprocess.run(["pwsh", "-NoProfile", "-STA", "-File", script, "-Version", version,
-                                 "-Cases", cases, "-Log", log], capture_output=True, encoding="utf8",
-                                timeout=300, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                                 "-Cases", cases, "-Log", log], capture_output=True, encoding="utf8", errors="replace",
+                                timeout=300, check=False, creationflags=subprocess.CREATE_NO_WINDOW,
                                 env=dict(os.environ, TEMP=directory, TMP=directory))
-        return verify_live(len(rows), result.stdout.splitlines(), log)
+        if result.returncode:
+            raise RuntimeError(f"Live input failed ({version}): {result.stderr[:500]}")
+        return verify_live(rows, result.stdout.splitlines(), log)
 
 
-def verify_live(size, lines, log):
+def verify_live(rows, lines, log):
     observations = [json.loads(line) for line in lines]
+    events = [json.loads(line) for line in read_logs([log])]
     counts = summarize(read_logs([log]))
+    starts = {}
+    cycles = Counter()
+    ends = []
+    for event in events:
+        key = event["conversion_id"]
+        kind = event["event"]
+        if kind == "begin":
+            if key in starts:
+                raise ValueError("Duplicate conversion")
+            starts[key] = event
+        if kind == "action" and event.get("action") == "candidate_select":
+            cycles[key] += 1
+        if kind in ("commit", "cancel"):
+            ends.append(event)
+
+    def digest(text):
+        return hashlib.sha256(text.encode("utf8")).hexdigest().upper()
+
+    def check(event, condition, case):
+        if not condition:
+            raise ValueError(f"Case {case}: editor and TSF differ at {event}")
+
+    terminals = iter(ends)
+    for case, ((expected, reading, _), obs) in enumerate(zip(rows, observations, strict=True), 1):
+        previous = ""
+        for attempt in range(1 + int(obs["Retry"])):
+            end = next(terminals, None)
+            check("completion", end and end["edit_session_succeeded"] is True, case)
+            key = end["conversion_id"]
+            start = starts.pop(key, None)
+            check("reading", start and start["reading"] == end["reading"] == reading, case)
+            check("link", start["previous_cancelled_id"] == previous, case)
+            check("candidate selection", cycles[key] == (0 if attempt else obs["Cycles"]), case)
+            initial = end["initial_proposal"]
+            check("first display", digest(initial) == obs["RetryHash" if attempt else "InitialHash"], case)
+            if not attempt:
+                check("initial result", (initial == expected) == obs["Initial"], case)
+            if obs["Retry"] and not attempt:
+                check("cancel", end["event"] == "cancel" and obs["Cleared"] and obs["Cycles"] == 3, case)
+                previous = key
+            else:
+                check("commit", end["event"] == "commit" and digest(end["final_text"]) == obs["FinalHash"], case)
+                check("final result", (end["final_text"] == expected) == obs["Matched"] and
+                      (obs["Retry"] or obs["Matched"]), case)
+    if starts or next(terminals, None) is not None:
+        raise ValueError("Unpaired TSF events")
     expected = {
-        "commits": size,
+        "commits": len(rows),
         "initial_accepts": sum(row["Initial"] for row in observations),
         "same_reading_retries": sum(row["Retry"] for row in observations),
         "reselected": sum(not row["Initial"] and not row["Retry"] for row in observations),
@@ -58,7 +108,7 @@ def verify_live(size, lines, log):
         "malformed": 0,
         "failed_edits": 0,
     }
-    if ([row["Case"] for row in observations] != list(range(1, size + 1))
+    if ([row["Case"] for row in observations] != list(range(1, len(rows) + 1))
             or any(counts[key] != value for key, value in expected.items())):
         raise ValueError("Editor and TSF results differ")
     counts["unresolved"] = sum(not row["Matched"] for row in observations)

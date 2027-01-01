@@ -952,6 +952,125 @@ static int Run()
         service->m_pCandWnd = nullptr;
         service->Release();
     }
+    {
+        auto parts = bunsetsu::GroupIntoBunsetsu({{L"せいど", {L"制度", L"精度"}}, {L"を", {L"を"}}},
+            *MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+        const bool ok = parts.size() == 1 && ClauseCompound(L"変換", parts.front()) == L"精度を";
+        ++total; failed += !ok;
+        std::printf("%s grouped noun with particle retains compound evidence\n", ok ? "PASS" : "FAIL");
+    }
+    {
+        InputContext host;
+        host.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        candidates.Create();
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->InitMessageWindow();
+        service->TrackPredictionContext(&host);
+        service->m_docContext = L"変換〔入力位置〕を改善したい。";
+        service->m_docVocab[L"せいど"] = L"制度";
+        service->m_romajiBuffer = L"seido";
+        service->TryConvertAsync(&host);
+        MSG reply{};
+        const auto deadline = GetTickCount64() + 5000;
+        bool received = false;
+        while (GetTickCount64() < deadline && !received)
+        {
+            if (PeekMessageW(&reply, service->m_hwndMsg, WM_DEBERTA_REORDER_DONE, WM_DEBERTA_REORDER_DONE, PM_REMOVE))
+            {
+                DispatchMessageW(&reply);
+                received = true;
+            }
+            else Sleep(1);
+        }
+        const bool ok = received && candidates.GetSelected() == L"精度" && range.text == L"精度";
+        ++total; failed += !ok;
+        std::printf("%s document homophone yields to adjacent compound\n", ok ? "PASS" : "FAIL");
+        service->m_docContext = L"別の環境にコードを〔入力位置〕する。";
+        service->m_lastReading = L"いしょく";
+        candidates.SetCandidates({L"移植", L"異色"});
+        const auto beforeContinuation = service->m_continuationSeq;
+        service->StartDebertaReorderAsync(&host, L"いしょく", candidates.GetCandidates(), 2);
+        const auto guardDeadline = GetTickCount64() + 5000;
+        bool guarded = false;
+        while (GetTickCount64() < guardDeadline && !guarded)
+        {
+            if (PeekMessageW(&reply, service->m_hwndMsg, WM_DEBERTA_REORDER_DONE, WM_DEBERTA_REORDER_DONE, PM_REMOVE))
+            {
+                DispatchMessageW(&reply);
+                guarded = true;
+            }
+            else Sleep(1);
+        }
+        guarded = guarded && service->m_continuationSeq == beforeContinuation &&
+            candidates.GetSelected() == L"移植";
+        ++total; failed += !guarded;
+        std::printf("%s protected verb cannot be overwritten by a prefix-only worker\n", guarded ? "PASS" : "FAIL");
+        service->StartDebertaReorderAsync(&host, L"しりょう", {L"資料", L"死霊"}, 2, L"会議で配る", L"を印刷する。");
+        auto mailbox = service->m_reorderMailbox;
+        service->UninitMessageWindow();
+        const auto drained = GetTickCount64() + 5000;
+        while (mailbox.use_count() > 1 && GetTickCount64() < drained) Sleep(1);
+        const bool closed = mailbox.use_count() == 1 && !mailbox->receiver && !service->m_wordContext;
+        ++total; failed += !closed;
+        std::printf("%s closed edit context cannot receive a late ranking\n", closed ? "PASS" : "FAIL");
+        service->m_pComposition = nullptr; service->m_pCandWnd = nullptr; service->Release(); candidates.Destroy();
+    }
+    {
+        LearningStore writer, reader;
+        CCandidateWindow candidates;
+        Composition composition;
+        auto* service = new CTextService();
+        service->m_pCandWnd = &candidates;
+        service->m_pComposition = &composition;
+        service->m_pLearning = &reader;
+        service->InitMessageWindow();
+        const AppContext editor{L"editor.exe", L"Editor", L""};
+        bool ok = SUCCEEDED(writer.Blacklist(L"せいど", L"制度"));
+        service->m_docVocab[L"せいど"] = L"制度";
+        service->m_romajiBuffer = L"seido";
+        service->TryConvertAsync(&input);
+        const auto shown = candidates.GetCandidates();
+        ok = ok && !shown.empty() && std::find(shown.begin(), shown.end(), L"制度") == shown.end();
+        ++total; failed += !ok;
+        std::printf("%s document suggestions respect a shared exclusion\n", ok ? "PASS" : "FAIL");
+
+        ok = SUCCEEDED(writer.Record(L"せいど", L"精度", editor));
+        auto grouped = bunsetsu::GroupIntoBunsetsu({{L"せいど", {L"制度", L"精度"}}, {L"を", {L"を"}}},
+            *MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+        service->EnterBunsetsuMode(grouped, nullptr);
+        const auto& first = service->m_bunsetsuList.front();
+        ok = ok && first.Selected() == L"精度を" && ClauseFavorite(&reader, first, {}) == L"精度を" &&
+            std::find(first.candidates.begin(), first.candidates.end(), L"制度を") == first.candidates.end();
+        ++total; failed += !ok;
+        std::printf("%s noun favorite and exclusion survive particle grouping\n", ok ? "PASS" : "FAIL");
+        service->ResizeFocusedBunsetsu(-1, nullptr);
+        const auto& split = service->m_bunsetsuList.front();
+        ok = split.reading == L"せいど" && split.Selected() == L"精度" &&
+            std::find(split.candidates.begin(), split.candidates.end(), L"制度") == split.candidates.end();
+        ++total; failed += !ok;
+        std::printf("%s shrinking a clause respects another editor's selection and exclusion\n", ok ? "PASS" : "FAIL");
+
+        service->LeaveBunsetsuMode();
+        ok = SUCCEEDED(writer.BlacklistBoundary(L"にもどすと", {1}));
+        service->m_romajiBuffer = L"nimodosuto";
+        service->TryConvertAsync(&input);
+        std::wstring joined;
+        for (const auto& b : service->m_bunsetsuList) joined += b.reading;
+        ok = ok && joined == L"にもどすと" && service->m_bunsetsuList.front().reading != L"に";
+        ++total; failed += !ok;
+        std::printf("%s rejected particle boundary stays out on reentry\n", ok ? "PASS" : "FAIL");
+        service->UninitMessageWindow();
+        service->m_pLearning = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->m_pComposition = nullptr;
+        service->Release();
+    }
     // REG-1: exercise both real worker entry points, without an installed IME.
     for (bool multi : {false, true})
     {

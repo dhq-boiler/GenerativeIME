@@ -302,6 +302,8 @@ private:
     // StartDebertaReorderAsync each fire; checked by HandleDebertaReorderDone
     // to drop results whose lookup has been superseded (user typed more,
     // committed, opened a new conversion).
+    std::shared_ptr<ContextPredictionMailbox> m_reorderMailbox;
+    std::shared_ptr<ITfContext> m_wordContext, m_clauseContext;
     unsigned m_debertaSeq = 0;
     unsigned m_continuationSeq = 0;
     std::shared_ptr<ContextPredictionMailbox> m_continuationMailbox;

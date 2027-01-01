@@ -26,6 +26,7 @@ $env:PATH = "$($BuildEnv.VswhereDir);" + $env:PATH
 # Win32 GetModuleFileName(NULL, ...) call returns this EXE's own path
 # in that case, which is what we want.)
 $build = Join-Path $root 'src\GenerativeIME.Tsf\build\x64\Debug'
+New-Item -ItemType Directory -Force $build | Out-Null
 $out   = Join-Path $build 'test_runner.exe'
 
 # Source files to compile alongside the test runner. Adding a module
@@ -56,6 +57,8 @@ $compile = "`"$vcvars`" >nul && cl /nologo /EHsc /std:c++20 /utf-8 " +
 
 cmd /c $compile
 if ($LASTEXITCODE -ne 0) { Write-Host "Compile failed"; exit 1 }
+
+Copy-Item (Join-Path $mecabLib ../bin/mecab.dll) $build -Force
 
 # Sync data files that SkkDictionary / MecabAnalyzer resolve via
 # g_hInst-derived paths. The IME build's post-build event stages these
