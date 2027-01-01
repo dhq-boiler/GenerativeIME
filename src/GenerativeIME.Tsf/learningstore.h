@@ -62,6 +62,7 @@ public:
     std::vector<std::wstring> Reorder(const std::wstring& reading,
                                       const std::vector<std::wstring>& candidates,
                                       bool fallbackToReading = false) const;
+    std::unordered_set<std::wstring> ExcludedCandidates(const std::wstring& reading) const;
     bool IsBlacklisted(const std::wstring& reading, const std::wstring& word) const;
 
     // Latest shared pick, independent of ctx. Candidate exclusions win.

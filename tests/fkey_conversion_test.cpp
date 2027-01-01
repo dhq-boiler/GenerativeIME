@@ -698,6 +698,142 @@ static void TestKankenOrder(int& total, int& failed)
     service->Release();
 }
 
+static void TestJoinedExclusion(int& total, int& failed)
+{
+    wchar_t temp[MAX_PATH]{}, guid[40]{};
+    GUID id{};
+    const auto size = GetTempPathW(MAX_PATH, temp);
+    const bool unique = size && size < MAX_PATH && SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, guid, 40);
+    const auto directory = std::wstring(temp) + L"GenerativeIME-joined-" + guid;
+    if (!unique || !CreateDirectoryW(directory.c_str(), nullptr))
+    {
+        ++total; ++failed;
+        std::puts("FAIL joined exclusion temporary store");
+        return;
+    }
+    LearningStore writer(directory), reader(directory);
+    const std::wstring reading = L"かいぎのしりょう", surface = L"会議の資料";
+    BYTE original[256]{};
+    const bool saved = GetKeyboardState(original) != FALSE;
+    enum class Step { Learn, Exclude, Reenter, Choose };
+    for (Step step : {Step::Learn, Step::Exclude, Step::Reenter, Step::Choose})
+    {
+        InputContext input;
+        input.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->m_pComposition = &composition;
+        service->m_pCandWnd = &candidates;
+        service->m_pLearning = step == Step::Learn || step == Step::Exclude ? &writer : &reader;
+        service->m_imeMode = ImeMode::Hiragana;
+        service->TrackPredictionContext(&input);
+        bool ok = saved && SUCCEEDED(service->InitMessageWindow()) && SUCCEEDED(candidates.Create());
+        auto press = [&](WPARAM key, bool shift = false) {
+            BYTE state[256]{};
+            if (shift) state[VK_SHIFT] = state[VK_LSHIFT] = 0x80;
+            BOOL eaten = FALSE;
+            return SetKeyboardState(state) && SUCCEEDED(service->OnKeyDown(&input, key, 0, &eaten)) && eaten;
+        };
+        for (auto key : std::wstring(L"KAIGINOSIRYOU")) ok = ok && press(key);
+        ok = ok && press(VK_SPACE);
+        const auto& parts = service->m_bunsetsuList;
+        const bool intact = parts.size() == 2 && parts[0].reading == L"かいぎの" && parts[1].reading == L"しりょう";
+        if (step == Step::Learn)
+            ok = ok && intact && range.text == surface && press(VK_RETURN) && reader.GetFav(reading) == surface;
+        else if (step == Step::Exclude)
+            ok = ok && parts.empty() && range.text == surface && press(VK_DELETE, true) &&
+                reader.IsBlacklisted(reading, surface) && !reader.IsBoundaryBlacklisted(reading, {4});
+        else
+        {
+            const auto alternative = range.text;
+            ok = ok && intact && !alternative.empty() && alternative != surface &&
+                alternative == bunsetsu::JoinSelected(parts) && reader.IsBlacklisted(reading, surface);
+            if (step == Step::Choose)
+            {
+                ok = ok && press(VK_RIGHT);
+                if (ok)
+                {
+                    const auto limit = candidates.GetCandidates().size();
+                    for (size_t i = 0; i < limit && range.text != surface; ++i) ok = ok && press(VK_SPACE);
+                    ok = ok && range.text == surface && press(VK_LEFT) && range.text == surface;
+                }
+            }
+            const auto expected = step == Step::Choose ? surface : alternative;
+            ok = ok && press(VK_RETURN) && composition.endCount == 1 && range.text == expected &&
+                service->m_lastCommittedText == expected && writer.IsBlacklisted(reading, surface);
+            if (step == Step::Reenter) ok = ok && SUCCEEDED(writer.ForgetReading(reading));
+        }
+        if (saved) SetKeyboardState(original);
+        ++total; failed += !ok;
+        std::printf("%s joined exclusion step=%d\n", ok ? "PASS" : "FAIL", static_cast<int>(step));
+        service->UninitMessageWindow();
+        service->m_pLearning = nullptr;
+        service->m_pComposition = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+    for (bool continuation : {false, true})
+    {
+        InputContext input;
+        input.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->m_pComposition = &composition;
+        service->m_pCandWnd = &candidates;
+        service->m_pLearning = &reader;
+        service->TrackPredictionContext(&input);
+        bool ok = SUCCEEDED(candidates.Create());
+        service->EnterBunsetsuMode({{L"あめの", {L"雨の"}}, {L"はし", {L"箸", L"橋", L"端"}}}, &input);
+        ok = ok && range.text == L"雨の箸" && SUCCEEDED(writer.Blacklist(L"あめのはし", L"雨の橋"));
+        const auto& parts = service->m_bunsetsuList;
+        const std::vector<std::wstring> readings = {parts[0].reading, parts[1].reading};
+        const std::vector<std::vector<std::wstring>> snapshot = {parts[0].candidates, parts[1].candidates};
+        const std::vector<std::vector<std::wstring>> ranked = {{}, {L"橋", L"端", L"箸"}};
+        if (continuation)
+        {
+            auto* reply = new PendingContinuationRanking;
+            reply->seq = service->m_continuationSeq;
+            reply->started = GetTickCount64();
+            reply->context = &input;
+            reply->document = service->m_docContext;
+            reply->buffer = service->m_romajiBuffer;
+            reply->reading = service->m_lastReading;
+            reply->bunsetsu = true;
+            reply->readings = readings;
+            reply->snapshot = snapshot;
+            reply->result = ranked;
+            service->HandleContinuationRanking(reply);
+        }
+        else
+        {
+            auto* reply = new PendingBunsetsuDebertaReorderRequest(service, &input, service->m_bunsetsuDebertaSeq);
+            reply->rankingMethod = L"confirmed_context";
+            reply->preserveContext = true;
+            reply->readings = readings;
+            reply->snapshotCands = snapshot;
+            reply->permutedCands = ranked;
+            service->HandleBunsetsuDebertaReorderDone(reply);
+        }
+        ok = ok && range.text == L"雨の端" && bunsetsu::JoinSelected(parts) == range.text &&
+            !reader.IsBlacklisted(L"はし", L"橋");
+        ++total; failed += !ok;
+        std::printf("%s joined exclusion after async ranking continuation=%d\n", ok ? "PASS" : "FAIL", continuation);
+        service->m_pLearning = nullptr;
+        service->m_pComposition = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+    for (auto file : {L"learning.txt", L"blacklist.txt", L"boundary_blacklist.txt"})
+        DeleteFileW((directory + L"\\" + file).c_str());
+    RemoveDirectoryW(directory.c_str());
+}
+
 static void TestPredictionExclusion(int& total, int& failed)
 {
     enum class Next { Enter, Continue, Select };
@@ -2056,6 +2192,7 @@ static int Run()
             std::puts("");
         }
     }
+    TestJoinedExclusion(total, failed);
     std::printf("Total: %d run, %d failed\n", total, failed);
     return failed ? 1 : 0;
 }

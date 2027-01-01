@@ -1094,6 +1094,46 @@ void CTextService::DebertaReorder(const std::wstring& reading,
 
 }
 
+static void AvoidExcludedPhrase(std::vector<Bunsetsu>& parts, LearningStore* learning)
+{
+    if (!learning || parts.size() < 2) return;
+    std::wstring reading;
+    for (const auto& part : parts) reading += part.reading;
+    // Use one snapshot so testing alternatives never takes a file lock per candidate.
+    const auto excluded = learning->ExcludedCandidates(reading);
+    if (excluded.empty()) return;
+    const auto shown = bunsetsu::JoinSelected(parts);
+    if (!excluded.contains(shown)) return;
+
+    // Prefer a single substitution near the end. A phrase exclusion must not
+    // remove a word from its own candidate list or override an explicit pick.
+    size_t offset = shown.size();
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it)
+    {
+        auto& part = *it;
+        const auto length = part.Selected().size();
+        offset -= length;
+        if (part.selected || part.candidates.empty()) continue;
+        for (auto alt = part.candidates.begin() + 1; alt != part.candidates.end(); ++alt)
+        {
+            if (alt->empty()) continue;
+            auto phrase = shown;
+            phrase.replace(offset, length, *alt);
+            if (excluded.contains(phrase)) continue;
+            std::rotate(part.candidates.begin(), alt, alt + 1);
+            return;
+        }
+    }
+    // Some clauses have only one spelling. Preserve their boundaries and
+    // leave the converted forms available for deliberate selection.
+    for (auto& part : parts)
+    {
+        if (part.selected || part.Selected() == part.reading) continue;
+        std::erase(part.candidates, part.reading);
+        part.candidates.insert(part.candidates.begin(), part.reading);
+    }
+}
+
 static std::vector<Bunsetsu> GroupForConversion(const std::wstring& reading, std::vector<Bunsetsu> parts,
     MecabAnalyzer* mecab, SkkDictionary* skk, LearningStore* learning)
 {
@@ -1857,6 +1897,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
         auto parts = bunsetsu::SplitGreedy(reading, *skk);
         if (parts.size() >= 2 && bunsetsu::AnyHit(parts) && m_pCandWnd)
         {
+            AvoidExcludedPhrase(parts, m_pLearning);
             std::wstring combined = bunsetsu::JoinSelected(parts);
             wchar_t logbuf[160];
             swprintf_s(logbuf,
@@ -2359,6 +2400,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
 
     if (anyApplied)
     {
+        AvoidExcludedPhrase(m_bunsetsuList, m_pLearning);
         CaptureConversionEvent(L"reranked_proposal", pending->rankingMethod);
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: applying\n");
         if (pending->tfContext) RepaintBunsetsu(pending->tfContext);
@@ -2832,6 +2874,7 @@ void CTextService::HandleContinuationRanking(PendingContinuationRanking* pending
         }
     if (changed)
     {
+        AvoidExcludedPhrase(m_bunsetsuList, m_pLearning);
         CaptureConversionEvent(L"reranked_proposal", L"local_continuation");
         if (m_predictionContext) RepaintBunsetsu(m_predictionContext);
     }
@@ -3196,6 +3239,7 @@ void CTextService::EnterBunsetsuMode(std::vector<Bunsetsu> parts,
     m_predictionReadings.clear();
     if (m_pLearning) AvoidExcludedBoundary(parts, *m_pLearning);
     for (auto& part : parts) ApplyClauseLearning(part, m_pLearning);
+    AvoidExcludedPhrase(parts, m_pLearning);
     m_bunsetsuList = std::move(parts);
     m_focusedBunsetsu = 0;
     RepaintBunsetsu(pContext);
@@ -3659,6 +3703,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
                m_bunsetsuList.size());
     OutputDebugStringW(logbuf);
 
+    AvoidExcludedPhrase(m_bunsetsuList, m_pLearning);
     RepaintBunsetsu(pContext);
 }
 

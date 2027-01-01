@@ -457,6 +457,15 @@ bool LearningStore::IsBoundaryBlacklisted(const std::wstring& reading,
     return it->second.contains(JoinBoundary(endOffsets));
 }
 
+std::unordered_set<std::wstring> LearningStore::ExcludedCandidates(const std::wstring& reading) const
+{
+    StoreLock lock(StorePath(), 0);
+    if (lock) RefreshUnlocked();
+    const auto it = m_blacklist.find(reading);
+    if (it == m_blacklist.end()) return {};
+    return it->second;
+}
+
 bool LearningStore::IsBlacklisted(const std::wstring& reading, const std::wstring& word) const
 {
     StoreLock lock(StorePath(), 0);
