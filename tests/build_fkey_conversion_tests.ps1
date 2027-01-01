@@ -18,6 +18,10 @@ try {
     cmd /c $compile
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally { Pop-Location }
+$modelOut = Join-Path $out 'models/deberta-v2-tiny-ja'
+New-Item -ItemType Directory -Force $modelOut | Out-Null
+Copy-Item (Join-Path $root 'third_party/models/deberta-v2-tiny-ja/model.onnx') $modelOut -Force
+Copy-Item (Join-Path $root 'third_party/models/deberta-v2-tiny-ja/spm.model') $modelOut -Force
 $continuationOut = Join-Path $out 'models/continuation-ja'
 New-Item -ItemType Directory -Force $continuationOut | Out-Null
 Copy-Item (Join-Path $root 'third_party/models/continuation-ja/model.onnx') $continuationOut -Force

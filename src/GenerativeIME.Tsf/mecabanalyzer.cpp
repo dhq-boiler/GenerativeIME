@@ -231,6 +231,8 @@ std::vector<MecabMorpheme> MecabAnalyzer::Analyze(const std::wstring& text) cons
         // splitter still has something useful.
         auto fields = SplitFeatureCsv(n->feature);
         if (!fields.empty()) m.pos = fields[0];
+        m.canTakeSuru = m.pos == L"名詞" && fields.size() > 2 &&
+            (fields[2] == L"サ変可能" || fields[2] == L"サ変形状詞可能");
         if (fields.size() > 4 && !fields[4].empty() && fields[4] != L"*")
             m.cType = fields[4];
         if (fields.size() > 7 && !fields[7].empty() && fields[7] != L"*")

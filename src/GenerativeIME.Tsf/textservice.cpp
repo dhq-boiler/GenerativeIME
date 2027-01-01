@@ -16,11 +16,13 @@
 #include "mecabanalyzer.h"
 #include "learningstore.h"
 #include "contextranking.h"
+#include "contextscoring.h"
 #include "dictionarycontext.h"
 #include "modernranking.h"
 #include "masks.h"
 #include "alphaspell.h"
 #include <algorithm>
+#include <string_view>
 #include <stdio.h>
 #include <thread>
 #include <mutex>
@@ -1009,6 +1011,30 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
     return S_OK;
 }
 
+static std::wstring SahenAfterParticle(const std::wstring& reading,
+    const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+{
+    // The dictionary entry for 拡張子 is valid in isolation. After を,
+    // 拡張 + し also explains the particle and the verb ending.
+    static constexpr std::wstring_view endings[] = {
+        L"する", L"した", L"して", L"します", L"しました", L"しない", L"し"
+    };
+    for (const auto ending : endings)
+    {
+        if (!reading.ends_with(ending) || reading.size() < ending.size() + 3) continue;
+        const auto stem = reading.substr(0, reading.size() - ending.size());
+        if (!skk.HasDirectEntry(stem) || skk.IsUserDictReading(stem)) continue;
+        const auto nouns = skk.Lookup(stem);
+        for (size_t i = 0; i < nouns.size() && i < 3; ++i)
+        {
+            const auto parsed = analyzer.Analyze(nouns[i]);
+            if (parsed.size() == 1 && parsed[0].canTakeSuru && parsed[0].lemmaReading == stem)
+                return nouns[i] + std::wstring(ending);
+        }
+    }
+    return {};
+}
+
 bool CTextService::TrySplitLeadingParticle(ITfContext* pContext, const std::wstring& reading)
 {
     static const std::wstring particles = L"はをへがのにでとも";
@@ -1020,11 +1046,34 @@ bool CTextService::TrySplitLeadingParticle(ITfContext* pContext, const std::wstr
     if (morphemes.empty()) return false;
     // A recognized lexical stem is not a particle merely because its tail
     // has a dictionary homophone (とどきました -> と + どきました).
-    if (morphemes.front().pos != L"助詞" && morphemes.front().pos != L"助動詞") return false;
+    const auto& head = morphemes.front();
+    if (head.surface.size() != 1) return false;
+    const bool connective = head.pos == L"接続詞" && head.surface == L"で";
+    if (head.pos != L"助詞" && head.pos != L"助動詞" && !connective) return false;
     const auto tailReading = reading.substr(1);
-    if (skk->Lookup(tailReading).empty()) return false;
+    const bool userWord = skk->IsUserDictReading(tailReading);
+    auto preferred = !userWord &&
+        std::wstring_view(L"をがにでと").find(reading.front()) != std::wstring_view::npos
+        ? SahenAfterParticle(tailReading, *skk, *analyzer) : std::wstring{};
+    if (preferred.empty())
+    {
+        if (connective) return false;
+        auto hits = skk->Lookup(tailReading);
+        if (hits.empty()) return false;
+        if (!userWord) hits = bunsetsu::MergeMecabVerbForms(tailReading, *analyzer, hits, skk);
+        if (!hits.empty() && (userWord || skk->HasDirectEntry(tailReading) ||
+            bunsetsu::ReadsAs(hits.front(), tailReading, *analyzer))) preferred = hits.front();
+    }
     Bunsetsu particle{reading.substr(0, 1), {reading.substr(0, 1)}, 0};
     auto tail = bunsetsu::MakeBunsetsuFromReading(tailReading, analyzer, skk);
+    // Resize deliberately starts on the raw reading. On initial conversion
+    // prefer a verified spelling, keeping kana available for selection.
+    if (!preferred.empty())
+    {
+        const auto hit = std::find(tail.candidates.begin(), tail.candidates.end(), preferred);
+        if (hit == tail.candidates.end()) tail.candidates.insert(tail.candidates.begin(), std::move(preferred));
+        else std::rotate(tail.candidates.begin(), hit, hit + 1);
+    }
     // Dictionary evidence can suggest a boundary, never authorize a commit.
     EnterBunsetsuMode({std::move(particle), std::move(tail)}, pContext);
     return true;
@@ -1077,7 +1126,6 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
 
     const auto eventContext = contextranking::Context(m_docContext, m_recentContext);
     m_conversionEvents.Begin(reading, eventContext.first, eventContext.second);
-    if (TrySplitLeadingParticle(pContext, reading)) return;
 
     // Punctuation pair fast path. If the composition currently shows a
     // single full/half-width punctuation char (typed via IsSymbolKey
@@ -1272,12 +1320,13 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                         if (covered == reading)
                         {
                             addUnique(bunsetsu::JoinSelected(parts));
-                            cands = m_pLearning->Reorder(reading, cands);
                         }
                     }
                 }
                 for (auto& c : tail) addUnique(std::move(c));
             }
+            // Filtering only the reconstructed phrase lets excluded SKK homophones reappear.
+            cands = m_pLearning->Reorder(reading, cands);
             const size_t reorderable = cands.size();
             // Sensitive-reading mask variants (opt-in per-reading via
             // masks::Variants) appended at the end so a user can pick
@@ -1302,6 +1351,9 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             return;
         }
     }
+
+    // A particle boundary would hide a correction saved for the entire reading.
+    if (TrySplitLeadingParticle(pContext, reading)) return;
 
     // ドキュメント文脈バイアス fast path: the reading matches a word that
     // already appears in the text around the caret — the user is very
@@ -1850,9 +1902,11 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
         else
         {
             const std::vector<std::wstring> prefix(req->displayed.begin(), req->displayed.begin() + req->reorderableCount);
-            const auto preferred = contextranking::PreferKatakana(prefix);
+            bool scored = false;
+            const auto preferred = contextscoring::TryRank(req->reading, prefix, req->learned,
+                req->prev, req->next, scored);
             if (preferred != prefix) req->permutedPrefix = preferred;
-            req->rankingMethod = L"dictionary_spelling";
+            req->rankingMethod = scored ? L"confirmed_context" : L"dictionary_spelling";
         }
 
         if (!PostMessageW(hwnd, WM_DEBERTA_REORDER_DONE, 0, (LPARAM)req))
@@ -1866,7 +1920,8 @@ void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pendin
 {
     if (!pending) return;
 
-    if (pending->rankingMethod != L"dictionary_compound" && pending->rankingMethod != L"dictionary_spelling")
+    if (pending->rankingMethod != L"dictionary_compound" && pending->rankingMethod != L"dictionary_spelling" &&
+        pending->rankingMethod != L"confirmed_context")
     {
         delete pending;
         return;
@@ -1980,12 +2035,19 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 
     OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: begin (async)\n");
 
-    std::thread([req, hwnd, compounds = std::move(compounds)]()
+    const bool committed = !context.first.empty() || !context.second.empty();
+    std::thread([req, hwnd, committed, compounds = std::move(compounds)]()
     {
+        bool scored = false;
         for (size_t i = 0; i < req->readings.size(); ++i)
         {
             const auto& cands = req->snapshotCands[i];
-            const auto preferred = contextranking::PreferKatakana(dictionarycontext::Promote(cands, compounds[i]));
+            // A single wrong clause can bias all its neighbours. Require context
+            // outside the composition and bound work to one scored clause.
+            const auto preferred = committed && !scored && compounds[i].empty()
+                ? contextscoring::TryRank(req->readings[i], cands, req->learned[i], req->prevs[i], req->nexts[i], scored)
+                : contextranking::PreferKatakana(dictionarycontext::Promote(cands, compounds[i]));
+            if (scored && req->rankingMethod == L"dictionary_spelling") req->rankingMethod = L"confirmed_context";
             if (preferred != cands) req->permutedCands[i] = preferred;
             if (!compounds[i].empty())
             {
@@ -2006,7 +2068,8 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
 {
     if (!pending) return;
 
-    if (pending->rankingMethod != L"dictionary_compound_and_deberta" && pending->rankingMethod != L"dictionary_spelling")
+    if (pending->rankingMethod != L"dictionary_compound_and_deberta" && pending->rankingMethod != L"dictionary_spelling" &&
+        pending->rankingMethod != L"confirmed_context")
     {
         delete pending;
         return;
@@ -2066,7 +2129,7 @@ void CTextService::HandleBunsetsuDebertaReorderDone(
 
     if (anyApplied)
     {
-        CaptureConversionEvent(L"reranked_proposal", L"dictionary_compound_or_spelling");
+        CaptureConversionEvent(L"reranked_proposal", pending->rankingMethod);
         OutputDebugStringW(L"[GenerativeIME] DeBERTa bunsetsu reorder: applying\n");
         if (pending->tfContext) RepaintBunsetsu(pending->tfContext);
     }

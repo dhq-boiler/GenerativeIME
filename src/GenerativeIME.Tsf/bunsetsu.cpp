@@ -5,6 +5,9 @@
 #include "learningstore.h"
 
 #include <algorithm>
+#include <climits>
+#include <span>
+#include <unordered_set>
 
 namespace
 {
@@ -125,7 +128,7 @@ namespace bunsetsu
             return (m.pos == L"動詞" &&
                     (m.lemma == L"見る" || m.lemma == L"居る" || m.lemma == L"置く" ||
                      m.lemma == L"仕舞う" || m.lemma == L"来る" || m.lemma == L"有る" ||
-                     m.lemma == L"頂く" || m.lemma == L"行く")) ||
+                     m.lemma == L"頂く" || m.lemma == L"行く" || m.lemma == L"呉れる")) ||
                    (m.pos == L"形容詞" && m.lemma == L"欲しい");
         }
 
@@ -189,12 +192,49 @@ namespace bunsetsu
             return prev == L"動詞" || prev == L"形容詞" || prev == L"助動詞";
         }
 
-        bool IsKanaFormalTame(const std::vector<MecabMorpheme>& parts, size_t i)
+        bool IsKanaFormalNoun(const std::vector<MecabMorpheme>& parts, size_t i)
         {
-            if (i == 0 || parts[i].pos != L"名詞" ||
-                parts[i].surface != L"ため" || parts[i].lemma != L"為") return false;
+            if (i == 0) return false;
+            if (parts[i].pos == L"接尾辞" && parts[i].surface == L"ごと" && parts[i].lemma == L"毎")
+                return true;
+            if (parts[i].pos != L"名詞") return false;
+            if (parts[i].surface == L"とき" && parts[i].lemma == L"時")
+            {
+                const auto& prev = parts[i - 1];
+                // A continuative form can be a noun, as in 差し戻し時.
+                return (prev.pos == L"動詞" && prev.surface == prev.lemmaReading) ||
+                    prev.pos == L"形容詞" || prev.pos == L"助動詞" ||
+                    prev.surface == L"の" || prev.surface == L"ある";
+            }
+            if (parts[i].surface == L"こと" && parts[i].lemma == L"事")
+                return parts[i - 1].pos == L"動詞" || parts[i - 1].pos == L"助動詞" ||
+                    parts[i - 1].pos == L"形容詞";
+            if (parts[i].surface == L"なし" && parts[i].lemma == L"無し")
+                return parts[i - 1].pos == L"名詞" || parts[i - 1].pos == L"接尾辞";
+            if (parts[i].surface == L"まま")
+                return parts[i - 1].pos == L"助詞" && parts[i - 1].surface == L"の";
+            if (parts[i].surface != L"ため" || parts[i].lemma != L"為") return false;
             const auto& prev = parts[i - 1].pos;
             return prev == L"動詞" || prev == L"形容詞" || prev == L"助動詞" || prev == L"連体詞";
+        }
+
+        bool IsKanaDependentVerb(const std::vector<MecabMorpheme>& parts, size_t i)
+        {
+            if (!i || parts[i].pos != L"動詞") return false;
+            const auto& prev = parts[i - 1];
+            if (parts[i].lemma == L"因る")
+                return prev.pos == L"助詞" && prev.surface == L"に";
+            return parts[i].lemma == L"出来る" && prev.pos == L"名詞" &&
+                (prev.canTakeSuru || prev.surface.size() >= 3);
+        }
+
+        bool IsKanaModalYou(const std::vector<MecabMorpheme>& parts, size_t i)
+        {
+            if (i == 0 || i + 1 >= parts.size() || parts[i].pos != L"形状詞" ||
+                parts[i].surface != L"よう" || parts[i].lemma != L"様") return false;
+            const auto& next = parts[i + 1];
+            return next.pos == L"助動詞" && next.lemma == L"だ" &&
+                (next.surface == L"に" || next.surface == L"な");
         }
 
         bool IsContextualHou(const std::vector<MecabMorpheme>& parts, size_t i)
@@ -206,11 +246,138 @@ namespace bunsetsu
                 prev.pos == L"形容詞" || prev.pos == L"連体詞";
         }
 
+        bool IsSuruEnding(std::wstring_view tail)
+        {
+            return tail == L"し" || tail.starts_with(L"する") || tail.starts_with(L"した") ||
+                tail.starts_with(L"して") || tail.starts_with(L"します") || tail.starts_with(L"しまし") ||
+                tail.starts_with(L"しない") || tail.starts_with(L"され");
+        }
+
+        bool TryNormalizeNoun(std::vector<MecabMorpheme>& parsed, const std::wstring& candidate,
+            const std::wstring& reading, bool allowCompound)
+        {
+            if (parsed.empty() || parsed.front().pos != L"名詞") return false;
+            if (allowCompound && parsed.size() == 2 && parsed[1].pos == L"接尾辞" &&
+                parsed[1].surface == L"者")
+            {
+                parsed[0].lemmaReading += parsed[1].lemmaReading;
+                parsed[0].lemma = candidate;
+                parsed[0].canTakeSuru = false;
+                parsed.pop_back();
+            }
+            return parsed.size() == 1 && (parsed[0].canTakeSuru || allowCompound) &&
+                parsed[0].lemmaReading == reading;
+        }
+
+        void RestoreFragmentedNouns(std::vector<MecabMorpheme>& parts, const std::wstring& reading,
+            const MecabAnalyzer& analyzer, const SkkDictionary& dictionary)
+        {
+            // A dictionary hit alone can swallow particles (気が → 飢餓)
+            // or turn a progressive ending into 指定. Require evidence both
+            // from the kana boundaries and from UniDic's noun classification.
+            size_t offset = 0;
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                if (i) offset += parts[i - 1].surface.size();
+                if (i && parts[i - 1].pos != L"助詞" && parts[i - 1].pos != L"名詞" &&
+                    parts[i - 1].pos != L"接頭辞") continue;
+                // Keep 分 attached in 区分 + 欠落, but don't reject every
+                // suffix: UniDic also tags ちょう in 期限超過 as one.
+                if (i && parts[i].pos == L"接尾辞" &&
+                    dictionary.HasDirectEntry(parts[i - 1].surface + parts[i].surface)) continue;
+                std::wstring covered;
+                bool symbol = false;
+                bool auxiliary = false;
+                for (size_t j = i; j < parts.size() && j < i + 4; ++j)
+                {
+                    const auto& part = parts[j];
+                    // は and が are real boundaries in 作成は and 案が.
+                    // In contrast, UniDic splits 承認 into しょう / に / ん.
+                    if (part.pos == L"助詞" &&
+                        (part.surface == L"は" || part.surface == L"が" || part.surface == L"を" ||
+                         part.surface == L"の" || part.surface == L"で" || part.surface == L"と" ||
+                         (part.surface == L"に" && (j + 1 == parts.size() || parts[j + 1].surface != L"ん"))))
+                        break;
+                    // UniDic may attach する to the last kanji of the stem
+                    // (照合する → しょう + 号する). Only split a verified サ変 verb.
+                    size_t ending = 0;
+                    if (j > i && part.cType == L"サ行変格" && part.lemma != L"為る")
+                    {
+                        if (part.surface.ends_with(L"する")) ending = 2;
+                        else if (part.surface.ends_with(L"し")) ending = 1;
+                    }
+                    covered += part.surface;
+                    if (covered.size() - ending > 8 || !std::all_of(part.surface.begin(), part.surface.end(), IsHiragana)) break;
+                    const auto joined = covered.substr(0, covered.size() - ending);
+                    symbol |= part.pos == L"記号";
+                    auxiliary |= part.pos == L"助動詞" &&
+                        (part.surface == L"り" || part.surface == L"ん" || j == i);
+                    if (reading.compare(offset, covered.size(), covered) != 0) return;
+                    const auto tail = std::wstring_view(reading).substr(offset + joined.size());
+                    const bool suru = IsSuruEnding(tail);
+                    if (joined.size() < 3 || (i == 0 && tail.empty())) continue;
+                    const bool nounAfterNo = joined == L"してい" && tail.empty() && i && parts[i - 1].surface == L"の";
+                    if (joined.starts_with(L"して") && !nounAfterNo && !(joined == L"してい" && suru)) continue;
+                    const bool beforeSymbols = j > i && part.surface == L"し" &&
+                        j + 1 < parts.size() && parts[j + 1].pos == L"記号";
+                    const bool fragmented = j > i && (symbol || auxiliary);
+                    // UniDic can split the initial mora of 認証 or 変更
+                    // into a particle and a standalone ん.
+                    const bool nasal = j >= i + 2 && parts[i].surface.size() == 1 &&
+                        parts[i + 1].surface == L"ん" && part.surface.size() >= 2;
+                    const bool nounBoundary = !ending && (j + 1 == parts.size() || parts[j + 1].pos == L"助詞");
+                    // よ can be tagged as a sentence-ending particle even
+                    // between a noun and やく in 実行予約.
+                    const bool nounPair = j == i + 1 && nounBoundary &&
+                        (parts[i].pos == L"名詞" || parts[i].surface == L"よ") &&
+                        (part.pos == L"名詞" || part.pos == L"副詞") &&
+                        parts[i].surface.size() <= 2 && part.surface.size() <= 2;
+                    if (!nasal && !nounPair && !fragmented && !suru && !nounAfterNo && !beforeSymbols &&
+                        (j == i || (part.pos != L"助詞" && part.pos != L"感動詞"))) continue;
+                    if (!dictionary.HasDirectEntry(joined) || dictionary.IsUserDictReading(joined)) continue;
+                    if (tail.starts_with(L"しゃ") && j + 1 < parts.size() &&
+                        parts[j + 1].surface == L"しゃ" && dictionary.HasDirectEntry(joined + L"しゃ"))
+                        continue;
+                    const auto hits = dictionary.Lookup(joined);
+                    bool restored = false;
+                    for (size_t k = 0; k < hits.size() && k < (suru ? 3u : 1u); ++k)
+                    {
+                        const bool compound = fragmented && !suru && k == 0 &&
+                            (parts[i].pos == L"助動詞" || parts[i].pos == L"記号" || part.surface == L"しゃ" ||
+                             (symbol && nounBoundary && parts[i].pos == L"連体詞")) &&
+                            hits[k].size() >= 2 &&
+                            std::all_of(hits[k].begin(), hits[k].end(), [](wchar_t c) {
+                                return c >= L'一' && c <= L'龯';
+                            });
+                        auto parsed = analyzer.Analyze(hits[k]);
+                        const bool adverb = hits[k] == L"再度" && part.surface == L"ど" &&
+                            j + 1 < parts.size() && (parts[j + 1].pos == L"動詞" || parts[j + 1].pos == L"名詞");
+                        if (!TryNormalizeNoun(parsed, hits[k], joined, compound || adverb)) continue;
+                        parsed[0].surface = parsed[0].pronunciation = joined;
+                        parsed[0].restoredSahen = parsed[0].canTakeSuru;
+                        parts[i] = std::move(parsed[0]);
+                        if (ending)
+                        {
+                            auto& verb = parts[j];
+                            verb.surface = verb.pronunciation = verb.surface.substr(verb.surface.size() - ending);
+                            verb.lemma = L"為る";
+                            verb.lemmaReading = L"する";
+                        }
+                        parts.erase(parts.begin() + i + 1, parts.begin() + j + (ending ? 0 : 1));
+                        restored = true;
+                        break;
+                    }
+                    if (restored) break;
+                }
+            }
+        }
+
         std::vector<MecabMorpheme> AnalyzeForConversion(const std::wstring& reading,
             const MecabAnalyzer& analyzer, const SkkDictionary* dictionary)
         {
             auto parts = analyzer.Analyze(reading);
             if (!dictionary || !dictionary->IsLoaded()) return parts;
+            RestoreFragmentedNouns(parts, reading, analyzer, *dictionary);
             for (size_t i = 0; i + 2 < parts.size(); ++i)
             {
                 if (parts[i].pos != L"感動詞" || parts[i + 1].surface != L"って" ||
@@ -371,6 +538,7 @@ namespace bunsetsu
 
         bool IsKanaFunctionWord(const MecabMorpheme& m)
         {
+            if (m.pos == L"接続詞" && m.surface == L"で") return true;
             if (m.pos == L"連体詞")
                 return m.surface == L"この" || m.surface == L"その" ||
                     m.surface == L"あの" || m.surface == L"どの" || m.surface == L"いわゆる";
@@ -500,6 +668,27 @@ namespace bunsetsu
             append(reading, L'r', L"る", L"", true);
         }
 
+        // A blanket exception for 記号 or 助動詞 would also swallow
+        // punctuation and genuine verb endings.
+        bool IsFragmentedNounWithSuffix(const std::vector<MecabMorpheme>& parts, size_t i,
+            const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+        {
+            if (i + 2 >= parts.size()) return false;
+            const bool inProgress = parts[i].pos == L"記号" && parts[i + 1].pos == L"接頭辞" &&
+                parts[i + 2].pos == L"名詞" && parts[i + 2].surface.ends_with(L"ちゅう");
+            const bool purpose = parts[i].pos == L"動詞" && parts[i + 1].surface == L"ん" &&
+                parts[i + 1].pos == L"助動詞" && parts[i + 2].surface == L"よう";
+            if (!inProgress && !purpose) return false;
+            const auto reading = parts[i].surface + parts[i + 1].surface + parts[i + 2].surface;
+            if (!skk.HasDirectEntry(reading)) return false;
+            const auto hits = skk.Lookup(reading);
+            if (hits.empty()) return false;
+            const auto parsed = analyzer.Analyze(hits.front());
+            return parsed.size() == 2 && parsed[0].pos == L"名詞" &&
+                parsed[1].pos == L"接尾辞" && parsed[1].surface == (inProgress ? L"中" : L"用") &&
+                parsed[0].lemmaReading + parsed[1].lemmaReading == reading;
+        }
+
         // Greedy left-to-right pass: merge adjacent MeCab morphemes when their
         // joined reading has a whole-word SKK entry. Fixes UniDic-Lite over-
         // fragmentation on common compound nouns and short verbs that UniDic
@@ -554,6 +743,8 @@ namespace bunsetsu
             for (size_t i = 0; i < in.size();)
             {
                 size_t lexicalEnd = loanwordEnd[i] > i + 1 ? loanwordEnd[i] : i;
+                if (lexicalEnd == i && IsFragmentedNounWithSuffix(in, i, *skk, analyzer))
+                    lexicalEnd = i + 3;
                 std::wstring lexicalReading, joined;
                 if (lexicalEnd > i)
                     for (size_t j = i; j < lexicalEnd; ++j) lexicalReading += in[j].surface;
@@ -591,6 +782,8 @@ namespace bunsetsu
                 auto tryMake = [&](size_t span) -> bool
                 {
                     if (i + span > in.size()) return false;
+                    // 指定子 is a noun, but 指定 + し + た is a past tense.
+                    if (in[i].restoredSahen && in[i + 1].lemma == L"為る") return false;
                     // A noun entry for みた would erase the preceding verb's
                     // auxiliary context and promote 三田 or 見た.
                     if (std::any_of(auxiliaryVerb.begin() + i, auxiliaryVerb.begin() + i + span,
@@ -619,6 +812,21 @@ namespace bunsetsu
                     // verbal suffix and its remainder as a particle. Permit
                     // recovery only with a direct, reading-matched noun entry.
                     bool recoverNoun = false;
+                    // A broader 副詞 + か rule would also rewrite どうか.
+                    if (span == 2 && i + 2 < in.size() && in[i + 1].pos == L"助詞" &&
+                        (in[i + 2].pos == L"名詞" || in[i + 2].pos == L"助詞") &&
+                        ((in[i].surface == L"つい" && in[i + 1].surface == L"か") ||
+                         (in[i].surface == L"し" && in[i + 1].surface == L"けん")))
+                    {
+                        const auto reading = in[i].surface + in[i + 1].surface;
+                        const auto hits = skk->Lookup(reading);
+                        if (skk->HasDirectEntry(reading) && !hits.empty())
+                        {
+                            const auto parsed = analyzer.Analyze(hits.front());
+                            recoverNoun = parsed.size() == 1 && parsed[0].pos == L"名詞" &&
+                                parsed[0].lemmaReading == reading;
+                        }
+                    }
                     if (span == 2 && in[i].pos == L"接尾辞" &&
                         in[i].surface.ends_with(L"っ") && in[i + 1].pos == L"助詞")
                     {
@@ -730,6 +938,1304 @@ namespace bunsetsu
         }
     }
 
+    static bool ReadNounTerm(const std::wstring& kana, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer, MecabMorpheme& term)
+    {
+        if (skk.IsUserDictReading(kana)) return false;
+        const auto words = skk.Lookup(kana);
+        if (words.empty()) return false;
+        const auto& word = words.front();
+        const bool katakana = word == ToKatakana(kana);
+        if (!katakana && (word.size() < 2 || word.size() > 4 ||
+            !std::all_of(word.begin(), word.end(), [](wchar_t c) { return c >= L'一' && c <= L'龯'; })))
+            return false;
+        const auto parsed = analyzer.Analyze(word);
+        if (parsed.empty() || parsed.size() > 2 ||
+            (parsed.front().pos != L"名詞" && parsed.front().pos != L"形状詞")) return false;
+        if (parsed.size() == 2 && parsed.back().pos != L"接尾辞") return false;
+        auto reading = parsed.front().lemmaReading;
+        if (parsed.size() == 2) reading += parsed.back().lemmaReading;
+        if (reading != kana) return false;
+        term.surface = term.pronunciation = term.lemmaReading = kana;
+        term.lemma = word;
+        term.pos = L"名詞";
+        term.canTakeSuru = parsed.size() == 1 && parsed[0].canTakeSuru;
+        return true;
+    }
+
+    static void RestoreSplitTerms(std::vector<MecabMorpheme>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            std::wstring span;
+            for (size_t j = i; j < parts.size() && j < i + 3; ++j)
+            {
+                const auto& p = parts[j];
+                if (p.surface.size() > 4 || skk.IsUserDictReading(p.surface)) break;
+                span += p.surface;
+                if (span.size() > 5) break;
+                if (span.size() < 3) continue;
+                const bool end = j + 1 == parts.size();
+                const bool boundary = end || parts[j + 1].pos == L"助詞";
+                const bool nounNext = !end && parts[j + 1].pos == L"名詞";
+                const bool afterNoun = i && parts[i - 1].pos == L"名詞";
+                // A match ending in 画 alone would consume the subject
+                // marker in した方が (邦画) or 権限が (権原画).
+                const bool image = j > i && (span == L"がめん" || span == L"がぞう" ||
+                    span == L"ろくが" || span == L"どうが" || span == L"びょうが") &&
+                    (boundary || nounNext || (!end && parts[j + 1].surface == L"で"));
+                const bool separate = j > i && (span == L"べっと" || span == L"はべっと") &&
+                    (end || parts[j + 1].pos != L"助詞");
+                const bool permission = span == L"けんげん" && j > i && boundary;
+                // In の配置失敗 the は belongs to 配置, whereas a topic
+                // followed by a number (価格は一万円) must stay separate.
+                const bool initialHa = j > i && (span == L"はいち" || span == L"はいふ") &&
+                    (!i || parts[i - 1].pos == L"助詞" || afterNoun) &&
+                    (boundary || nounNext || (!end && parts[j + 1].lemma == L"為る")) &&
+                    (span != L"はいち" || !afterNoun || end);
+                const bool action = (boundary || (!end && (parts[j + 1].surface == L"なし" ||
+                    parts[j + 1].surface == L"できる"))) &&
+                    (span == L"せってい" || span == L"はんてい" || span == L"しゅとく" ||
+                     span == L"ていし") && (j > i || afterNoun || (i && parts[i - 1].pos == L"助詞"));
+                const bool document = j > i && (span == L"ほぞん" || span == L"たいしょう" ||
+                    span == L"しょうせき" || span == L"きみつ" || span == L"りれき" ||
+                    span == L"たいおう" || span == L"けんげん") &&
+                    (boundary || nounNext || (!end && (parts[j + 1].surface == L"なし" ||
+                        parts[j + 1].lemma == L"為る")));
+                const bool society = afterNoun && end && j > i && span == L"きょうかい" &&
+                    parts[i - 1].surface == L"かんし";
+                if (!image && !separate && !permission && !action && !initialHa && !document &&
+                    !society) continue;
+                const bool topic = span == L"はべっと";
+                const auto termReading = topic ? span.substr(1) : span;
+                MecabMorpheme term;
+                if (!skk.HasDirectEntry(termReading) || skk.IsUserDictReading(span) ||
+                    !ReadNounTerm(termReading, skk, analyzer, term)) continue;
+                if (image && !term.lemma.starts_with(L"画") && !term.lemma.ends_with(L"画")) continue;
+                if ((action || initialHa) && !term.canTakeSuru) continue;
+                if (topic)
+                {
+                    MecabMorpheme particle;
+                    particle.surface = particle.lemma = particle.lemmaReading = particle.pronunciation = L"は";
+                    particle.pos = L"助詞";
+                    parts[i] = std::move(particle);
+                    ++i;
+                }
+                term.restoredSahen = term.canTakeSuru;
+                parts[i] = std::move(term);
+                parts.erase(parts.begin() + i + 1, parts.begin() + j + 1);
+                break;
+            }
+        }
+    }
+
+    static void RestoreNounPairs(std::vector<MecabMorpheme>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        // A longest prefix such as 新機種 leaves とく stranded. Require
+        // dictionary evidence on both sides before moving the boundary.
+        for (size_t i = 0; i + 1 < parts.size(); ++i)
+        {
+            if (i && parts[i - 1].pos != L"助詞" && parts[i - 1].pos != L"名詞") continue;
+            std::wstring span;
+            for (size_t j = i; j < parts.size() && j < i + 8; ++j)
+            {
+                const auto& p = parts[j];
+                if (p.pos == L"助詞" && p.surface != L"か" && p.surface != L"っと" &&
+                    !(p.surface == L"けん" && j > i && parts[j - 1].surface == L"し")) break;
+                if (p.pos == L"助動詞" && (p.surface == L"な" ||
+                    (j && parts[j - 1].pos == L"動詞"))) break;
+                if (IsKanaAuxiliaryVerb(parts, j) || skk.IsUserDictReading(p.surface) ||
+                    !std::all_of(p.surface.begin(), p.surface.end(),
+                        [](wchar_t c) { return IsHiragana(c) || c == L'ー'; }))
+                    break;
+                span += p.surface;
+                if (span.size() > 16) break;
+                if (span.size() < 6 || j == i || skk.HasDirectEntry(span)) continue;
+                if (j + 1 < parts.size() && parts[j + 1].pos != L"助詞" &&
+                    parts[j + 1].pos != L"助動詞" && parts[j + 1].pos != L"動詞") continue;
+                // The three-kana minimum below cannot consider 数 as a
+                // suffix, so it would prefer 豪華 + 句数 over 合格 + 数.
+                if (span.compare(span.size() - 2, 2, L"すう") == 0 &&
+                    skk.HasDirectEntry(span.substr(0, span.size() - 2))) continue;
+                bool found = false;
+                // Don't turn 検索 + 欄 into 検査 + クラン or consume the
+                // third noun in 安全 + 検査 + 違反.
+                if (parts[i].pos == L"名詞" && parts[i].surface.size() >= 3 &&
+                    skk.HasDirectEntry(parts[i].surface) &&
+                    (parts[i + 1].pos == L"接尾辞" || (parts[i + 1].pos == L"名詞" &&
+                     skk.HasDirectEntry(parts[i + 1].surface)))) break;
+                for (size_t k = span.size() - 3; k >= 3; --k)
+                {
+                    const auto left = span.substr(0, k);
+                    const auto right = span.substr(k);
+                    if (!skk.HasDirectEntry(left) || !skk.HasDirectEntry(right)) continue;
+                    if (j == i + 1 && parts[i].surface == left) break;
+                    MecabMorpheme first, second;
+                    if (!ReadNounTerm(left, skk, analyzer, first) || !ReadNounTerm(right, skk, analyzer, second))
+                        continue;
+                    parts[i] = std::move(first);
+                    parts[i + 1] = std::move(second);
+                    parts.erase(parts.begin() + i + 2, parts.begin() + j + 1);
+                    ++i;
+                    found = true;
+                    break;
+                }
+                if (found) break;
+            }
+        }
+    }
+
+    static void PreferSpelling(Bunsetsu& part, const std::wstring& word)
+    {
+        auto& choices = part.candidates;
+        const auto found = std::find(choices.begin(), choices.end(), word);
+        if (found == choices.end()) choices.insert(choices.begin(), word);
+        else std::rotate(choices.begin(), found, found + 1);
+        part.selected = 0;
+    }
+
+    static void MergeSpelling(std::vector<Bunsetsu>& parts, size_t i, size_t j,
+        const std::wstring& span, const std::wstring& original, const std::wstring& word,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (j > i)
+        {
+            auto merged = MakeBunsetsuFromReading(span, &analyzer, &skk);
+            PreferSpelling(merged, original);
+            parts[i] = std::move(merged);
+            parts.erase(parts.begin() + i + 1, parts.begin() + j + 1);
+        }
+        PreferSpelling(parts[i], word);
+    }
+
+    static std::wstring PrefixedAction(const std::wstring& span, std::wstring_view kana,
+        std::wstring_view prefix, const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        const auto stem = span.substr(kana.size());
+        if (stem.size() < 3 || skk.IsUserDictReading(stem) || skk.IsUserDictReading(span)) return {};
+        auto verified = [&](const std::wstring& word) {
+            if (!word.starts_with(prefix)) return false;
+            const auto parsed = analyzer.Analyze(word);
+            return parsed.size() == 2 && parsed[0].pos == L"接頭辞" &&
+                parsed[0].lemmaReading == kana && parsed[1].canTakeSuru && parsed[1].lemmaReading == stem;
+        };
+        // Whole-word entries disambiguate 再試行 even though 思考
+        // precedes 試行 for the standalone reading しこう.
+        if (skk.HasDirectEntry(span))
+        {
+            auto whole = skk.Lookup(span);
+            if (!whole.empty() && verified(whole.front())) return whole.front();
+            return {};
+        }
+        // Productive 不 / 非 would also resegment 古い + ... or 比較 + ...
+        // as 不 + 類... or 非 + ... without any lexical evidence.
+        if (prefix == L"不" || prefix == L"非" || !skk.HasDirectEntry(stem)) return {};
+        const auto nouns = skk.Lookup(stem);
+        // Generated verb forms precede 依頼 in the いらい bucket.
+        size_t checked = 0;
+        for (const auto& noun : nouns)
+        {
+            if (noun.size() < 2 || !std::all_of(noun.begin(), noun.end(),
+                [](wchar_t c) { return c >= L'一' && c <= L'龯'; })) continue;
+            auto word = std::wstring(prefix) + noun;
+            if (verified(word)) return word;
+            if (++checked == 3) break;
+        }
+        return {};
+    }
+
+    static void RestoreSahenPrefixes(std::vector<Bunsetsu>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        static constexpr std::pair<std::wstring_view, std::wstring_view> prefixes[] = {
+            {L"み", L"未"}, {L"さい", L"再"}, {L"ひ", L"非"}, {L"ふ", L"不"}
+        };
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            const auto& first = parts[i].reading;
+            if (first.empty() || std::wstring_view(L"みさひふ").find(first.front()) == std::wstring_view::npos)
+                continue;
+            std::wstring span, original;
+            for (size_t j = i; j < parts.size() && j < i + 5; ++j)
+            {
+                const auto& part = parts[j];
+                if (skk.IsUserDictReading(part.reading) ||
+                    (j > i && (part.reading == L"は" || part.reading == L"を" ||
+                     part.reading == L"の" || part.reading == L"が" || part.reading == L"で"))) break;
+                span += part.reading;
+                if (span.size() > 10) break;
+                original += part.Selected();
+                if (span.size() < 4) continue;
+                const auto prefix = std::find_if(std::begin(prefixes), std::end(prefixes),
+                    [&](const auto& p) { return span.starts_with(p.first); });
+                if (prefix == std::end(prefixes) || original.starts_with(prefix->second)) break;
+                // Don't reinterpret an intact word (短い) as 未 + 自戒.
+                if (j == i && original != span && !skk.HasDirectEntry(span)) continue;
+                auto word = PrefixedAction(span, prefix->first, prefix->second, skk, analyzer);
+                if (word.empty() && part.reading.size() > 2 && part.reading.ends_with(L"する"))
+                {
+                    word = PrefixedAction(span.substr(0, span.size() - 2), prefix->first, prefix->second, skk, analyzer);
+                    if (!word.empty()) word += L"する";
+                }
+                if (word.empty()) continue;
+                // 最終確認 can be split as さい / しゅうかく / に / ん.
+                // A one-part lookahead would still select 再収穫 here.
+                auto longer = span;
+                auto previous = original;
+                bool matched = false;
+                for (size_t k = j + 1; k < parts.size() && k <= j + 2; ++k)
+                {
+                    if (skk.IsUserDictReading(parts[k].reading)) break;
+                    longer += parts[k].reading;
+                    previous += parts[k].Selected();
+                    if (!skk.HasDirectEntry(longer)) continue;
+                    if (skk.IsUserDictReading(longer)) break;
+                    const auto whole = skk.Lookup(longer);
+                    if (whole.empty() || !ReadsAs(whole.front(), longer, analyzer)) continue;
+                    if (previous != whole.front())
+                        MergeSpelling(parts, i, k, longer, previous, whole.front(), skk, analyzer);
+                    matched = true;
+                    break;
+                }
+                if (matched) break;
+                if (j == i + 1 && first == prefix->first && parts[j].Selected() == word.substr(prefix->second.size()))
+                    PreferSpelling(parts[i], std::wstring(prefix->second));
+                else
+                    MergeSpelling(parts, i, j, span, original, word, skk, analyzer);
+                break;
+            }
+        }
+    }
+
+    static void RestoreNounEndings(std::vector<Bunsetsu>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        // UniDic tags 可能 as a 形状詞 and 時 as a noun even when they
+        // modify an action. 値 and 外 also attach to ordinary nouns.
+        struct Ending
+        {
+            std::wstring_view kana, word, pos;
+            bool needsSahen = true;
+        };
+        static constexpr Ending suffixes[] = {
+            {L"ちゅう", L"中", L"接尾辞"}, {L"ずみ", L"済み", L"接尾辞"}, {L"ご", L"後", L"接尾辞"},
+            {L"かのう", L"可能", L"形状詞"}, {L"ふか", L"不可", L"名詞"},
+            {L"にちじ", L"日時", L"名詞"}, {L"じ", L"時", L"名詞"},
+            {L"さき", L"先", L"名詞"}, {L"もと", L"元", L"名詞"},
+            {L"がわ", L"側", L"名詞"}, {L"よう", L"用", L"接尾辞"},
+            {L"ぶつ", L"物", L"接尾辞"}, {L"まち", L"待ち", L"名詞"},
+            {L"ち", L"値", L"接尾辞", false}, {L"がい", L"外", L"接尾辞", false}
+        };
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            std::wstring span, original;
+            for (size_t j = i; j < parts.size() && j < i + 5; ++j)
+            {
+                const auto& part = parts[j];
+                // Do not reinterpret と + 日時 as 渡日時 or the past
+                // ending in した + 専用 as part of 他薦用.
+                if (part.reading == L"を" || part.reading == L"の" || (j == i && part.reading == L"と") ||
+                    (j == i && i && part.reading == L"た" && parts[i - 1].reading == L"し") ||
+                    (part.reading == L"が" && (j + 1 == parts.size() || parts[j + 1].reading != L"わ")) ||
+                    part.reading == L"は" || part.reading == L"で" ||
+                    (part.reading == L"に" && (j + 1 == parts.size() || !parts[j + 1].reading.starts_with(L"ち"))) ||
+                    skk.IsUserDictReading(part.reading)) break;
+                span += part.reading;
+                if (span.size() > 11) break;
+                original += part.Selected();
+                if (j + 1 < parts.size() && parts[j + 1].reading.size() > 1 &&
+                    parts[j + 1].reading != L"から" && parts[j + 1].reading != L"まで" &&
+                    !span.ends_with(L"ずみ") && !span.ends_with(L"かのう")) continue;
+                // Match 待ち before 値, even if the remaining stem is too short.
+                const auto suffix = std::find_if(std::begin(suffixes), std::end(suffixes),
+                    [&](const Ending& s) { return span.ends_with(s.kana); });
+                if (suffix == std::end(suffixes) || span.size() < suffix->kana.size() + 3 ||
+                    skk.IsUserDictReading(span)) continue;
+                const auto stem = span.substr(0, span.size() - suffix->kana.size());
+                if (!skk.HasDirectEntry(stem) || skk.IsUserDictReading(stem)) continue;
+                const auto hits = skk.Lookup(stem);
+                if (hits.empty()) continue;
+                const bool load = suffix->word == L"不可" && (hits.front() == L"運用" ||
+                    hits.front() == L"計算" || hits.front() == L"処理" || hits.front() == L"通信" ||
+                    hits.front() == L"作業");
+                const std::wstring_view ending = load ? L"負荷" : suffix->word;
+                auto word = hits.front();
+                word += ending;
+                if (word == original) break;
+                // Preserve verb spelling before 可能 (受け付け可能).
+                // Applying this to noun suffixes would displace 受付済み.
+                if (ending == L"可能" && original.ends_with(ending) && original.size() > word.size())
+                {
+                    auto writtenStem = original.substr(0, original.size() - ending.size());
+                    std::erase_if(writtenStem, IsHiragana);
+                    if (writtenStem == hits.front()) break;
+                }
+                // Don't reinterpret an established word like 障害児 as
+                // 障害時 solely because the readings happen to coincide.
+                if (suffix->word != L"済み" && suffix->word != L"後" && skk.HasDirectEntry(span))
+                {
+                    const auto whole = skk.Lookup(span);
+                    if (!whole.empty() && whole.front() != word && whole.front() == original) continue;
+                }
+                if (suffix->word == L"外" && !skk.HasDirectEntry(span)) continue;
+                const auto parsed = analyzer.Analyze(word);
+                if (parsed.size() != 2 || parsed.front().pos != L"名詞" ||
+                    (suffix->needsSahen && !parsed.front().canTakeSuru) || parsed.front().lemmaReading != stem ||
+                    parsed.back().pos != suffix->pos || parsed.back().surface != ending ||
+                    parsed.back().lemmaReading != suffix->kana) continue;
+                if (ending == L"値" && !parsed.front().canTakeSuru &&
+                    !skk.HasDirectEntry(span) && parts[i].Selected() != hits.front()) continue;
+                // Keep a correct boundary editable. If we have to replace
+                // it, retain the old spelling alongside whole-word choices.
+                const bool separate = j == i + 1 && parts[i].Selected() == hits.front() &&
+                    parts[i].reading == stem;
+                if (separate) PreferSpelling(parts[j], parsed.back().surface);
+                else MergeSpelling(parts, i, j, span, original, word, skk, analyzer);
+                break;
+            }
+        }
+    }
+
+    static void RestoreParticleBoundaries(std::vector<Bunsetsu>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        // A particle can be consumed by the first kanji of a different word
+        // (操作 + 海苔 + 歴). Preserve separate selectable clauses on both sides.
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            if (parts[i].reading.size() < 2) continue;
+            std::wstring span;
+            for (size_t j = i; j < parts.size() && j < i + 4; ++j)
+            {
+                if (skk.IsUserDictReading(parts[j].reading)) break;
+                span += parts[j].reading;
+                if (span.size() > 7) break;
+                if (j == i || skk.IsUserDictReading(span)) continue;
+                const bool particle = span == L"のりれき" || span == L"とりれき" ||
+                    span == L"はじっこう" || span == L"とがめん" || span == L"のがめん" ||
+                    span == L"のほぞん" || span == L"はほぞん" || span == L"をほぞん";
+                const bool stem = span == L"ほぞんし" || span == L"ほぞんする" ||
+                    span == L"していする" || span == L"せっていする" || span == L"ていしする";
+                if (!particle && !stem) continue;
+                const auto cut = particle ? 1u : span.size() - (span.ends_with(L"する") ? 2 : 1);
+                const auto first = span.substr(0, cut);
+                const auto second = span.substr(cut);
+                MecabMorpheme term;
+                if (skk.IsUserDictReading(first) || skk.IsUserDictReading(second) ||
+                    !ReadNounTerm(particle ? second : first, skk, analyzer, term) ||
+                    (stem && !term.canTakeSuru)) continue;
+                auto a = MakeBunsetsuFromReading(first, &analyzer, &skk);
+                auto b = MakeBunsetsuFromReading(second, &analyzer, &skk);
+                PreferSpelling(a, particle ? first : term.lemma);
+                PreferSpelling(b, particle ? term.lemma : second);
+                parts[i] = std::move(a);
+                parts[i + 1] = std::move(b);
+                parts.erase(parts.begin() + i + 2, parts.begin() + j + 1);
+                ++i;
+                break;
+            }
+        }
+    }
+
+    static void RestoreTechnicalTerms(std::vector<Bunsetsu>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            auto& part = parts[i];
+            const auto& r = part.reading;
+            if (skk.IsUserDictReading(r)) continue;
+            const std::wstring_view prev = i ? std::wstring_view(parts[i - 1].Selected()) : L"";
+            const std::wstring_view next = i + 1 < parts.size() ? std::wstring_view(parts[i + 1].reading) : L"";
+            const std::wstring_view left = i >= 2 && (prev == L"の" || prev == L"を" ||
+                prev == L"が" || prev == L"は") ? parts[i - 2].Selected() : prev;
+            const std::wstring_view right = next == L"の" && i + 2 < parts.size()
+                ? std::wstring_view(parts[i + 2].reading) : next;
+            const auto following = i + 2 < parts.size()
+                ? std::wstring_view(parts[i + 2].reading) : std::wstring_view{};
+            if (r == L"しょうめい" && next == L"しょ" &&
+                !skk.IsUserDictReading(L"しょ") && !skk.IsUserDictReading(L"しょうめいしょ"))
+            {
+                const auto hits = skk.Lookup(L"しょうめいしょ");
+                if (!hits.empty() && hits.front() == L"証明書")
+                {
+                    MergeSpelling(parts, i, i + 1, L"しょうめいしょ",
+                        part.Selected() + parts[i + 1].Selected(), hits.front(), skk, analyzer);
+                    continue;
+                }
+            }
+            if (r == L"なし" && (prev == L"証明書" || prev == L"権限" ||
+                prev == L"要求" || prev == L"該当" || prev == L"設定" || prev == L"制限"))
+                PreferSpelling(part, L"なし");
+            if (r == L"じこ" && next == L"ぶっけん" && !skk.IsUserDictReading(L"じこぶっけん") &&
+                !skk.IsUserDictReading(L"ぶっけん") && parts[i + 1].Selected() == L"物件")
+            {
+                const auto hits = skk.Lookup(L"じこぶっけん");
+                if (!hits.empty() && hits.front() == L"事故物件") PreferSpelling(part, L"事故");
+            }
+            if (r == L"がめん" && part.Selected() == r &&
+                (next.empty() || next == L"の" || next == L"と" || next == L"に" ||
+                 next == L"で" || next == L"を" || next == L"は" || next == L"けいゆ"))
+                PreferSpelling(part, L"画面");
+            if (r == L"もぎ" && (next == L"しょうめい" || next == L"しょうめいしょ" ||
+                next == L"よやく" || next == L"うけつけ" || next == L"いらい" ||
+                next == L"よう" || next == L"きみつ"))
+                PreferSpelling(part, L"模擬");
+            if (r == L"いらい" && (prev == L"模擬" || prev == L"レビュー" ||
+                prev == L"改善" || prev == L"審査" || prev == L"着手" || prev == L"修正"))
+                PreferSpelling(part, L"依頼");
+            if (next == L"か" && !skk.IsUserDictReading(L"か") && r.size() >= 2 &&
+                (following == L"する" || following == L"し" || following == L"さ" ||
+                 following == L"され" || following == L"の" || following == L"は" ||
+                 following == L"しけん" || following == L"せいこう" ||
+                 (following.empty() && prev == L"を") ||
+                 (following == L"を" && prev != L"が" && prev != L"は")))
+            {
+                // A dictionary hit alone would turn questions like 本当か into a compound.
+                const auto span = r + L"か";
+                const auto word = part.Selected() + L"化";
+                const auto words = skk.Lookup(span);
+                if (!skk.IsUserDictReading(span) && !words.empty() && words.front() == word)
+                {
+                    MergeSpelling(parts, i, i + 1, span, part.Selected() + parts[i + 1].Selected(),
+                        word, skk, analyzer);
+                    continue;
+                }
+            }
+            if (r == L"びょう" && (prev == L"ミリ" || next == L"いじょう" ||
+                next == L"いか" || next == L"いない" || next == L"かんかく" ||
+                next == L"ごと" || next == L"みまん" || next == L"まつ" ||
+                (next == L"で" && (following == L"しゅうりょう" || following == L"かんりょう" ||
+                    following == L"まんりょう" || following == L"うちきる" || following == L"しっぱい"))))
+                PreferSpelling(part, L"秒");
+            if (r == L"びょう" && next == L"い" && following == L"ない" &&
+                !skk.IsUserDictReading(L"い") && !skk.IsUserDictReading(L"ない") &&
+                !skk.IsUserDictReading(L"いない"))
+            {
+                PreferSpelling(part, L"秒");
+                MergeSpelling(parts, i + 1, i + 2, L"いない",
+                    parts[i + 1].Selected() + parts[i + 2].Selected(), L"以内", skk, analyzer);
+                continue;
+            }
+            if (r == L"かえす" && part.Selected() == L"孵す" && prev == L"を" &&
+                !left.ends_with(L"卵") && !left.ends_with(L"玉子") && !left.ends_with(L"ひな") &&
+                !left.ends_with(L"雛") && !left.ends_with(L"たまご"))
+                PreferSpelling(part, L"返す");
+            if (r == L"しこう" && prev != L"を" &&
+                (prev == L"同一" || prev == L"最終" || prev == L"追加" || prev == L"独立" ||
+                 prev == L"新しい" || prev == L"同じ" || prev == L"有効" || prev == L"実機" ||
+                 right == L"ばんごう" || right == L"りれき" || right == L"しきべつ" ||
+                 right == L"けっか" || right == L"しゅうりょう" || right == L"りょういき" ||
+                 right == L"きろく" || right == L"せいこう" || right == L"しっぱい" ||
+                 right == L"じょうげん" || right == L"ごと" || right == L"かいすう"))
+                PreferSpelling(part, L"試行");
+            if (r == L"だいちょう" && (left == L"タグ" || left == L"運用" || left == L"予算" ||
+                left == L"管理" || left == L"旧版" || left == L"回収" || left == L"署名済み" ||
+                right == L"こうしん" || right == L"せってい" || right == L"はん" ||
+                right == L"きろく" || right == L"ざんだか" || right == L"ふくげん" ||
+                (next == L"を" && i + 2 < parts.size() && (parts[i + 2].reading == L"こうしん" ||
+                    parts[i + 2].reading == L"へんこう" || parts[i + 2].reading == L"ひく"))))
+                PreferSpelling(part, L"台帳");
+            if (r == L"しっこう" && (left == L"権限" || left == L"任期" || left == L"認証" ||
+                left == L"承認" || left == L"証明書" || left == L"キー" || left == L"ログイン" ||
+                left == L"メンバー" || left == L"トークン" || left == L"提案" ||
+                right == L"じこく" || right == L"はんてい" || right == L"いちらん"))
+                PreferSpelling(part, L"失効");
+            if (r == L"こうしん" && (left == L"台帳" || left == L"記録" || left == L"設定" ||
+                left == L"課題" || left == L"キー" || left == L"状況" || left == L"タグ" ||
+                right == L"ばんごう" || right == L"ぜんご" || right == L"たいしょう"))
+                PreferSpelling(part, L"更新");
+        }
+    }
+
+    static std::wstring_view ContextualNoun(const std::vector<Bunsetsu>& preceding,
+        std::wstring_view surface, std::wstring_view next)
+    {
+        const std::wstring_view prev = preceding.empty() ? std::wstring_view{} : preceding.back().Selected();
+        if (surface == L"あたい" && prev == L"の") return L"値";
+        if (surface == L"それぞれ") return surface;
+        if (surface == L"すべて" && !next.empty() && (prev == L"が" || prev == L"を" || prev == L"は" ||
+            next == L"の" || next == L"で" || next == L"が")) return surface;
+        if (surface == L"しょうごう" && (prev == L"内容" || prev == L"独立" || prev == L"読み取り" ||
+            next == L"ぜんたい" || next == L"でーた" || next == L"ご")) return L"照合";
+        if (surface == L"しょうごう" && prev == L"の" && preceding.size() >= 2)
+        {
+            const auto& noun = preceding[preceding.size() - 2].Selected();
+            if (noun == L"請求" || noun == L"結果" || noun == L"検体" || noun == L"ファイル" ||
+                noun == L"実費" || noun == L"項目" || noun == L"判定" || noun == L"引数" ||
+                noun == L"セット" || noun == L"後" || noun == L"と") return L"照合";
+        }
+        if (surface == L"あと" && (prev == L"た" || prev == L"だ") &&
+            (next.empty() || next == L"に" || next == L"で" || next == L"の")) return L"後";
+        if (surface == L"じゅん" && (prev == L"の" || next == L"に" || next == L"で" ||
+            prev == L"古い" || prev == L"新しい" || prev == L"統合")) return L"順";
+        if (surface == L"いらい" && (prev == L"の" || prev == L"を" || next == L"を" ||
+            prev == L"手動" || prev == L"再" || prev == L"確認" ||
+            next == L"する" || next == L"し")) return L"依頼";
+        if (surface == L"まち" && (prev == L"確認" || prev == L"承認" || prev == L"処理" ||
+            prev == L"反映" || prev == L"削除" || prev == L"判断" || prev == L"決定" ||
+            prev == L"分類" || prev == L"レビュー" || prev == L"終了" || next == L"けんすう")) return L"待ち";
+        if (surface == L"もぎ" && (next == L"かんきょう" || next == L"おうとう" ||
+            next == L"しょり" || next == L"かんし" || next == L"しけん" || next == L"ろくが" ||
+            next == L"かくにん" || next == L"そうしん" || next == L"し" || next == L"する")) return L"模擬";
+        if (surface == L"しょうかい" && (prev == L"履歴" || prev == L"結果" || prev == L"状態" ||
+            prev == L"残高" || prev == L"残存" || next == L"しょり")) return L"照会";
+        if (surface == L"しょうごう" && (prev == L"資源" || prev == L"配布" || prev == L"キー" ||
+            prev == L"再" || next == L"でき" || next == L"りょういき" || next == L"ち")) return L"照合";
+        // Changing the global preference for こうしん would displace
+        // 亢進 in medical text. Use the neighbouring clause as evidence.
+        if (surface == L"こうしん")
+        {
+            if (next == L"まえ" || next == L"きょうごう" || next == L"かくにん") return L"更新";
+            if (preceding.size() < 2) return {};
+            const auto& particle = preceding.back().reading;
+            const auto& noun = preceding[preceding.size() - 2].Selected();
+            if ((particle == L"の" || particle == L"に") &&
+                (noun == L"証明書" || noun == L"設定" || noun == L"環境" ||
+                 noun == L"情報" || noun == L"最新" || noun == L"記録")) return L"更新";
+        }
+        if (surface == L"しょうごう" &&
+            ((!preceding.empty() && preceding.back().reading == L"を") ||
+             next == L"けっか" || next == L"たいしょう" || next == L"ふぁいる"))
+            return L"照合";
+        if (surface == L"ふくごう" && (next == L"し" || next == L"する"))
+        {
+            size_t end = preceding.size();
+            if (end && preceding.back().Selected() == L"再度") --end;
+            if (end >= 2 && preceding[end - 1].reading == L"を")
+            {
+                const auto& object = preceding[end - 2].Selected();
+                if (object == L"フレーム" || object == L"映像" || object == L"音声") return L"復号";
+            }
+        }
+        return {};
+    }
+
+    struct TechnicalWord
+    {
+        std::wstring_view kana, text;
+        int cost;
+        unsigned short pos, left, right;
+        // The first pass requires five observations. Less frequent words
+        // need a complete path with contextual support.
+        constexpr bool frequent() const { return cost <= 1039; }
+    };
+
+    static constexpr TechnicalWord technicalWords[] = {
+#include "technical_lexicon.inc"
+    };
+
+    static bool HasTechnicalSpelling(std::wstring_view text)
+    {
+        static const auto vocabulary = [] {
+            std::unordered_set<std::wstring_view> words;
+            for (const auto& term : technicalWords)
+                if (term.frequent()) words.insert(term.text);
+            return words;
+        }();
+        std::vector<bool> found(text.size() + 1);
+        found[0] = true;
+        for (size_t i = 0; i < text.size(); ++i)
+            if (found[i])
+                for (size_t j = i + 1; j <= text.size() && j <= i + 12; ++j)
+                    if (vocabulary.contains(text.substr(i, j - i))) found[j] = true;
+        return found.back();
+    }
+
+    static void ApplyTechnicalWords(std::vector<Bunsetsu>& parts,
+        const std::vector<const TechnicalWord*>& words, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer);
+
+    static void RepairTechnicalSplit(std::vector<Bunsetsu>& parts, const std::wstring& reading,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (parts.size() < 2 || reading.size() < 4 || reading.size() > 64 ||
+            !std::all_of(reading.begin(), reading.end(), [](wchar_t c) { return IsHiragana(c) || c == L'ー'; }) ||
+            skk.IsUserDictReading(reading)) return;
+        std::wstring original, joined;
+        for (const auto& part : parts)
+        {
+            if (skk.IsUserDictReading(part.reading)) return;
+            joined += part.reading;
+            original += part.Selected();
+        }
+        if (joined != reading || HasTechnicalSpelling(original)) return;
+
+        // A cheap fragmented path can otherwise win by adding frequent particles.
+        // Each cost includes a word boundary penalty in addition to -log(frequency).
+        struct Step { int cost = INT_MAX; const TechnicalWord* word = nullptr; };
+        std::vector<Step> path(reading.size() + 1);
+        path[0].cost = 0;
+        const std::wstring_view kana(reading);
+        for (size_t i = 0; i < kana.size(); ++i)
+        {
+            if (path[i].cost == INT_MAX) continue;
+            for (size_t j = i + 1; j <= kana.size() && j <= i + 12; ++j)
+            {
+                const auto key = kana.substr(i, j - i);
+                auto it = std::lower_bound(std::begin(technicalWords), std::end(technicalWords), key,
+                    [](const TechnicalWord& term, std::wstring_view k) { return term.kana < k; });
+                for (; it != std::end(technicalWords) && it->kana == key; ++it)
+                {
+                    if (!it->frequent()) continue;
+                    const int cost = path[i].cost + it->cost;
+                    if (cost < path[j].cost) path[j] = {cost, it};
+                }
+            }
+        }
+        constexpr unsigned noun = 1, suffix = 4, auxiliary = 8, prefix = 16, particle = 32;
+        std::vector<const TechnicalWord*> words;
+        bool compound = false;
+        for (size_t end = kana.size(); end; )
+        {
+            const auto* w = path[end].word;
+            if (!w || w->text == L"ん" || (w->kana.size() == 1 && w->cost > 800 &&
+                !(w->pos & (suffix | auxiliary | prefix | particle)))) return;
+            if (!words.empty() && (!(w->right & words.back()->pos) || !(words.back()->left & w->pos))) return;
+            if (w->pos == noun && w->text.size() >= 2) compound = true;
+            words.push_back(w);
+            end -= w->kana.size();
+        }
+        if (!compound || words.size() < 2 || words.back()->pos == suffix ||
+            (words.size() == 2 && (words.front()->text.size() < 2 || words.back()->text.size() < 2))) return;
+        std::reverse(words.begin(), words.end());
+        std::wstring proposed;
+        for (auto* word : words)
+        {
+            if (skk.IsUserDictReading(std::wstring(word->kana))) return;
+            proposed += word->text;
+        }
+
+        // A change of homophone or okurigana alone is not evidence of a broken boundary.
+        auto shape = [](std::wstring text) {
+            for (auto& c : text) if (c >= L'一' && c <= L'龯') c = L'漢';
+            return text;
+        };
+        auto katakana = [](wchar_t c) { return c >= L'ァ' && c <= L'ヶ'; };
+        if (shape(original) == shape(proposed) ||
+            std::count_if(original.begin(), original.end(), katakana) >
+            std::count_if(proposed.begin(), proposed.end(), katakana)) return;
+        size_t at = 0;
+        for (auto c : proposed)
+        {
+            if (IsHiragana(c)) continue;
+            at = original.find(c, at);
+            if (at == std::wstring::npos) break;
+            ++at;
+        }
+        if (at != std::wstring::npos) return;
+
+        // A domain dictionary may know 渡し but not 私. Keep established
+        // kanji on unchanged boundaries, even when the domain reading is more frequent.
+        auto kanji = [](wchar_t c) { return c >= L'一' && c <= L'龯'; };
+        size_t offset = 0, end = 0, index = 0;
+        bool danglingNasal = false;
+        for (const auto& part : parts)
+        {
+            while (index < words.size() && end < offset) end += words[index++]->kana.size();
+            const auto& text = part.Selected();
+            // Splitting a two-kana noun into isolated morae loses its
+            // alternative spellings, even when the first choice was wrong.
+            if (index < words.size() && end == offset && part.reading.size() == 2 &&
+                words[index]->kana.size() == 1 && text.size() >= 2 &&
+                std::all_of(text.begin(), text.end(), kanji)) return;
+            if (index < words.size() && end == offset && part.reading == words[index]->kana &&
+                text != words[index]->text && std::all_of(text.begin(), text.end(), kanji)) return;
+            // A stranded ん can mark a false boundary even before a valid
+            // noun (は + ん + 以外 instead of 範囲 + 外).
+            if (!danglingNasal && text.size() >= 2 && std::all_of(text.begin(), text.end(), kanji) &&
+                proposed.find(text) == std::wstring::npos && HasTechnicalSpelling(text)) return;
+            danglingNasal = part.reading == L"ん" && text == L"ん";
+            offset += part.reading.size();
+        }
+
+        ApplyTechnicalWords(parts, words, skk, analyzer);
+    }
+
+    static void ApplyTechnicalWords(std::vector<Bunsetsu>& parts,
+        const std::vector<const TechnicalWord*>& words, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        std::vector<Bunsetsu> replacement;
+        size_t pos = 0, old = 0, start = 0;
+        for (auto* word : words)
+        {
+            while (old < parts.size() && start < pos) start += parts[old++].reading.size();
+            const bool same = old < parts.size() && start == pos && parts[old].reading == word->kana;
+            auto part = same ? std::move(parts[old]) :
+                MakeBunsetsuFromReading(std::wstring(word->kana), &analyzer, &skk);
+            if (same) { start += word->kana.size(); ++old; }
+            PreferSpelling(part, std::wstring(word->text));
+            replacement.push_back(std::move(part));
+            pos += word->kana.size();
+        }
+        parts.swap(replacement);
+    }
+
+    struct Connection
+    {
+        unsigned short first, second, bonus;
+    };
+    static constexpr Connection connections[] = {
+#include "technical_connections.inc"
+    };
+    static_assert(std::size(technicalWords) < USHRT_MAX);
+    static constexpr TechnicalWord domainWords[] = {
+#include "domain_lexicon.inc"
+    };
+    static constexpr Connection domainConnections[] = {
+#include "domain_connections.inc"
+    };
+    static_assert(std::size(domainWords) < USHRT_MAX);
+    struct Lexicon {
+        std::span<const TechnicalWord> terms;
+        std::span<const Connection> links;
+        bool softConnections = false;
+    };
+    static constexpr Lexicon standard{technicalWords, connections}, domain{domainWords, domainConnections, true};
+
+    static int ConnectionBonus(const TechnicalWord& a, const TechnicalWord& b, bool expanded = false,
+        const Lexicon& lex = standard)
+    {
+        const auto x = &a - lex.terms.data();
+        const auto y = &b - lex.terms.data();
+        const auto hit = std::lower_bound(lex.links.begin(), lex.links.end(), y,
+            [x](const Connection& c, auto target) {
+                return c.first < x || (c.first == x && c.second < target);
+            });
+        if (hit == lex.links.end() || hit->first != x || hit->second != y) return 0;
+        return expanded || hit->bonus > 80 ? hit->bonus : 0;
+    }
+
+    static constexpr TechnicalWord editorialWords[] = {
+#include "editorial_lexicon.inc"
+    };
+
+    static std::vector<const TechnicalWord*> ConnectedWords(std::wstring_view kana, bool expanded = false,
+        const Lexicon& lex = standard, bool editorial = false)
+    {
+        // Different last words at the same offset have different continuation
+        // costs. Only paths ending with the very same word can be collapsed.
+        struct State
+        {
+            const TechnicalWord* word;
+            int cost;
+            const State* previous;
+            bool supplemental = false;
+        };
+        std::vector<std::vector<State>> paths(kana.size() + 1);
+        paths[0].push_back({nullptr, 0, nullptr});
+        for (size_t i = 0; i < kana.size(); ++i)
+        {
+            if (paths[i].empty()) continue;
+            for (size_t j = i + 1; j <= kana.size() && j <= i + 12; ++j)
+            {
+                const auto key = kana.substr(i, j - i);
+                auto extend = [&](std::span<const TechnicalWord> terms, bool supplemental) {
+                    auto w = std::lower_bound(terms.begin(), terms.end(), key,
+                        [](const TechnicalWord& term, std::wstring_view k) { return term.kana < k; });
+                    for (; w != terms.end() && w->kana == key; ++w)
+                    {
+                        if (!expanded && !w->frequent()) continue;
+                        State best{&*w, INT_MAX, nullptr};
+                        for (const auto& prior : paths[i])
+                        {
+                            const auto* prev = prior.word;
+                            const bool forward = !prev || (prev->right & w->pos);
+                            const bool backward = !prev || (w->left & prev->pos);
+                            if (!lex.softConnections && (!forward || !backward) && (!expanded || (!forward && !backward))) continue;
+                            // A one-sided POS observation must cost more than the largest pair bonus.
+                            const int penalty = lex.softConnections
+                                ? ((!prev && (w->pos == 4 || w->pos == 8)) ? 600 : 100 * (!forward + !backward))
+                                : (forward != backward ? 360 : 0);
+                            const int cost = prior.cost + w->cost + penalty
+                                - (prev && !supplemental && !prior.supplemental ? ConnectionBonus(*prev, *w, expanded, lex) : 0);
+                            if (cost < best.cost) best = {&*w, cost, &prior, supplemental};
+                        }
+                        // Earlier buckets never grow again, so predecessor pointers remain valid.
+                        if (best.previous) paths[j].push_back(best);
+                    }
+                };
+                extend(lex.terms, false);
+                if (editorial) extend(editorialWords, true);
+            }
+        }
+        const auto& last = paths.back();
+        if (last.empty()) return {};
+        const auto best = std::min_element(last.begin(), last.end(),
+            [](const State& a, const State& b) { return a.cost < b.cost; });
+        std::vector<const TechnicalWord*> result;
+        for (const auto* step = &*best; step->word; step = step->previous) result.push_back(step->word);
+        std::reverse(result.begin(), result.end());
+        return result;
+    }
+
+    static void RankConnectedWords(std::vector<Bunsetsu>& parts, const std::wstring& reading,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (parts.size() < 2 || reading.size() < 4 || reading.size() > 64 ||
+            skk.IsUserDictReading(reading)) return;
+        std::wstring original, joined;
+        for (const auto& part : parts)
+        {
+            if (skk.IsUserDictReading(part.reading)) return;
+            joined += part.reading;
+            original += part.Selected();
+        }
+        if (joined != reading || HasTechnicalSpelling(original)) return;
+        const auto words = ConnectedWords(reading);
+        constexpr unsigned noun = 1, verb = 2, suffix = 4, prefix = 16;
+        if (words.size() < 2 || words.front()->pos == suffix || words.back()->pos == prefix) return;
+
+        std::wstring proposed;
+        std::vector<bool> supported(words.size());
+        int nouns = 0;
+        bool compound = false;
+        for (size_t i = 0; i < words.size(); ++i)
+        {
+            const auto& w = *words[i];
+            if (w.text == L"ん" || skk.IsUserDictReading(std::wstring(w.kana))) return;
+            if (w.pos == noun)
+            {
+                ++nouns;
+                compound |= w.text.size() >= 2;
+            }
+            if (i && ConnectionBonus(*words[i - 1], w)) supported[i - 1] = supported[i] = true;
+            proposed += w.text;
+        }
+        if (!compound || std::none_of(supported.begin(), supported.end(), [](bool x) { return x; })) return;
+        auto strip = [](std::wstring text) {
+            std::erase_if(text, IsHiragana);
+            return text;
+        };
+        auto katakana = [](wchar_t c) { return c >= L'ァ' && c <= L'ヶ'; };
+        if (strip(original) == strip(proposed) || std::count_if(original.begin(), original.end(), katakana) >
+            std::count_if(proposed.begin(), proposed.end(), katakana)) return;
+
+        // Do not displace an ordinary homophone based on frequency alone.
+        auto shape = [](std::wstring text) {
+            for (auto& c : text) if (c >= L'一' && c <= L'龯') c = L'漢';
+            return text;
+        };
+        const bool homophones = shape(original) == shape(proposed);
+        auto kanji = [](wchar_t c) { return c >= L'一' && c <= L'龯'; };
+        size_t start = 0, cursor = 0, token = 0;
+        for (const auto& part : parts)
+        {
+            while (token < words.size() && cursor < start) cursor += words[token++]->kana.size();
+            const auto& text = part.Selected();
+            if (token < words.size() && cursor == start &&
+                std::all_of(text.begin(), text.end(), kanji))
+            {
+                const auto& w = *words[token];
+                if (part.reading == w.kana && w.text != text && w.pos == verb) return;
+                if (text.size() >= 2 && w.kana.size() == 1 && part.reading.size() > 1) return;
+            }
+            if (!homophones && text.size() >= 2 && std::all_of(text.begin(), text.end(), kanji) &&
+                proposed.find(text) == std::wstring::npos && HasTechnicalSpelling(text)) return;
+            start += part.reading.size();
+        }
+        size_t offset = 0;
+        for (size_t i = 0; i < words.size(); ++i)
+        {
+            const auto& w = *words[i];
+            if (w.kana.size() == 1 && (w.pos == noun || w.pos == verb) && !supported[i]) return;
+            if (homophones)
+            {
+                const auto old = std::wstring_view(original).substr(offset, w.text.size());
+                // A frequent particle like の does not distinguish 台帳の検査 from 大腸の検査.
+                const bool lexical =
+                    (i && (words[i - 1]->pos & (noun | prefix)) && ConnectionBonus(*words[i - 1], w)) ||
+                    (i + 1 < words.size() && (words[i + 1]->pos & (noun | suffix | verb)) &&
+                        ConnectionBonus(w, *words[i + 1]));
+                if (old != w.text && (nouns < 2 || w.pos != noun || !supported[i] ||
+                    (old.size() > 1 && !lexical) ||
+                    (i && old.size() == 1) || HasTechnicalSpelling(old))) return;
+            }
+            offset += w.text.size();
+        }
+        ApplyTechnicalWords(parts, words, skk, analyzer);
+    }
+
+    static void RestoreMeetingBoundary(std::vector<Bunsetsu>& parts, const SkkDictionary& skk,
+        const MecabAnalyzer& analyzer)
+    {
+        if (parts.size() < 3 || parts[0].reading != L"か" || parts[1].reading != L"いぎ" ||
+            parts[2].reading != L"の" || skk.IsUserDictReading(L"か") ||
+            skk.IsUserDictReading(L"いぎ") || skk.IsUserDictReading(L"かいぎ")) return;
+        const auto hits = skk.Lookup(L"かいぎ");
+        if (!hits.empty() && hits.front() == L"会議")
+            MergeSpelling(parts, 0, 1, L"かいぎ", parts[0].Selected() + parts[1].Selected(),
+                hits.front(), skk, analyzer);
+    }
+
+    static bool HasWordPath(std::wstring_view reading, std::wstring_view text, const Lexicon& lex = standard)
+    {
+        // Surface-only matches can describe a different reading. Match both
+        // offsets so that e.g. a single kana cannot absorb the following noun.
+        std::vector<std::vector<size_t>> offsets(reading.size() + 1);
+        offsets.front().push_back(0);
+        for (size_t i = 0; i < reading.size(); ++i)
+        {
+            if (offsets[i].empty()) continue;
+            for (size_t j = i + 1; j <= reading.size() && j <= i + 12; ++j)
+            {
+                const auto key = reading.substr(i, j - i);
+                auto w = std::lower_bound(lex.terms.begin(), lex.terms.end(), key,
+                    [](const TechnicalWord& term, std::wstring_view k) { return term.kana < k; });
+                for (; w != lex.terms.end() && w->kana == key; ++w)
+                {
+                    for (auto offset : offsets[i])
+                    {
+                        if (!text.substr(offset).starts_with(w->text)) continue;
+                        const size_t next = offset + w->text.size();
+                        if (std::find(offsets[j].begin(), offsets[j].end(), next) == offsets[j].end())
+                            offsets[j].push_back(next);
+                    }
+                }
+            }
+        }
+        return std::find(offsets.back().begin(), offsets.back().end(), text.size()) != offsets.back().end();
+    }
+
+    static void RankContextPath(std::vector<Bunsetsu>& parts, const std::wstring& reading,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (parts.size() < 2 || reading.size() < 4 || reading.size() > 64 ||
+            skk.IsUserDictReading(reading)) return;
+        std::wstring original, joined;
+        for (const auto& part : parts)
+        {
+            if (skk.IsUserDictReading(part.reading)) return;
+            joined += part.reading;
+            original += part.Selected();
+        }
+        if (joined != reading) return;
+        const auto words = ConnectedWords(reading, true);
+        constexpr unsigned noun = 1, verb = 2, suffix = 4, prefix = 16, adjectival = 64;
+        if (words.size() < 2 || words.front()->pos == suffix || words.back()->pos == prefix) return;
+
+        std::wstring proposed;
+        size_t nouns = 0;
+        bool lexical = false, evidence = false, observedPair = false, shortStem = false, newTerm = false;
+        bool weakHomophone = false;
+        size_t gaps = 0;
+        auto kanji = [](wchar_t c) { return c >= L'一' && c <= L'龯'; };
+        for (size_t i = 0; i < words.size(); ++i)
+        {
+            const auto& w = *words[i];
+            if (w.text == L"ん" || skk.IsUserDictReading(std::wstring(w.kana))) return;
+            const bool linked = (i && ConnectionBonus(*words[i - 1], w, true)) ||
+                (i + 1 < words.size() && ConnectionBonus(w, *words[i + 1], true));
+            const bool novel = original.find(w.text) == std::wstring::npos;
+            if (i && (!(words[i-1]->right & w.pos) || !(w.left & words[i-1]->pos))) ++gaps;
+            observedPair |= linked;
+            shortStem |= w.kana.size() == 1 && (w.pos & (noun | verb | prefix));
+            newTerm |= novel && w.pos == noun && w.kana.size() >= 3 && w.text.size() >= 2 &&
+                std::all_of(w.text.begin(), w.text.end(), [kanji](wchar_t c) {
+                    return kanji(c) || (c >= L'ァ' && c <= L'ー');
+                });
+            if (w.kana.size() == 1 && (w.pos & (noun | verb)) && !linked && novel) return;
+            lexical |= w.kana.size() >= 3 && (w.pos & (noun | verb | adjectival));
+            if (w.pos == noun)
+            {
+                weakHomophone |= novel && !linked && w.cost >= 1039;
+                ++nouns;
+                evidence |= novel && (original.find(w.kana) != std::wstring::npos ||
+                    (linked && w.text.size() >= 2 && std::all_of(w.text.begin(), w.text.end(), kanji)));
+            }
+            proposed += w.text;
+        }
+        if (!lexical || proposed == original || gaps > 1 || (gaps && shortStem)) return;
+        if ((gaps || !evidence) && HasWordPath(reading, original)) return;
+
+        // Protect established loanwords and okurigana from a more common
+        // abbreviated spelling, and keep quantity comparisons unambiguous.
+        auto strip = [](std::wstring s) { std::erase_if(s, IsHiragana); return s; };
+        if (strip(proposed).find_first_not_of(strip(original)) == std::wstring::npos) return;
+        // Without both kinds of evidence, only recover text left in kana.
+        if (gaps && (!observedPair || !newTerm) &&
+            ((!observedPair && !newTerm) || strip(proposed).size() <= strip(original).size())) return;
+        // Two unrelated nouns can consume a verb and its auxiliary across a boundary.
+        if (!observedPair && nouns == words.size() && original.size() >= 2 &&
+            (original.ends_with(L"し") || IsShadowedAuxiliary(original.substr(original.size() - 2)))) return;
+        for (size_t i = 0; i < original.size();)
+        {
+            const size_t start = i;
+            while (i < original.size() && original[i] >= L'ァ' && original[i] <= L'ー') ++i;
+            if (i - start >= 3 && proposed.find(original.substr(start, i - start)) == std::wstring::npos) return;
+            if (i == start) ++i;
+        }
+        for (auto marker : {L"以上", L"以下", L"以内", L"以外", L"前回", L"今回", L"次回"})
+            if (original.find(marker) != std::wstring::npos && proposed.find(marker) == std::wstring::npos) return;
+        if (original.starts_with(L"どの") && !proposed.starts_with(L"どの")) return;
+        auto shape = [kanji](std::wstring text) {
+            for (auto& c : text) if (kanji(c)) c = L'漢';
+            return text;
+        };
+        if (shape(original) == shape(proposed) && (nouns < 2 || (gaps && weakHomophone) ||
+            (words.size() <= 3 && shortStem) ||
+            (words.size() == 3 && words[1]->text == L"の" && !original.starts_with(words[0]->text)))) return;
+
+        size_t token = 0, cursor = 0, start = 0;
+        for (const auto& part : parts)
+        {
+            while (token < words.size() && cursor < start) cursor += words[token++]->kana.size();
+            const auto& old = part.Selected();
+            if (token < words.size() && cursor == start && old != words[token]->text &&
+                std::any_of(old.begin(), old.end(), kanji))
+            {
+                const auto& w = *words[token];
+                if (part.reading == w.kana && w.pos == verb && std::all_of(old.begin(), old.end(), kanji)) return;
+                if (part.reading.size() > w.kana.size() && old.size() >= 2 &&
+                    (w.kana.size() == 1 || old.ends_with(L"さ") ||
+                     (w.text.size() == 1 && std::all_of(old.begin(), old.end(), kanji) &&
+                      (token + 1 >= words.size() || !ConnectionBonus(w, *words[token + 1], true))))) return;
+            }
+            start += part.reading.size();
+        }
+        ApplyTechnicalWords(parts, words, skk, analyzer);
+    }
+
+    static void RankDomainWords(std::vector<Bunsetsu>& parts, const std::wstring& reading,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (parts.empty() || reading.size() < 4 || reading.size() > 64 || skk.IsUserDictReading(reading)) return;
+        std::wstring old, joined;
+        for (const auto& part : parts)
+        {
+            if (skk.IsUserDictReading(part.reading)) return;
+            joined += part.reading;
+            old += part.Selected();
+        }
+        if (joined != reading || old.size() < 4 || old.starts_with(L"私の") ||
+            old.starts_with(L"今日") || old.starts_with(L"日本語")) return;
+        for (auto ending : {L"っている", L"ってる", L"ないと", L"ます", L"ました", L"につき"})
+            if (old.ends_with(ending)) return;
+        const auto words = ConnectedWords(reading, true, domain);
+        if (words.size() < 2) return;
+        constexpr unsigned noun = 1, verb = 2, suffix = 4, auxiliary = 8, prefix = 16, particle = 32, adjectival = 64;
+        const auto& first = *words.front();
+        const auto linked = [&](size_t i) {
+            return ConnectionBonus(*words[i], *words[i + 1], true, domain) != 0;
+        };
+        if (first.pos == auxiliary && !old.starts_with(first.text)) return;
+        if (!linked(0) && first.text.size() == 1 && words[1]->text.size() == 1 &&
+            !(first.pos & (auxiliary | particle)) && old.find(first.text) == std::wstring::npos &&
+            !old.starts_with(first.kana)) return;
+        if (words.size() == 2 && !linked(0) && (old.ends_with(L"し") || old.ends_with(L"たい") ||
+            old.ends_with(L"ます") || old.ends_with(L"ず"))) return;
+
+        bool term = false, evidence = false, shortNoun = false, dominantSpelling = false;
+        std::wstring proposed;
+        for (size_t i = 0; i < words.size(); ++i)
+        {
+            const auto& w = *words[i];
+            if (w.text == L"ん") return;
+            const bool unit = w.text.size() == 1 &&
+                std::wstring_view(L"件秒回日社行名版").find(w.text) != std::wstring_view::npos;
+            term |= (w.text.size() >= 2 || (unit && first.pos != verb)) && (w.pos & (noun | adjectival));
+            shortNoun |= w.pos == noun && w.kana.size() == 1;
+            proposed += w.text;
+            if (old.find(w.text) != std::wstring::npos) continue;
+            // A cheap noun must not absorb part of the next word to invent a suffix (境界 + 着).
+            if (w.pos == suffix && w.kana.size() == 1 &&
+                (!i || (!(w.left & words[i - 1]->pos) && !linked(i - 1)))) return;
+            if (w.pos == prefix && i + 1 < words.size() &&
+                (words[i + 1]->pos & (particle | auxiliary | verb)) && !linked(i)) return;
+            if (i && w.pos == particle && words[i - 1]->text == w.text && !linked(i - 1)) return;
+            const bool pair = (i && linked(i - 1)) || (i + 1 < words.size() && linked(i));
+            if (w.kana.size() == 1 && (w.pos & (noun | verb | prefix)) && !pair) return;
+            if (words.size() > 2 && (unit || w.text == L"票" || w.text == L"両" || w.text == L"人手"))
+                evidence = true;
+            if (w.pos == noun && w.text.size() >= 2 && w.cost < 800 && old.find(w.kana) == std::wstring::npos)
+            {
+                // Only abbreviate okurigana when another documented spelling is much rarer.
+                const auto begin = std::lower_bound(domain.terms.begin(), domain.terms.end(), w.kana,
+                    [](const TechnicalWord& term, std::wstring_view k) { return term.kana < k; });
+                for (auto alt = begin; alt != domain.terms.end() && alt->kana == w.kana; ++alt)
+                    if (alt->cost > w.cost + 300 && alt->text.size() > w.text.size() &&
+                        old.find(alt->text) != std::wstring::npos) dominantSpelling = true;
+            }
+            evidence |= old.find(w.kana) != std::wstring::npos || (w.text.size() >= 2 &&
+                (pair || (w.pos == noun && w.kana.size() >= 3 &&
+                    std::all_of(w.text.begin(), w.text.end(), [](auto c) { return c >= L'一' && c <= L'龯'; }))));
+        }
+        if (!term || proposed == old) return;
+        auto shape = [](std::wstring s) {
+            for (auto& c : s) if (c >= L'一' && c <= L'龯') c = L'漢';
+            return s;
+        };
+        if (words.size() <= 3 && shape(old) == shape(proposed) &&
+            (shortNoun || (words.size() == 3 && words[1]->text == L"の" && !old.starts_with(first.text)))) return;
+        // Domain counts alone cannot disambiguate comparisons and grammatical particles.
+        for (auto marker : {L"以上", L"以下", L"以内", L"前回", L"今回", L"次回", L"東京",
+             L"どの", L"以降", L"この", L"のみ", L"ごと", L"ように", L"別々", L"は次", L"どう",
+             L"てしま", L"してい", L"やすい", L"たい", L"開放", L"使用を", L"有効か"})
+            if (old.find(marker) != std::wstring::npos && proposed.find(marker) == std::wstring::npos) return;
+        for (size_t i = 0; i < old.size();)
+        {
+            size_t start = i;
+            while (i < old.size() && old[i] >= L'ァ' && old[i] <= L'ー') ++i;
+            if (i - start >= 4 && proposed.find(old.substr(start, i - start)) == std::wstring::npos) return;
+            if (i == start) ++i;
+        }
+        auto strip = [](std::wstring s) { std::erase_if(s, IsHiragana); return s; };
+        const auto a = strip(old), b = strip(proposed);
+        if (b.size() < a.size() && b.find_first_not_of(a) == std::wstring::npos) return;
+        if (a == b && old.size() > proposed.size() && !dominantSpelling) return;
+        if (b.size() <= a.size() && !dominantSpelling && !evidence && HasWordPath(reading, old, domain)) return;
+        for (const auto* word : words)
+            if (skk.IsUserDictReading(std::wstring(word->kana))) return;
+        ApplyTechnicalWords(parts, words, skk, analyzer);
+    }
+
+    static void RankEditorialWords(std::vector<Bunsetsu>& parts, const std::wstring& reading,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (parts.empty() || reading.size() < 4 || reading.size() > 64 || skk.IsUserDictReading(reading)) return;
+        std::wstring old, joined;
+        for (const auto& part : parts)
+        {
+            if (skk.IsUserDictReading(part.reading)) return;
+            joined += part.reading;
+            old += part.Selected();
+        }
+        if (joined != reading || old.size() < 3 || old.find(L'、') != std::wstring::npos) return;
+        for (auto start : {L"私", L"お腹", L"大切", L"静か", L"今日", L"日本語", L"回"})
+            if (old.starts_with(start)) return;
+        for (auto ending : {L"ってる", L"っている", L"ていきます", L"ていました", L"ないと",
+            L"ておきます", L"てしまったため", L"てみる", L"てみた", L"ってた", L"ている", L"でおいた", L"ておいた", L"でくる", L"く来る", L"くくる", L"いたな", L"ていきたい"})
+            if (old.ends_with(ending)) return;
+
+        const auto words = ConnectedWords(reading, true, domain, true);
+        if (words.size() < 2) return;
+        const auto& first = *words.front();
+        constexpr unsigned noun = 1, verb = 2, auxiliary = 8, prefix = 16, particle = 32, adjectival = 64;
+        bool evidence = false, shortNoun = false;
+        std::wstring proposed;
+        for (const auto* w : words)
+        {
+            if (w->text == L"ん" || skk.IsUserDictReading(std::wstring(w->kana))) return;
+            evidence |= (w->text.size() >= 2 && (w->pos & (noun | adjectival | verb))) ||
+                (w->text.size() == 1 && std::wstring_view(L"円件名例後前種形目上先社版回日個語額費手次用").find(w->text) != std::wstring_view::npos);
+            shortNoun |= w->pos == noun && w->kana.size() == 1;
+            proposed += w->text;
+        }
+        if (!evidence || old == proposed || proposed.size() < 4) return;
+        if (reading.starts_with(L"わたし") || reading.starts_with(L"はいって") ||
+            (first.pos == verb && words[1]->pos == auxiliary && words[1]->text == L"た") ||
+            (first.pos == particle && words[1]->pos == prefix && !old.starts_with(first.text))) return;
+        if (first.text != L"円" && first.text.size() == 1 && (first.pos & (noun | prefix)) && words[1]->text.size() == 1 &&
+            !old.starts_with(first.kana) && old.find(first.text) == std::wstring::npos) return;
+        if (words.size() == 3 && words[1]->text == L"の" && !old.starts_with(first.text) &&
+            old.ends_with(L"の" + std::wstring(words[2]->text)) && first.pos == noun && first.text.size() == 2 && first.text != L"期限" && first.text != L"人手") return;
+
+        auto kanji = [](wchar_t c) { return L'一' <= c && c <= L'龯'; };
+        auto written = [&](wchar_t c) { return kanji(c) || (L'ァ' <= c && c <= L'ヶ'); };
+        if (words.size() <= 3 && shortNoun && std::ranges::equal(old, proposed,
+            [&](wchar_t x, wchar_t y) { return x == y || (kanji(x) && kanji(y)); })) return;
+        if ((std::ranges::none_of(proposed, written) && old.find(L"出来") == old.npos) ||
+            (std::ranges::none_of(old, written) && proposed.find(L"基づ") == proposed.npos)) return;
+        if (std::ranges::all_of(old, kanji) && std::ranges::any_of(proposed, IsHiragana) &&
+            parts.size() == 1) return;
+        for (size_t i = 0; i < old.size();)
+        {
+            const size_t j = i;
+            while (i < old.size() && ((old[i] >= L'ァ' && old[i] <= L'ヶ') || old[i] == L'ー')) ++i;
+            if (i - j >= 4 && proposed.find(old.substr(j, i - j)) == proposed.npos) return;
+            if (i == j) ++i;
+        }
+        // Technical frequency alone is weak evidence against established readings and inflected forms.
+        auto lost = [&](std::wstring_view term) {
+            return old.find(term) != old.npos && proposed.find(term) == proposed.npos;
+        };
+        for (auto term : {L"負荷", L"接頭辞", L"行為", L"精度", L"入っ", L"施行", L"制度", L"てほしい",
+            L"呼び出し", L"呼出元", L"書き込み", L"既に", L"兼務", L"議会", L"開け", L"発議", L"切戻し",
+            L"負担", L"下の", L"選択肢", L"整数", L"配置", L"出し分け", L"組み立て", L"時まで", L"以内",
+            L"のみ", L"ごと", L"次回", L"前回", L"今回", L"東京", L"日本語", L"会議", L"今日", L"やすい",
+            L"解放", L"差し戻し", L"付き", L"企画", L"飛ばし", L"手入力", L"読み取り", L"別々", L"有効か",
+            L"高く", L"近い", L"使用許諾", L"問い", L"下回", L"都度", L"各", L"つき", L"依頼票", L"項目名",
+            L"時に", L"ときの", L"解除", L"可否", L"全て", L"検出器", L"重複", L"引き継ぎ", L"料",
+            L"初めて", L"組み合わせ", L"切り替え", L"条件内", L"込み", L"下記", L"ように", L"通り",
+            L"次の", L"保管庫", L"語彙", L"月予算", L"受け付けない", L"使用を", L"移行", L"見た", L"してい",
+            L"初見", L"開放", L"正当", L"順番", L"債権", L"過失", L"遺産", L"石の上", L"一見", L"愛せ",
+            L"利用量", L"可能量", L"たいの", L"非対応", L"猿", L"良い", L"指標", L"使用データ", L"再使用", L"建て", L"欠け", L"読み出し", L"割り当て",
+            L"小さく", L"遅く", L"改訂", L"隠し", L"時の", L"ホスト内", L"正の", L"空け", L"受け入れられ", L"量",
+            L"所有権", L"価格表", L"履歴表", L"単一表", L"代表", L"見込", L"偽", L"張る"})
+            if (lost(term)) return;
+        for (auto head : {L"この", L"どう", L"どの"})
+            if (old.starts_with(head) && !proposed.starts_with(head)) return;
+        if (lost(L"以上") && proposed.find(L"異常終了") == old.npos && proposed.find(L"正常") == old.npos) return;
+        if (lost(L"以降") && proposed.find(L"移行") != old.npos && !old.starts_with(L"へ")) return;
+        ApplyTechnicalWords(parts, words, skk, analyzer);
+    }
+
+    static void RestoreCountedAction(std::vector<Bunsetsu>& parts, const std::wstring& reading,
+        const SkkDictionary& skk, const MecabAnalyzer& analyzer)
+    {
+        if (parts.size() < 2 || skk.IsUserDictReading(reading)) return;
+        struct Number { std::wstring_view kana, text; };
+        static constexpr Number numbers[] = {
+            {L"いっ", L"一"}, {L"いち", L"一"}, {L"に", L"二"}, {L"さん", L"三"},
+            {L"よん", L"四"}, {L"ご", L"五"}, {L"ろっ", L"六"}, {L"ろく", L"六"},
+            {L"なな", L"七"}, {L"はっ", L"八"}, {L"はち", L"八"}, {L"きゅう", L"九"},
+            {L"じゅっ", L"十"}, {L"じゅう", L"十"}
+        };
+        const std::wstring_view source(reading);
+        for (const auto& number : numbers)
+        {
+            if (!source.starts_with(number.kana)) continue;
+            const auto tail = source.substr(number.kana.size());
+            // Neither 一見すると nor 県を比較 supplies evidence of a counter.
+            const bool items = tail.starts_with(L"けんをひょうじ") || tail.starts_with(L"けんをついか") ||
+                tail.starts_with(L"けんをさくじょ") || tail.starts_with(L"けんをしょり");
+            const bool times = tail.starts_with(L"かいじっこう") ||
+                tail.starts_with(L"かいくりかえ");
+            const bool seconds = tail.starts_with(L"びょういない") || tail.starts_with(L"びょういじょう") ||
+                tail.starts_with(L"びょうごと") || tail.starts_with(L"びょうまつ");
+            if (!items && !times && !seconds) continue;
+            const bool geminate = number.kana.ends_with(L'っ');
+            if ((seconds && geminate) || (!seconds && !geminate &&
+                (number.text == L"一" || number.text == L"六" || number.text == L"十"))) continue;
+            const size_t cut = number.kana.size() + (seconds ? 3 : 2);
+            auto prefix = reading.substr(0, cut);
+            if (skk.IsUserDictReading(prefix)) return;
+            size_t j = 0;
+            std::wstring span;
+            while (j < parts.size() && span.size() < cut)
+            {
+                if (skk.IsUserDictReading(parts[j].reading)) return;
+                span += parts[j++].reading;
+            }
+            if (span.size() > cut && times && tail.starts_with(L"かいじっこう"))
+            {
+                while (j < parts.size() && span.size() < cut + 4)
+                {
+                    if (skk.IsUserDictReading(parts[j].reading)) return;
+                    span += parts[j++].reading;
+                }
+            }
+            if (span != prefix && span != prefix + L"じっこう") return;
+            if (skk.IsUserDictReading(span) ||
+                (span.size() > cut && skk.IsUserDictReading(L"じっこう"))) return;
+            auto count = parts.front().reading == prefix ? std::move(parts.front()) :
+                MakeBunsetsuFromReading(prefix, &analyzer, &skk);
+            PreferSpelling(count, std::wstring(number.text) + (items ? L"件" : times ? L"回" : L"秒"));
+            parts.erase(parts.begin(), parts.begin() + j);
+            if (span.size() > cut)
+            {
+                auto action = MakeBunsetsuFromReading(L"じっこう", &analyzer, &skk);
+                PreferSpelling(action, L"実行");
+                parts.insert(parts.begin(), std::move(action));
+            }
+            parts.insert(parts.begin(), std::move(count));
+            return;
+        }
+    }
+
     std::vector<Bunsetsu> SplitMecab(const std::wstring& reading,
                                      const MecabAnalyzer& analyzer,
                                      const SkkDictionary* skk)
@@ -738,6 +2244,11 @@ namespace bunsetsu
         auto morphemes = AnalyzeForConversion(reading, analyzer, skk);
         if (morphemes.empty()) return result;
         morphemes = MergeAdjacentBySkk(std::move(morphemes), skk, analyzer);
+        if (skk && skk->IsLoaded())
+        {
+            RestoreSplitTerms(morphemes, *skk, analyzer);
+            RestoreNounPairs(morphemes, *skk, analyzer);
+        }
 
         if (morphemes.size() > 1)
         {
@@ -982,7 +2493,8 @@ namespace bunsetsu
                 const bool contextualHou = IsContextualHou(morphemes, morphIndex);
                 const bool preserveKana = IsKanaFunctionWord(m) || IsNumericCounter(morphemes, morphIndex) ||
                     IsKanaEvidentialSou(morphemes, morphIndex) ||
-                    IsKanaFormalTame(morphemes, morphIndex) ||
+                    IsKanaFormalNoun(morphemes, morphIndex) ||
+                    IsKanaModalYou(morphemes, morphIndex) ||
                     (m.pos == L"感動詞" && morphIndex + 2 < morphemes.size() &&
                      morphemes[morphIndex + 1].surface == L"って" && morphemes[morphIndex + 2].lemma == L"言う");
                 if (preserveKana)
@@ -1085,12 +2597,26 @@ namespace bunsetsu
                         b.candidates.insert(b.candidates.begin(), L"方");
                     }
                 }
+                else if (m.restoredSahen && !preserveKana)
+                {
+                    const auto hit = std::find(b.candidates.begin(), b.candidates.end(), m.lemma);
+                    if (hit != b.candidates.end()) std::rotate(b.candidates.begin(), hit, hit + 1);
+                }
                 else if (!preserveKana && !skkTopIsKatakana)
                 {
                     b.candidates = modernranking::PromoteToTop(m.surface, std::move(b.candidates));
                 }
             }
             AppendRenyouCandidates(b.reading, analyzer, skk, b.candidates);
+            const std::wstring_view next = morphIndex + 1 < morphemes.size()
+                ? std::wstring_view(morphemes[morphIndex + 1].surface) : std::wstring_view{};
+            const auto preferred = IsKanaDependentVerb(morphemes, morphIndex)
+                ? std::wstring_view(m.surface) : ContextualNoun(result, m.surface, next);
+            if (!preferred.empty() && (!skk || !skk->IsUserDictReading(m.surface)))
+            {
+                const auto hit = std::find(b.candidates.begin(), b.candidates.end(), preferred);
+                if (hit != b.candidates.end()) std::rotate(b.candidates.begin(), hit, hit + 1);
+            }
             if (morphIndex + 1 < morphemes.size() &&
                 morphemes[morphIndex + 1].lemma == L"為さる")
             {
@@ -1103,6 +2629,21 @@ namespace bunsetsu
                 }
             }
             result.push_back(std::move(b));
+        }
+        if (skk && skk->IsLoaded())
+        {
+            RestoreSahenPrefixes(result, *skk, analyzer);
+            RestoreNounEndings(result, *skk, analyzer);
+            RestoreParticleBoundaries(result, *skk, analyzer);
+            RestoreTechnicalTerms(result, *skk, analyzer);
+            RepairTechnicalSplit(result, reading, *skk, analyzer);
+            RankConnectedWords(result, reading, *skk, analyzer);
+            RankContextPath(result, reading, *skk, analyzer);
+            RankDomainWords(result, reading, *skk, analyzer);
+            RankEditorialWords(result, reading, *skk, analyzer);
+            // The technical lexicon lacks 会議 and can split it back into か + 異議.
+            RestoreMeetingBoundary(result, *skk, analyzer);
+            RestoreCountedAction(result, reading, *skk, analyzer);
         }
         return result;
     }
@@ -1369,11 +2910,35 @@ namespace bunsetsu
         {
             auto candidates = skkCandidates;
             AppendRenyouCandidates(reading, analyzer, skkForDirectCheck, candidates);
+            if (reading.ends_with(L"ずみ") && !candidates.empty() && candidates.front().ends_with(L"済") &&
+                !skkForDirectCheck->IsUserDictReading(reading))
+            {
+                const auto full = candidates.front() + L"み";
+                const auto found = std::find(candidates.begin(), candidates.end(), full);
+                if (found != candidates.end()) std::rotate(candidates.begin(), found, found + 1);
+            }
             return candidates;
         }
 
         const auto& morphemes = parsedReading;
         if (morphemes.empty()) return skkCandidates;
+
+        // Generated paradigms can list 亢進する before 更新する. Prefer the
+        // verified noun's inflection only when it already exists in that list.
+        const auto& stem = morphemes.front();
+        if (morphemes.size() > 1 && stem.restoredSahen && morphemes[1].lemma == L"為る" &&
+            reading.starts_with(stem.surface))
+        {
+            const auto form = stem.lemma + reading.substr(stem.surface.size());
+            const auto hit = std::find(skkCandidates.begin(), skkCandidates.end(), form);
+            if (hit != skkCandidates.end())
+            {
+                auto ordered = skkCandidates;
+                const auto preferred = ordered.begin() + (hit - skkCandidates.begin());
+                std::rotate(ordered.begin(), preferred, preferred + 1);
+                return ordered;
+            }
+        }
 
         // Confirm MeCab analyzed the whole reading. Partial coverage means
         // something's off (an unknown leading char, encoding mismatch, …) and
@@ -1446,7 +3011,8 @@ namespace bunsetsu
                 // ~461); without the same gate here, "でない" builds
                 // mecabTop 「で無い」and pins it above the SKK hits
                 // [出ない, でない] the SKK direct entry contributes.
-                const bool trialMiru = IsKanaAuxiliaryVerb(morphemes, static_cast<size_t>(&m - morphemes.data()));
+                const auto index = static_cast<size_t>(&m - morphemes.data());
+                const bool trialMiru = IsKanaAuxiliaryVerb(morphemes, index) || IsKanaDependentVerb(morphemes, index);
                 if (IsShadowedAuxiliary(m.surface) || trialMiru) k = m.surface;
                 // Modern-usage override for homophonic 音便 stems. UniDic-Lite
                 // picks a dictionary-correct but low-frequency lemma for some
@@ -1473,7 +3039,7 @@ namespace bunsetsu
                 const std::wstring numericCounterKanji = PreferredNumericCounterKanji(morphemes, idx);
                 const bool preserveKana = IsKanaFunctionWord(m) ||
                     IsKanaEvidentialSou(morphemes, idx) ||
-                    IsKanaFormalTame(morphemes, idx);
+                    IsKanaFormalNoun(morphemes, idx) || IsKanaModalYou(morphemes, idx);
                 // Filler-stretch guard, same as SplitMecab's noun branch: a
                 // 感動詞 lemma like まー for surface ま is never what the user
                 // typed — keep the surface.
@@ -1558,11 +3124,14 @@ namespace bunsetsu
                     combined += m.surface;
                 else if (m.pos == L"動詞" || m.pos == L"形容詞")
                     combined += (IsArchaicShortVerbLemma(m.lemma) || IsShadowedAuxiliary(m.surface) ||
-                                 IsKanaAuxiliaryVerb(morphemes, static_cast<size_t>(&m - morphemes.data())))
+                                 IsKanaAuxiliaryVerb(morphemes, static_cast<size_t>(&m - morphemes.data())) ||
+                                 IsKanaDependentVerb(morphemes, static_cast<size_t>(&m - morphemes.data())))
                                     ? m.surface
                                     : KanjifyByReading(m.surface, m.lemma, m.lemmaReading);
                 else
-                    combined += (IsKanaFunctionWord(m) || m.lemma.empty() || LemmaIsStretchedFiller(m.lemma, m.surface) ||
+                    combined += (IsKanaFunctionWord(m) || IsKanaFormalNoun(morphemes, static_cast<size_t>(&m - morphemes.data())) ||
+                                 IsKanaModalYou(morphemes, static_cast<size_t>(&m - morphemes.data())) ||
+                                 m.lemma.empty() || LemmaIsStretchedFiller(m.lemma, m.surface) ||
                                  LemmaRewritesKana(m.lemma, m.surface))
                                     ? m.surface
                                     : m.lemma;

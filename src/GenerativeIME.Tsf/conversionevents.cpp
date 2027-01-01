@@ -31,12 +31,20 @@ bool Append(const std::string& json, const std::wstring& overridePath)
     std::wstring path = overridePath;
     if (path.empty())
     {
+#ifdef GENERATIVEIME_TEST_STORE
+        // Corpus runs would rotate the user's real correction history in minutes.
+        wchar_t file[MAX_PATH];
+        const auto n = GetEnvironmentVariableW(L"GIME_TEST_EVENTS", file, MAX_PATH);
+        if (!n || n >= MAX_PATH) return false;
+        path.assign(file, n);
+#else
         PWSTR roaming = nullptr;
         if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming))) return false;
         std::wstring dir = std::wstring(roaming) + L"\\GenerativeIME";
         CoTaskMemFree(roaming);
         CreateDirectoryW(dir.c_str(), nullptr);
         path = dir + L"\\conversion-events.jsonl";
+#endif
     }
     // Serialize writes AND rotation between IME instances in this desktop session.
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\GenerativeIME.ConversionEvents.v1");

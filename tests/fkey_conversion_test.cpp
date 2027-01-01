@@ -11,6 +11,9 @@
 #include "../src/GenerativeIME.Tsf/textservice.h"
 #include "../src/GenerativeIME.Tsf/candidatewindow.h"
 #include <cstdio>
+#include <clocale>
+#include <iostream>
+#include <chrono>
 #include "../src/GenerativeIME.Tsf/textservice.cpp"
 
 class RecoveryRange final : public ITfRange
@@ -138,6 +141,100 @@ static const std::vector<std::pair<std::wstring, std::wstring>>& MisconversionCa
     static const std::vector<std::pair<std::wstring, std::wstring>> cases = {
         {L"siteikuto", L"していくと"}, {L"nazotteikuto", L"なぞっていくと"},
         {L"kaiteikitai", L"書いていきたい"}, {L"yondeiku", L"読んでいく"},
+        {L"kiitekureru", L"聞いてくれる"}, {L"kietekuremasenn", L"消えてくれません"},
+        {L"kurikaesitekureta", L"繰り返してくれた"}, {L"yondekureta", L"読んでくれた"},
+        {L"unagasareruyouni", L"促されるように"}, {L"atarasikunaruyouni", L"新しくなるように"},
+        {L"ataerareruyounisitai", L"与えられるようにしたい"},
+        {L"taioutyuu", L"対応中"}, {L"tasukutyuu", L"タスク中"}, {L"utyuu", L"宇宙"},
+        {L"taioutyuudesu", L"対応中です"}, {L"tasukutyuudesu", L"タスク中です"},
+        {L"tuikazyouhouwo", L"追加情報を"}, {L"tuikanokoumoku", L"追加の項目"},
+        {L"sikennkannkyouwo", L"試験環境を"}, {L"sikennyouni", L"試験用に"},
+        {L"sikennkannkyouwotekkyo", L"試験環境を撤去"}, {L"kyokatiiki", L"許可地域"},
+        {L"kisonnno", L"既存の"}, {L"kousinnsuru", L"更新する"},
+        {L"seiseizikoku", L"生成時刻"}, {L"syouninnha", L"承認は"},
+        {L"kenntaihagousei", L"検体は合成"}, {L"akusesuki-sakuseihanai", L"アクセスキー作成はない"},
+        {L"fumeinomamaizi", L"不明のまま維持"}, {L"tannmatunositei", L"端末の指定"},
+        {L"kubunnketuraku", L"区分欠落"},
+        {L"kigenntyouka", L"期限超過"}, {L"zidousikenndeha", L"自動試験では"},
+        {L"kaisikyokawokakuninnsi", L"開始許可を確認し"},
+        {L"syutokudekitabaaino", L"取得できた場合の"}, {L"dekennsasi", L"で検査し"},
+        {L"gakotonarukotowokakuninn", L"が異なることを確認"},
+        {L"tannmatugotono", L"端末ごとの"}, {L"hennkounasi", L"変更なし"},
+        {L"rirekino", L"履歴の"}, {L"eturanndakenara", L"閲覧だけなら"},
+        {L"kannrisyano", L"管理者の"}, {L"taisyouha", L"対象は"},
+        {L"po-towosyougousi", L"ポートを照合し"}, {L"syoumeisyonokousinn", L"証明書の更新"},
+        {L"zennfure-muwosaidohukugousi", L"全フレームを再度復号し"},
+        {L"saidokakuninnsuru", L"再度確認する"}, {L"saidoba-no", L"サイドバーの"},
+        {L"sinnkisyutoku", L"新規取得"}, {L"kennsyoutaisyou", L"検証対象"},
+        {L"naibunettowa-ku", L"内部ネットワーク"}, {L"koukairireki", L"公開履歴"},
+        {L"ryoukinnsikenn", L"料金試験"}, {L"syokikasippai", L"初期化失敗"},
+        {L"gowukakusuwuhasashimodoshitokini", L"合格数は差し戻し時に"},
+        {L"fairunojunn", L"ファイルの順"}, {L"rirekisyoukai", L"履歴照会"},
+        {L"kakuninnmati", L"確認待ち"}, {L"sitato", L"したと"},
+        {L"kirokuganaitokiha", L"記録がないときは"}, {L"betsunoirai", L"別の依頼"},
+        {L"ninnsyouzumi", L"認証済み"}, {L"kenngennhennkou", L"権限変更"},
+        {L"jikkouyoyaku", L"実行予約"}, {L"sitaatoni", L"した後に"},
+        {L"haisinntyuuno", L"配信中の"}, {L"sikenngoha", L"試験後は"},
+        {L"dounyuugono", L"導入後の"}, {L"jissouzumino", L"実装済みの"},
+        {L"tourokuzumi", L"登録済み"}, {L"noanngouka", L"の暗号化"},
+        {L"woteisisi", L"を停止し"}, {L"wotekiyousi", L"を適用し"},
+        {L"wokousinnsi", L"を更新し"}, {L"desousinnsita", L"で送信した"},
+        {L"jizennkakuninntorokugadeonaji", L"事前確認と録画で同じ"},
+        {L"syuurokuzuminogazouha", L"収録済みの画像は"},
+        {L"mennba-gamenngaakenai", L"メンバー画面が開けない"},
+        {L"keiyakugotonibettokakuninnsuru", L"契約ごとに別途確認する"},
+        {L"jitsuseikyuuhabettokakuninnsuru", L"実請求は別途確認する"},
+        {L"purojekutonokannrikenngenngahitsuyou", L"プロジェクトの管理権限が必要"},
+        {L"purojekutosettei", L"プロジェクト設定"},
+        {L"pe-jisyutokuwotoosu", L"ページ取得を通す"},
+        {L"dokuritsuhannteinokonnkyonihatsukawanai", L"独立判定の根拠には使わない"},
+        {L"rokugasyori", L"録画処理"}, {L"nogazouha", L"の画像は"},
+        {L"habettokakuninnsuru", L"は別途確認する"},
+        {L"hozonnzumigazouwokakuninnsite", L"保存済み画像を確認して"},
+        {L"aitetosetteiru", L"相手と競っている"}, {L"sitahouga", L"した方が"},
+        {L"subeteseijou", L"全て正常"},
+        {L"sagyouyoufairuhasubete", L"作業用ファイルは全て"},
+        {L"mitougou", L"未統合"}, {L"mijissiha", L"未実施は"},
+        {L"kijunnmisettei", L"基準未設定"}, {L"mikakuteinohiyou", L"未確定の費用"},
+        {L"saisinnginado", L"再審議など"}, {L"saishouninnsuru", L"再承認する"},
+        {L"naiyoufuitti", L"内容不一致"}, {L"hikoukaikennmeihanokosanai", L"非公開件名は残さない"},
+        {L"jidousaisikouhasinai", L"自動再試行はしない"},
+        {L"jidousaiseihajikkoutannmatu", L"自動再生は実行端末"},
+        {L"saiiraino", L"再依頼の"}, {L"saisyougousuru", L"再照合する"},
+        {L"syokaihamijikaihonnbunnhenokyohiga", L"初回は短い本文への拒否が"},
+        {L"saisyoukai", L"最小解"},
+        {L"saisyuukakuninnkara", L"最終確認から"},
+        {L"sousinnkanounara", L"送信可能なら"}, {L"kaijofuka", L"解除不可"},
+        {L"taisyougainomeisai", L"対象外の明細"}, {L"tyuudannjinokaisyuu", L"中断時の回収"},
+        {L"nyuuryokusakinohennka", L"入力先の変化"}, {L"taiwagawaha", L"対話側は"},
+        {L"hahimituti", L"は秘密値"}, {L"saigonoataiwosaiyousuru", L"最後の値を採用する"},
+        {L"kirokusyatonitiji", L"記録者と日時"}, {L"tourokugonohaitisippai", L"登録後の配置失敗"},
+        {L"syougaijiha", L"障害児は"}, {L"unnyoufuka", L"運用負荷"},
+        {L"jyuryounitiji", L"受領日時"}, {L"kaisinitijiwosyougousi", L"開始日時を照合し"},
+        {L"syutokugonitaisyoutorokugakeizokuwosaikakuninnsi", L"取得後に対象と録画継続を再確認し"},
+        {L"sikoubanngou", L"試行番号"}, {L"sikounokekka", L"試行の結果"},
+        {L"houritunosikou", L"法律の施行"}, {L"tatamiwosikou", L"畳を敷こう"},
+        {L"kekkawokaesu", L"結果を返す"}, {L"tamagowokaesu", L"卵を孵す"},
+        {L"daityouwokousinn", L"台帳を更新"}, {L"daityounokennsa", L"大腸の検査"},
+        {L"syokikasuru", L"初期化する"}, {L"mukoukasuru", L"無効化する"},
+        {L"byouijou", L"秒以上"}, {L"byouinaini", L"秒以内に"},
+        {L"kenngennsikkou", L"権限失効"},
+        {L"hikisuuyakirokusakinomonndaika", L"引数や記録先の問題か"},
+        {L"jikkoupuroguramukaseigyoyoufairuwo", L"実行プログラムか制御用ファイルを"},
+        {L"sousanorireki", L"操作の履歴"}, {L"gennbunnwohozonnsi", L"原文を保存し"},
+        {L"detaishouwoerabu", L"で対象を選ぶ"}, {L"hajikkousiteinai", L"は実行していない"},
+        {L"mogisyoumeisyo", L"模擬証明書"}, {L"syoumeisyonasino", L"証明書なしの"},
+        {L"mennba-gamenn", L"メンバー画面"}, {L"eturannkenngennnasi", L"閲覧権限なし"},
+        {L"nyuuryokurirekinohoji", L"入力履歴の保持"}, {L"kannsaroguhekiroku", L"監査ログへ記録"},
+        {L"fuyohannigainosousa", L"付与範囲外の操作"}, {L"watasinotannmatu", L"私の端末"},
+        {L"ikkennwohyouji", L"一件を表示"}, {L"nikennwohyouji", L"二件を表示"},
+        {L"sannkaijikkousuru", L"三回実行する"}, {L"nibyouinaini", L"二秒以内に"},
+        {L"ikkennsuruto", L"一見すると"},
+        {L"kaiginosiryou", L"会議の資料"}, {L"jikobukkennwokakuninnsuru", L"事故物件を確認する"},
+        {L"nihonnjikobukkennkannsikyoukai", L"日本事故物件監視協会"},
+        {L"sekininnsyakenngennnai", L"責任者権限内"}, {L"betuannkennnosettei", L"別案件の設定"},
+        {L"kenngennwohojisuru", L"権限を保持する"}, {L"saikidougonohonnbunn", L"再起動後の本文"},
+        {L"taikityuunojikkoukigenn", L"待機中の実行期限"},
         {L"iku", L"行く"}, {L"naito", L"ナイト"},
         {L"toranaito", L"取らないと"}, {L"iranaito", L"要らないと"},
         {L"eteiru", L"得ている"}, {L"eteimasu", L"得ています"},
@@ -679,6 +776,129 @@ static void TestResizeCommit(int& total, int& failed)
     }
 }
 
+struct ConversionProfile
+{
+    long long micros = 0;
+    std::vector<size_t> boundaries;
+};
+
+static std::pair<std::wstring, bool> InitialCandidate(InputContext& input, const std::wstring& keys,
+    const std::wstring& expected = {}, bool* reachable = nullptr, ConversionProfile* profile = nullptr,
+    LearningStore* learning = nullptr)
+{
+    CCandidateWindow candidates;
+    Composition composition;
+    auto* service = new CTextService();
+    service->m_pLearning = learning;
+    service->m_pCandWnd = &candidates;
+    service->m_pComposition = &composition;
+    service->InitMessageWindow();
+    service->m_romajiBuffer = keys;
+    const auto start = std::chrono::steady_clock::now();
+    service->TryConvertAsync(&input);
+    if (profile)
+    {
+        profile->micros = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        size_t offset = 0;
+        if (service->InBunsetsuMode())
+            for (const auto& part : service->m_bunsetsuList)
+            {
+                if (offset) profile->boundaries.push_back(offset);
+                offset += part.reading.size();
+            }
+    }
+    const auto shown = service->InBunsetsuMode() ?
+        bunsetsu::JoinSelected(service->m_bunsetsuList) : candidates.GetSelected();
+    if (reachable)
+    {
+        // Several clause boundaries can match the same prefix. Greedy matching
+        // would incorrectly count some available spellings as absent.
+        std::vector<bool> offsets(expected.size() + 1);
+        offsets[0] = true;
+        auto advance = [&](const std::vector<std::wstring>& choices)
+        {
+            std::vector<bool> next(offsets.size());
+            for (size_t i = 0; i < offsets.size(); ++i)
+                if (offsets[i])
+                    for (const auto& word : choices)
+                        if (!word.empty() && expected.compare(i, word.size(), word) == 0)
+                            next[i + word.size()] = true;
+            offsets.swap(next);
+        };
+        if (service->InBunsetsuMode())
+        {
+            for (const auto& part : service->m_bunsetsuList)
+                if (part.candidates.empty()) advance({part.reading});
+                else advance(part.candidates);
+        }
+        else advance(candidates.GetCandidates());
+        *reachable = offsets.back();
+    }
+    const bool intact = service->m_lastCommittedText.empty() &&
+        composition.endCount == 0 && service->m_romajiBuffer == keys;
+    service->UninitMessageWindow();
+    service->m_pLearning = nullptr;
+    service->m_pCandWnd = nullptr;
+    service->m_pComposition = nullptr;
+    service->Release();
+    return {shown, intact};
+}
+
+static int SampleInput(bool coverage = false, bool profile = false, bool replay = false)
+{
+    if (!std::setlocale(LC_ALL, ".UTF8")) return 2;
+    InputContext input;
+    LearningStore writer, reader;
+    std::string line;
+    while (std::getline(std::cin, line))
+    {
+        std::wstring expected;
+        if (coverage)
+        {
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos || line.size() > 2048) return 2;
+            const auto bytes = line.substr(tab + 1);
+            expected.resize(bytes.size());
+            const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                static_cast<int>(bytes.size()), expected.data(), static_cast<int>(expected.size()));
+            if (n <= 0) return 2;
+            expected.resize(n);
+            line.resize(tab);
+        }
+        if (line.empty() || line.size() > 256 ||
+            line.find_first_not_of("abcdefghijklmnopqrstuvwxyz-") != std::string::npos) return 2;
+        const std::wstring keys(line.begin(), line.end());
+        const auto kana = romaji::Convert(keys);
+        if (!kana.remaining.empty()) return 2;
+        bool reachable = false;
+        ConversionProfile metrics;
+        const auto [shown, intact] = InitialCandidate(input, keys, expected, coverage ? &reachable : nullptr,
+            profile ? &metrics : nullptr);
+        if (!intact) return 3;
+        if (replay)
+        {
+            const AppContext source{L"editor.exe", L"Editor", L""};
+            const AppContext target{L"notes.exe", L"Notes", L""};
+            if (FAILED(writer.Record(kana.hira, expected, source)) ||
+                reader.GetFav(kana.hira, target) != expected) return 4;
+            const auto [again, valid] = InitialCandidate(input, keys, {}, nullptr, nullptr, &reader);
+            if (!valid) return 5;
+            std::printf("%ls\t%d\t%d\n", kana.hira.c_str(), shown == expected, again == expected);
+            continue;
+        }
+        std::printf("%ls\t%ls", kana.hira.c_str(), shown.c_str());
+        if (coverage) std::printf("\t%d", reachable);
+        if (profile)
+        {
+            std::printf("\t%lld\t", metrics.micros);
+            for (auto b : metrics.boundaries) std::printf("%zu,", b);
+        }
+        std::printf("\n");
+    }
+    return std::cin.bad() ? 2 : 0;
+}
+
 static int Run()
 {
     InputContext input;
@@ -818,48 +1038,61 @@ static int Run()
         const wchar_t* prev;
         const wchar_t* next;
         std::vector<std::wstring> words;
+        std::vector<std::wstring> expected{};
     };
     const LoggedCase logged[] = {
         {L"ようそ", L"あと一画面に", L"\n", {L"要素", L"沃素", L"ヨウ素", L"I", L"Iodine"}},
-        {L"つぎの", L"証拠", L"たいおうへ\n", {L"次の", L"つぎの"}}
+        {L"つぎの", L"証拠", L"たいおうへ\n", {L"次の", L"つぎの"}},
+        {L"しりょう", L"会議で配る", L"を印刷する。", {L"死霊", L"資料"}, {L"資料", L"死霊"}},
+        {L"しりょう", L"墓地に潜む", L"が人を襲った。", {L"資料", L"死霊"}, {L"死霊", L"資料"}}
     };
     for (const auto& c : logged)
     {
-        for (bool multi : {false, true})
+        const auto& expected = c.expected.empty() ? c.words : c.expected;
+        for (bool withLearning : {false, true})
         {
-            HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-            auto* service = new CTextService();
-            service->m_hwndMsg = receiver;
-            service->m_docContext = std::wstring(c.prev) + L"〔入力位置〕";
-            if (multi)
-                service->EnterBunsetsuMode({{c.reading, c.words, 0}, {L"の", {c.next}, 0}}, nullptr);
-            else
-                service->StartDebertaReorderAsync(nullptr, c.reading, c.words, c.words.size(), c.prev, c.next);
-            MSG reply{};
-            const UINT kind = multi ? WM_BUNSETSU_DEBERTA_REORDER_DONE : WM_DEBERTA_REORDER_DONE;
-            const auto deadline = GetTickCount64() + 5000;
-            bool received = false;
-            while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, receiver, kind, kind, PM_REMOVE))) Sleep(1);
-            bool ok = receiver && received;
-            if (received && multi)
+            if (withLearning && c.expected.empty()) continue;
+            LearningStore writer, reader;
+            const bool saved = !withLearning || SUCCEEDED(writer.Record(c.reading, c.words.front(),
+                AppContext{L"editor.exe", L"Editor", L""}));
+            for (bool multi : {false, true})
             {
-                auto* req = reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(reply.lParam);
-                const auto& result = req->permutedCands[0].empty() ? req->snapshotCands[0] : req->permutedCands[0];
-                ok = result == c.words;
-                delete req;
+                HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+                auto* service = new CTextService();
+                service->m_hwndMsg = receiver;
+                service->m_docContext = std::wstring(c.prev) + L"〔入力位置〕";
+                if (withLearning) service->m_pLearning = &reader;
+                if (multi)
+                    service->EnterBunsetsuMode({{c.reading, c.words, 0}, {L"の", {c.next}, 0}}, nullptr);
+                else
+                    service->StartDebertaReorderAsync(nullptr, c.reading, c.words, c.words.size(), c.prev, c.next);
+                MSG reply{};
+                const UINT kind = multi ? WM_BUNSETSU_DEBERTA_REORDER_DONE : WM_DEBERTA_REORDER_DONE;
+                const auto deadline = GetTickCount64() + 5000;
+                bool received = false;
+                while (GetTickCount64() < deadline && !(received = PeekMessageW(&reply, receiver, kind, kind, PM_REMOVE))) Sleep(1);
+                bool ok = receiver && received;
+                if (received && multi)
+                {
+                    auto* req = reinterpret_cast<PendingBunsetsuDebertaReorderRequest*>(reply.lParam);
+                    const auto& result = req->permutedCands[0].empty() ? req->snapshotCands[0] : req->permutedCands[0];
+                    ok = result == expected && saved && (!withLearning || (!req->learned.empty() && req->learned[0] == c.words.front()));
+                    delete req;
+                }
+                else if (received)
+                {
+                    auto* req = reinterpret_cast<PendingDebertaReorderRequest*>(reply.lParam);
+                    const auto& result = req->permutedPrefix.empty() ? req->displayed : req->permutedPrefix;
+                    ok = result == expected && saved && (!withLearning || req->learned == c.words.front());
+                    delete req;
+                }
+                ++total; failed += !ok;
+                std::printf("%s logged lexical head worker %s\n", ok ? "PASS" : "FAIL", multi ? "multi-clause" : "whole-reading");
+                service->m_pLearning = nullptr;
+                service->m_hwndMsg = nullptr;
+                service->Release();
+                if (receiver) DestroyWindow(receiver);
             }
-            else if (received)
-            {
-                auto* req = reinterpret_cast<PendingDebertaReorderRequest*>(reply.lParam);
-                const auto& result = req->permutedPrefix.empty() ? req->displayed : req->permutedPrefix;
-                ok = result == c.words;
-                delete req;
-            }
-            ++total; failed += !ok;
-            std::printf("%s logged lexical head worker %s\n", ok ? "PASS" : "FAIL", multi ? "multi-clause" : "whole-reading");
-            service->m_hwndMsg = nullptr;
-            service->Release();
-            if (receiver) DestroyWindow(receiver);
         }
     }
     for (const std::wstring sequence : {L"ka", L"sha", L"no"})
@@ -1452,18 +1685,48 @@ static int Run()
         service->m_pComposition = nullptr;
         service->Release();
     }
-    for (const auto& [romaji, expected] : MisconversionCases())
     {
+        LearningStore writer, reader;
         CCandidateWindow candidates;
         Composition composition;
         auto* service = new CTextService();
         service->m_pCandWnd = &candidates;
         service->m_pComposition = &composition;
+        service->m_pLearning = &reader;
         service->InitMessageWindow();
-        service->m_romajiBuffer = romaji;
-        service->TryConvertAsync(&input);
-        const auto shown = service->InBunsetsuMode() ? bunsetsu::JoinSelected(service->m_bunsetsuList) : candidates.GetSelected();
-        const bool ok = shown == expected && service->m_lastCommittedText.empty() && composition.endCount == 0 && service->m_romajiBuffer == romaji;
+        const AppContext source{L"editor.exe", L"Editor", L""};
+        const AppContext other{L"notes.exe", L"Notes", L""};
+        const auto convert = [&]() {
+            service->m_romajiBuffer = L"siryou";
+            service->TryConvertAsync(&input);
+            return candidates.GetCandidates();
+        };
+        bool ok = SUCCEEDED(writer.Record(L"しりょう", L"死霊", source));
+        auto words = convert();
+        ok = ok && !words.empty() && words.front() == L"死霊" &&
+            std::find(words.begin(), words.end(), L"資料") != words.end();
+        ok = ok && SUCCEEDED(writer.Record(L"しりょう", L"資料", other)) &&
+            SUCCEEDED(writer.Blacklist(L"しりょう", L"死霊"));
+        words = convert();
+        ok = ok && !words.empty() && words.front() == L"資料" &&
+            std::find(words.begin(), words.end(), L"死霊") == words.end();
+        ++total; failed += !ok;
+        std::printf("%s shared correction and exclusion apply to learned SKK alternatives\n", ok ? "PASS" : "FAIL");
+        ok = SUCCEEDED(writer.Record(L"をおくりだした", L"を送出した", source));
+        const auto [phrase, intact] = InitialCandidate(input, L"wookuridashita", {}, nullptr, nullptr, &reader);
+        ok = ok && intact && phrase == L"を送出した";
+        ++total; failed += !ok;
+        std::printf("%s shared phrase correction survives a leading particle\n", ok ? "PASS" : "FAIL");
+        service->UninitMessageWindow();
+        service->m_pLearning = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->m_pComposition = nullptr;
+        service->Release();
+    }
+    for (const auto& [romaji, expected] : MisconversionCases())
+    {
+        const auto [shown, intact] = InitialCandidate(input, romaji);
+        const bool ok = shown == expected && intact;
         ++total; failed += !ok;
         std::printf("%s misconversion actual conversion path reading-romaji-chars=%zu %ls\n", ok ? "PASS" : "FAIL", romaji.size(), romaji.c_str());
         if (!ok)
@@ -1471,8 +1734,6 @@ static int Run()
             for (wchar_t ch : shown) std::printf(" U+%04X", static_cast<unsigned>(ch));
             std::puts("");
         }
-        service->UninitMessageWindow();
-        service->m_pCandWnd = nullptr; service->m_pComposition = nullptr; service->Release();
     }
     std::printf("Total: %d run, %d failed\n", total, failed);
     return failed ? 1 : 0;
@@ -1481,6 +1742,12 @@ static int Run()
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--sample-input") return FkeyConversionTest::SampleInput();
+    if (argc == 2 && std::string(argv[1]) == "--sample-coverage") return FkeyConversionTest::SampleInput(true);
+    if (argc == 2 && std::string(argv[1]) == "--sample-profile") return FkeyConversionTest::SampleInput(true, true);
+#ifdef GENERATIVEIME_TEST_STORE
+    if (argc == 2 && std::string(argv[1]) == "--sample-replay") return FkeyConversionTest::SampleInput(true, false, true);
+#endif
     if (argc > 1 && std::string(argv[1]) == "--prediction-preview") return FkeyConversionTest::Preview();
     return FkeyConversionTest::Run();
 }

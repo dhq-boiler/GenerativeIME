@@ -3,6 +3,7 @@
 #include <chrono>
 #include "../src/GenerativeIME.Tsf/debertaranker.h"
 #include "../src/GenerativeIME.Tsf/contextranking.h"
+#include "../src/GenerativeIME.Tsf/contextscoring.h"
 #include "../src/GenerativeIME.Tsf/continuationranking.h"
 #include "../src/GenerativeIME.Tsf/dictionarycontext.h"
 HINSTANCE g_hInst = nullptr;
@@ -31,6 +32,63 @@ int main()
     };
     const wchar_t* readings[] = {L"しりょう", L"しりょう", L"はいか", L"いしょく", L"かいぎ", L"しりょう", L"じこ", L"じこ", L"きー", L"きー", L"あきた", L"あきた", L"ようそ", L"つぎの", L"この"};
     int failures = 0;
+    static_assert(std::size(readings) == 15);
+    if (cases.size() != std::size(readings)) return 1;
+    MecabAnalyzer::GetGlobal();
+    for (bool raw : {false, true})
+    for (bool withLearning : {false, true})
+    {
+        std::printf("profile source=%s\n", raw ? "skk" : "fixture+skk");
+        size_t hits[2][3]{}, scoredCases = 0, gained = 0, lost = 0;
+        std::vector<double> elapsed[2];
+        for (size_t i = 0; i < cases.size(); ++i)
+        {
+            const auto& c = cases[i];
+            auto words = raw ? std::vector<std::wstring>{} : c.candidates;
+            for (const auto& word : SkkDictionary::GetGlobal()->Lookup(readings[i]))
+                if (words.size() < 16 && std::find(words.begin(), words.end(), word) == words.end())
+                    words.push_back(word);
+            const auto ctx = contextranking::SentenceContext(c.prev, c.next);
+            dictionarycontext::PreferredCandidate(ctx.first, readings[i], words,
+                MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+            size_t ranks[2]{};
+            for (int mode = 0; mode <= 1; ++mode)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const auto compound = dictionarycontext::PreferredCandidate(ctx.first, readings[i], words,
+                    MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+                bool scored = false;
+                auto ranked = compound.empty() && contextscoring::Eligible(readings[i], words, ctx.first, ctx.second)
+                    ? contextscoring::Rank(mode ? ranker : nullptr, words, withLearning && !words.empty() ? words.front() : L"",
+                        ctx.first, ctx.second, scored)
+                    : contextranking::PreferKatakana(dictionarycontext::Promote(words, compound));
+                elapsed[mode].push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count());
+                scoredCases += scored;
+                if (!std::is_permutation(words.begin(), words.end(), ranked.begin(), ranked.end())) ++failures;
+                const auto found = std::find(ranked.begin(), ranked.end(), c.expected);
+                const auto rank = found == ranked.end() ? size_t{999} : size_t(found - ranked.begin() + 1);
+                ranks[mode] = rank;
+                hits[mode][0] += rank == 1;
+                hits[mode][1] += rank <= 3;
+                hits[mode][2] += rank <= 10;
+            }
+            gained += ranks[0] != 1 && ranks[1] == 1;
+            lost += ranks[0] == 1 && ranks[1] != 1;
+            std::printf("profile case=%zu learned=%d size=%zu rank=%zu->%zu\n", i, withLearning, words.size(), ranks[0], ranks[1]);
+        }
+        for (int mode = 0; mode <= 1; ++mode)
+        {
+            auto& times = elapsed[mode];
+            std::sort(times.begin(), times.end());
+            std::printf("profile learned=%d model=%d n=%zu top1=%zu top3=%zu top10=%zu p95=%.3fms\n",
+                withLearning, mode, cases.size(), hits[mode][0], hits[mode][1], hits[mode][2],
+                times[(times.size() * 95 + 99) / 100 - 1]);
+        }
+        std::printf("profile scored=%zu gained=%zu lost=%zu\n", scoredCases, gained, lost);
+        if (!scoredCases) ++failures;
+        if (!raw && (!gained || lost)) ++failures;
+    }
     size_t continuationTests = 0;
     auto* continuation = ContinuationRanker::GetGlobal();
     const std::vector<Case> continuationCases = {

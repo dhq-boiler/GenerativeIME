@@ -3936,6 +3936,103 @@ TEST(misconversion_preparatory_and_desiderative_expressions_keep_kana)
     }
 }
 
+TEST(markdown_noun_boundaries_and_context_preserve_other_candidates)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"けんげんりれき", L"権限履歴"}, {L"かんりしゃの", L"管理者の"},
+        {L"しんきしゅとく", L"新規取得"}, {L"ないぶねっとわーく", L"内部ネットワーク"},
+        {L"けんさくらんに", L"検索欄に"}, {L"こうかいしたかだい", L"公開した課題"},
+        {L"いちらんからついせきする", L"一覧から追跡する"},
+        {L"まちの", L"町の"}, {L"そつぎょういらい", L"卒業以来"},
+        {L"するとき", L"するとき"}, {L"さしもどしときに", L"差し戻し時に"},
+        {L"もぎかんきょう", L"模擬環境"}, {L"のこんきょ", L"の根拠"},
+        {L"はいしんちゅうの", L"配信中の"}, {L"しけんごは", L"試験後は"},
+        {L"じっそうずみの", L"実装済みの"}, {L"どうにゅうごの", L"導入後の"},
+        {L"ぽーとをしょうごうし", L"ポートを照合し"}, {L"さいしんにこうしん", L"最新に更新"},
+        {L"こうしん", L"亢進"}, {L"しょうごう", L"称号"},
+        {L"りようできない", L"利用できない"}, {L"じっそうによる", L"実装による"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        std::wstring covered;
+        for (const auto& part : parts) covered += part.reading;
+        EXPECT_EQ_W(covered, reading);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), expected);
+    }
+    for (const auto& [reading, alternate] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"しょうめいしょのこうしん", L"亢進"}, {L"りようできない", L"出来"},
+        {L"へんこうなし", L"梨"}, {L"けんしょうたいしょう", L"懸賞"},
+        {L"かくにんまち", L"町"}, {L"りれきしょうかい", L"紹介"},
+        {L"したあとに", L"跡"}, {L"するとき", L"時"},
+        {L"じっそうずみの", L"墨"}, {L"はいしんちゅうの", L"肺真鍮"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_TRUE(std::any_of(parts.begin(), parts.end(), [&](const auto& part) {
+            return std::find(part.candidates.begin(), part.candidates.end(), alternate) != part.candidates.end();
+        }));
+    }
+}
+
+TEST(sahen_recovery_keeps_particles_progressives_and_alternative_spellings)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"しょうにんは", L"承認は"}, {L"きょかちいき", L"許可地域"},
+        {L"している", L"している"}, {L"けんたいはごうせい", L"検体は合成"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        std::wstring covered;
+        for (const auto& part : parts) covered += part.reading;
+        EXPECT_EQ_W(covered, reading);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), expected);
+    }
+    const auto forms = bunsetsu::MergeMecabVerbForms(L"こうしんする", *m, d->Lookup(L"こうしんする"), d);
+    EXPECT_TRUE(!forms.empty());
+    if (!forms.empty()) EXPECT_EQ_W(forms.front(), L"更新する");
+    EXPECT_TRUE(std::find(forms.begin(), forms.end(), L"亢進する") != forms.end());
+    EXPECT_TRUE(std::find(forms.begin(), forms.end(), L"行進する") != forms.end());
+}
+
+TEST(in_progress_compounds_keep_their_boundary_before_desu)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"たいおうちゅう", L"対応中"}, {L"たすくちゅう", L"タスク中"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading + L"です", *m, d);
+        EXPECT_TRUE(parts.size() == 2);
+        if (!parts.empty()) EXPECT_EQ_W(parts.front().reading, reading);
+        EXPECT_EQ_W(bunsetsu::JoinSelected(parts), expected + L"です");
+    }
+}
+
+TEST(auxiliary_kureru_and_modal_you_keep_kana_and_offer_kanji)
+{
+    auto* m = MecabAnalyzer::GetGlobal();
+    auto* d = SkkDictionary::GetGlobal();
+    EXPECT_TRUE(m && m->IsReady() && d && d->IsLoaded());
+    for (const auto& [reading, expected] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"きいてくれる", L"聞いてくれる"}, {L"たべてくれた", L"食べてくれた"},
+        {L"たべるように", L"食べるように"}, {L"たべるような", L"食べるような"},
+        {L"くれる", L"呉れる"}, {L"うちゅう", L"宇宙"}})
+        EXPECT_EQ_W(bunsetsu::JoinSelected(bunsetsu::SplitMecab(reading, *m, d)), expected);
+
+    for (const auto& [reading, alternate] : std::vector<std::pair<std::wstring, std::wstring>>{
+        {L"きいてくれる", L"呉れる"}, {L"たべるように", L"用"}})
+    {
+        const auto parts = bunsetsu::SplitMecab(reading, *m, d);
+        EXPECT_TRUE(std::any_of(parts.begin(), parts.end(), [&](const auto& part) {
+            return std::find(part.candidates.begin(), part.candidates.end(), alternate) != part.candidates.end();
+        }));
+    }
+}
+
 TEST(misconversion_verb_endings_do_not_become_loanwords)
 {
     auto* m = MecabAnalyzer::GetGlobal();

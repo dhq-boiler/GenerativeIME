@@ -34,6 +34,8 @@ struct MecabMorpheme
     // this to tell godan る-verbs (取る → 取った) apart from ichidan
     // る-verbs (見る → 見た), which the surface alone can't distinguish.
     std::wstring cType;
+    bool canTakeSuru = false;
+    bool restoredSahen = false;
 };
 
 // Thin wrapper around mecab::Model / mecab::Tagger configured to load the
