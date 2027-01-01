@@ -402,8 +402,9 @@ namespace
 
 }
 
-CTextService::CTextService()
+CTextService::CTextService(CandidateUpdates updates)
     : m_cRef(1)
+      , m_candidateUpdates(updates)
       , m_pThreadMgr(nullptr)
       , m_tfClientId(TF_CLIENTID_NULL)
       , m_pComposition(nullptr)
@@ -574,11 +575,6 @@ STDMETHODIMP CTextService::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClien
         MecabAnalyzer::GetGlobal();
         OutputDebugStringW(L"[GenerativeIME] dict warmup complete\n");
     }).detach();
-
-    // Same idea for DeBERTa: touch the singleton now so model I/O and ORT
-    // session init happen before the first StartDebertaReorderAsync worker
-    // needs them (~50-100ms cold path).
-    // Prediction loads the model only after enough field context exists.
 
     {
         wchar_t buf[128];
@@ -1081,17 +1077,21 @@ bool CTextService::TrySplitLeadingParticle(ITfContext* pContext, const std::wstr
     return true;
 }
 
-void CTextService::DebertaReorder(const std::wstring& reading,
-                                  std::vector<std::wstring>& cands,
-                                  const std::wstring& prev,
-                                  const std::wstring& next)
+void CTextService::PrepareInitialCandidates(const std::wstring& reading,
+                                            std::vector<std::wstring>& words, size_t count)
 {
-    cands = contextranking::PreferKatakana(cands);
-    if (cands.size() < 2) return;
-    const auto context = contextranking::SentenceContext(prev, next);
-    const auto compound = dictionarycontext::PreferredCandidate(context.first, reading, cands, MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
-    if (!compound.empty()) { cands = contextranking::PreferKatakana(dictionarycontext::Promote(cands, compound)); return; }
-
+    if (m_candidateUpdates != CandidateUpdates::Fixed || count < 2 || count > words.size()) return;
+    // Mask and alphabet variants after the dictionary prefix must keep their positions.
+    std::vector<std::wstring> prefix(words.begin(), words.begin() + count);
+    const auto prev = contextranking::Context(m_docContext, m_recentContext).first;
+    if (!prev.empty())
+    {
+        const auto compound = dictionarycontext::PreferredCandidate(prev, reading, prefix,
+            MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+        if (!compound.empty()) prefix = dictionarycontext::Promote(prefix, compound);
+    }
+    prefix = contextranking::PreferKatakana(prefix);
+    std::move(prefix.begin(), prefix.end(), words.begin());
 }
 
 static void AvoidExcludedPhrase(std::vector<Bunsetsu>& parts, LearningStore* learning)
@@ -1430,6 +1430,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
             // 「w→🇼」 doesn't lock the other forms out of reach.
             for (auto& lv : symbols::LetterVariants(reading)) addUnique(std::move(lv));
             m_lastReading = reading;
+            PrepareInitialCandidates(reading, cands, reorderable);
             m_pCandWnd->SetCandidates(cands);
             CaptureConversionEvent(L"proposal", L"learning_skk_mecab");
             m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
@@ -1501,6 +1502,7 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     cands.push_back(std::move(a));
             }
             m_lastReading = reading;
+            PrepareInitialCandidates(reading, cands, reorderable);
             m_pCandWnd->SetCandidates(cands);
             CaptureConversionEvent(L"proposal", L"document_vocabulary_skk");
             m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
@@ -1714,26 +1716,17 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                     skkHits.push_back(std::move(a));
             }
             m_lastReading = reading;
+            PrepareInitialCandidates(reading, skkHits, debertaReorderable);
             m_pCandWnd->SetCandidates(skkHits);
             CaptureConversionEvent(L"proposal", L"skk_mecab_learning");
             m_pCandWnd->ShowForRange(QueryCandidateAnchorRect(pContext));
             ApplyCandidateSelection(pContext);
 
-            // Fire async DeBERTa MLM rerank over the SKK prefix. Replaces
-            // the old sync DebertaReorder here — the ONNX cold path can
-            // spike into the tens of ms, which we don't want to eat on the
-            // message-pump thread. The handler swaps the visible list to
-            // (permuted-prefix + original-tail) on arrival if still valid.
             if (debertaReorderable >= 2)
             {
                 StartDebertaReorderAsync(pContext, reading, skkHits, debertaReorderable);
             }
 
-            // Kick off an async context-aware reorder when there's something
-            // to reorder. The candidate window stays usable in the meantime;
-            // The old Ollama context-aware reorder fired here as a second
-            // async pass; the DeBERTa StartDebertaReorderAsync above now
-            // covers this role. No Ollama call, no seq-race with DeBERTa.
             return;
         }
 
@@ -1836,12 +1829,9 @@ void CTextService::TryConvertAsync(ITfContext* pContext)
                                    ? L"(none)"
                                    : parts[0].candidates[0].c_str());
                     OutputDebugStringW(logbuf);
-                    // Show the SKK-ordered list synchronously, then fire
-                    // async DeBERTa rerank. No mask/acronym tail here (this
-                    // branch only fires for a MeCab single-morpheme, whole-
-                    // reading input), so the whole list is reorder-eligible.
                     if (m_pLearning)
                         parts[0].candidates = m_pLearning->Reorder(reading, parts[0].candidates, true);
+                    PrepareInitialCandidates(reading, parts[0].candidates, parts[0].candidates.size());
                     m_pCandWnd->SetCandidates(parts[0].candidates);
                     CaptureConversionEvent(L"proposal", L"mecab_skk_learning");
                     if (parts[0].candidates.size() >= 2)
@@ -1992,6 +1982,7 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
                                             const std::wstring& prev,
                                             const std::wstring& next)
 {
+    if (m_candidateUpdates != CandidateUpdates::LivePreview) return;
     if (!m_hwndMsg || reorderableCount < 2 || reorderableCount > displayed.size())
         return;
 
@@ -2036,6 +2027,7 @@ void CTextService::StartDebertaReorderAsync(ITfContext* pContext,
 
 void CTextService::HandleDebertaReorderDone(PendingDebertaReorderRequest* pending)
 {
+    if (m_candidateUpdates != CandidateUpdates::LivePreview) { delete pending; return; }
     if (!pending) return;
     auto context = pending->seq == m_debertaSeq ? std::move(m_wordContext) : nullptr;
     if (!pending->tfContext && context)
@@ -2257,6 +2249,7 @@ static std::wstring ClauseCompound(const std::wstring& prev, const Bunsetsu& par
 
 void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 {
+    if (m_candidateUpdates != CandidateUpdates::LivePreview) return;
     if (!m_hwndMsg) return;
     if (m_bunsetsuList.empty()) return;
     // Unknown-word recovery can enter Phase B with one whole-reading clause.
@@ -2331,6 +2324,7 @@ void CTextService::StartBunsetsuDebertaReorderAsync(ITfContext* pContext)
 void CTextService::HandleBunsetsuDebertaReorderDone(
     PendingBunsetsuDebertaReorderRequest* pending)
 {
+    if (m_candidateUpdates != CandidateUpdates::LivePreview) { delete pending; return; }
     if (!pending) return;
     auto context = pending->seq == m_bunsetsuDebertaSeq ? std::move(m_clauseContext) : nullptr;
     if (!pending->tfContext && context)
@@ -2776,8 +2770,15 @@ void CTextService::HandleContextPrediction(PendingContextPrediction* pending)
     if (current && pending->order.size() == pending->words.size())
     {
         std::vector<std::wstring> words, readings;
+        const bool pinFirst = m_candidateUpdates == CandidateUpdates::Fixed && !pending->words.empty();
+        if (pinFirst)
+        {
+            words.push_back(pending->words.front());
+            readings.push_back(pending->readings.front());
+        }
         for (size_t i : pending->order)
         {
+            if (pinFirst && i == 0) continue;
             if (words.size() == contextprediction::kVisibleSize) break;
             words.push_back(pending->words[i]);
             readings.push_back(pending->readings[i]);
@@ -2793,6 +2794,7 @@ void CTextService::HandleContextPrediction(PendingContextPrediction* pending)
 
 void CTextService::StartContinuationRanking(size_t reorderableCount)
 {
+    if (m_candidateUpdates != CandidateUpdates::LivePreview) return;
     const auto previous = continuationranking::Previous(m_docContext);
     if (previous.empty() || !m_continuationMailbox || !m_pCandWnd || m_predictionActive) return;
     const auto mailbox = m_continuationMailbox;
@@ -2845,6 +2847,7 @@ void CTextService::StartContinuationRanking(size_t reorderableCount)
 
 void CTextService::HandleContinuationRanking(PendingContinuationRanking* pending)
 {
+    if (m_candidateUpdates != CandidateUpdates::LivePreview) { delete pending; return; }
     std::unique_ptr<PendingContinuationRanking> req(pending);
     if (!req || req->seq != m_continuationSeq || req->document != m_docContext ||
         req->context != m_predictionContext || req->buffer != m_romajiBuffer || req->reading != m_lastReading ||
@@ -3028,7 +3031,8 @@ void CTextService::ScanDocumentVocab(ITfContext* pContext)
             m_docContext = pre + L"〔入力位置〕" + suf;
     }
 
-    if (!continuationranking::Previous(m_docContext).empty()) ContinuationRanker::Warmup();
+    if (m_candidateUpdates == CandidateUpdates::LivePreview && !continuationranking::Previous(m_docContext).empty())
+        ContinuationRanker::Warmup();
     m_docVocab.clear();
     // Browser fields can share ITfContext; only the current caret slice
     // proves which field owns text. A rolling fallback can leak old topics.
@@ -3239,17 +3243,25 @@ void CTextService::EnterBunsetsuMode(std::vector<Bunsetsu> parts,
     m_predictionReadings.clear();
     if (m_pLearning) AvoidExcludedBoundary(parts, *m_pLearning);
     for (auto& part : parts) ApplyClauseLearning(part, m_pLearning);
+    if (m_candidateUpdates == CandidateUpdates::Fixed)
+    {
+        auto prev = contextranking::Context(m_docContext, m_recentContext).first;
+        for (auto& part : parts)
+        {
+            if (!prev.empty() && !part.selected && part.candidates.size() > 1)
+            {
+                const auto compound = ClauseCompound(prev, part);
+                if (!compound.empty()) part.candidates = dictionarycontext::Promote(part.candidates, compound);
+            }
+            prev += part.Selected();
+            if (prev.size() > 60) prev.erase(0, prev.size() - 60);
+        }
+    }
     AvoidExcludedPhrase(parts, m_pLearning);
     m_bunsetsuList = std::move(parts);
     m_focusedBunsetsu = 0;
     RepaintBunsetsu(pContext);
 
-    // p8-c (2026-09-04): kick off DeBERTa rerank across all bunsetsu now
-    // that the initial candidate window is up. Each bunsetsu is scored
-    // with its neighbors as prev/next context so homophone disambiguation
-    // (感想 vs 乾燥, 虹彩 vs 交際, 肩 vs 硬) actually sees the surrounding
-    // words instead of scoring in a vacuum. Fires once per Phase B entry;
-    // stale replies get dropped by the seq check in the handler.
     StartBunsetsuDebertaReorderAsync(pContext);
 }
 

@@ -39,7 +39,8 @@ class CTextService
 {
     friend struct FkeyConversionTest;
 public:
-    CTextService();
+    enum class CandidateUpdates { Fixed, LivePreview };
+    explicit CTextService(CandidateUpdates updates = CandidateUpdates::Fixed);
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -111,28 +112,11 @@ private:
     bool CanSplitWholeReading() const;
     bool CanAcceptInput(ITfContext* context) const;
     void DiscardUnattachedInput();
-    // Main "convert current composition" entry point (Space key, 変換 key,
-    // reconvert). Runs the SKK / MeCab / mask / acronym / Phase B pipeline
-    // synchronously, then fires the async DeBERTa reranker to refine the
-    // candidate order once the model returns.
     void TryConvertAsync(ITfContext* pContext);
+    void PrepareInitialCandidates(const std::wstring& reading,
+                                  std::vector<std::wstring>& words, size_t count);
 
-    // DeBERTa v2 tiny (masked LM) rerank hook. If the ranker singleton is
-    // ready and `cands` has >=2 entries, computes a pseudo-log-likelihood
-    // score for each candidate under `prev` / `next` context and stable-
-    // sorts `cands` descending by score. No-op otherwise (missing model,
-    // singleton not initialized, empty batch). Called synchronously —
-    // typical latency is ~10ms on tiny + CPU for 5 candidates. Kept as an
-    // internal helper; the two live call sites use the async wrapper
-    // below to avoid stalling the message pump on the occasional cold
-    // ONNX Runtime latency spike.
-    void DebertaReorder(const std::wstring& reading,
-                        std::vector<std::wstring>& cands,
-                        const std::wstring& prev = L"",
-                        const std::wstring& next = L"");
-
-    // Model proposals belong in the prediction popup; automatic conversion
-    // refinement accepts dictionary evidence only. Legacy names are private.
+    // Only the diagnostic preview can replace an already displayed conversion.
     void StartDebertaReorderAsync(ITfContext* pContext,
                                   const std::wstring& reading,
                                   const std::vector<std::wstring>& displayed,
@@ -220,6 +204,7 @@ private:
     ITfContext* m_deferredRomajiContext = nullptr;
 
     LONG m_cRef;
+    const CandidateUpdates m_candidateUpdates;
     ITfThreadMgr* m_pThreadMgr;
     TfClientId m_tfClientId;
     std::wstring m_romajiBuffer;

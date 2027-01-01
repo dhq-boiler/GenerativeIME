@@ -474,7 +474,7 @@ static int Preview()
     };
     CCandidateWindow candidates;
     candidates.Create();
-    auto* service = new CTextService();
+    auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
     service->m_pCandWnd = &candidates;
     service->InitMessageWindow();
     PreviewState state{service, &candidates};
@@ -589,7 +589,7 @@ static void TestKankenOrder(int& total, int& failed)
     RecoveryRange range;
     Composition composition;
     composition.range = &range;
-    auto* service = new CTextService();
+    auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
     service->m_pCandWnd = &candidates;
     service->m_pComposition = &composition;
     service->TrackPredictionContext(&input);
@@ -698,6 +698,108 @@ static void TestKankenOrder(int& total, int& failed)
     service->Release();
 }
 
+static void TestFixedCandidates(int& total, int& failed)
+{
+    for (bool clauses : {false, true})
+    for (bool manual : {false, true})
+    {
+        InputContext input;
+        input.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        auto* service = new CTextService();
+        service->m_pComposition = &composition;
+        service->m_pCandWnd = &candidates;
+        service->InitMessageWindow();
+        service->TrackPredictionContext(&input);
+        bool ok = SUCCEEDED(candidates.Create());
+        service->m_docContext = L"変換〔入力位置〕を改善したい。";
+        service->m_docVocab[L"せいど"] = L"制度";
+        service->m_romajiBuffer = clauses ? L"seidowo" : L"seido";
+        service->TryConvertAsync(&input);
+        const auto initial = candidates.GetCandidates();
+        const auto expected = clauses ? L"精度を" : L"精度";
+        ok = ok && candidates.IsVisible() && service->InBunsetsuMode() == clauses &&
+            candidates.GetSelected() == expected && range.text == expected && initial.size() >= 2 &&
+            !service->m_wordContext && !service->m_clauseContext;
+        auto proposal = initial;
+        if (proposal.size() >= 2) std::swap(proposal[0], proposal[1]);
+        const auto writes = range.writes;
+        if (clauses)
+        {
+            auto* reply = new PendingBunsetsuDebertaReorderRequest(service, &input, service->m_bunsetsuDebertaSeq);
+            reply->rankingMethod = L"confirmed_context";
+            reply->readings = {L"せいどを"};
+            reply->snapshotCands = {initial};
+            reply->permutedCands = {proposal};
+            service->HandleBunsetsuDebertaReorderDone(reply);
+        }
+        else
+        {
+            auto* reply = new PendingDebertaReorderRequest(service, &input, L"せいど", L"変換", L"",
+                initial, initial.size(), service->m_debertaSeq);
+            reply->rankingMethod = L"confirmed_context";
+            reply->permutedPrefix = proposal;
+            service->HandleDebertaReorderDone(reply);
+        }
+        auto* result = new PendingContinuationRanking;
+        result->seq = service->m_continuationSeq;
+        result->started = GetTickCount64();
+        result->context = &input;
+        result->document = service->m_docContext;
+        result->buffer = service->m_romajiBuffer;
+        result->reading = service->m_lastReading;
+        result->bunsetsu = clauses;
+        result->readings = {clauses ? L"せいどを" : L"せいど"};
+        result->snapshot = {initial};
+        result->result = {proposal};
+        service->HandleContinuationRanking(result);
+        ok = ok && range.writes == writes && range.text == expected && candidates.GetCandidates() == initial &&
+            candidates.GetSelectedIndex() == 0 && (!clauses || bunsetsu::JoinSelected(service->m_bunsetsuList) == expected);
+        BOOL eaten = FALSE;
+        if (manual)
+        {
+            service->OnKeyDown(&input, VK_DOWN, 0, &eaten);
+            ok = ok && eaten && candidates.GetSelectedIndex() != 0 && range.text != expected &&
+                range.text == candidates.GetSelected();
+        }
+        const auto selected = range.text;
+        service->OnKeyDown(&input, VK_RETURN, 0, &eaten);
+        ok = ok && eaten && service->m_lastCommittedText == selected && composition.endCount == 1;
+        ++total; failed += !ok;
+        std::printf("%s fixed conversion ignores late proposals and commits visible selection clauses=%d manual=%d\n",
+            ok ? "PASS" : "FAIL", clauses, manual);
+        service->UninitMessageWindow();
+        service->m_pComposition = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+        candidates.Destroy();
+    }
+
+    CCandidateWindow candidates;
+    auto* service = new CTextService();
+    service->m_pCandWnd = &candidates;
+    service->m_predictionActive = true;
+    service->m_romajiBuffer = L"se";
+    service->m_predictionWords = {L"制度", L"正", L"精度"};
+    service->m_predictionReadings = {L"せいど", L"せい", L"せいどこうじょう"};
+    candidates.Create();
+    candidates.SetCandidates(service->m_predictionWords);
+    candidates.ShowAt({20, 20});
+    service->HandleContextPrediction(new PendingContextPrediction{service->m_predictionSeq, L"se",
+        service->m_predictionWords, service->m_predictionReadings, L"変換", L"", {2, 0, 1}});
+    const bool ok = candidates.GetSelected() == L"制度" && !service->m_compositionConverted &&
+        candidates.GetCandidates() == std::vector<std::wstring>{L"制度", L"精度", L"正"} &&
+        service->m_predictionReadings == std::vector<std::wstring>{L"せいど", L"せいどこうじょう", L"せい"};
+    ++total; failed += !ok;
+    std::printf("%s prediction retains the first word and its reading when ranking alternatives\n", ok ? "PASS" : "FAIL");
+    service->m_pCandWnd = nullptr;
+    service->Release();
+    candidates.Destroy();
+}
+
 static void TestJoinedExclusion(int& total, int& failed)
 {
     wchar_t temp[MAX_PATH]{}, guid[40]{};
@@ -783,7 +885,7 @@ static void TestJoinedExclusion(int& total, int& failed)
         Composition composition;
         composition.range = &range;
         CCandidateWindow candidates;
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pComposition = &composition;
         service->m_pCandWnd = &candidates;
         service->m_pLearning = &reader;
@@ -1175,7 +1277,7 @@ static int Run()
         composition.range = &range;
         CCandidateWindow candidates;
         candidates.Create();
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->m_pComposition = &composition;
         service->InitMessageWindow();
@@ -1413,7 +1515,7 @@ static int Run()
     for (bool multi : {false, true})
     {
         HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_hwndMsg = receiver;
         if (multi)
         {
@@ -1453,7 +1555,7 @@ static int Run()
     for (bool multi : {false, true})
     {
         HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_hwndMsg = receiver;
         const std::vector<std::wstring> words = {L"Computer", L"computer", L"コンピューター"};
         if (multi)
@@ -1515,7 +1617,7 @@ static int Run()
             for (bool multi : {false, true})
             {
                 HWND receiver = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-                auto* service = new CTextService();
+                auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
                 service->m_hwndMsg = receiver;
                 service->m_docContext = std::wstring(c.prev) + L"〔入力位置〕";
                 if (withLearning) service->m_pLearning = &reader;
@@ -1833,7 +1935,7 @@ static int Run()
         candidates.SetCandidates({L"制度", L"精度"});
         candidates.SetPredictionLabel(false);
         candidates.ShowAt({20, 20});
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->m_predictionActive = true;
         service->m_romajiBuffer = L"se";
@@ -1880,7 +1982,7 @@ static int Run()
     {
         CCandidateWindow candidates;
         candidates.Create(); candidates.SetCandidates({L"死霊", L"資料"}); candidates.ShowAt({20, 20});
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->InitMessageWindow();
         service->m_predictionActive = true;
@@ -1919,7 +2021,7 @@ static int Run()
     {
         CCandidateWindow candidates;
         candidates.Create(); candidates.SetCandidates({L"勧めよう", L"進めよう"}); candidates.ShowAt({20, 20});
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->m_compositionConverted = true;
         service->m_docContext = L"設計と実装を〔入力位置〕";
@@ -1961,7 +2063,7 @@ static int Run()
     {
         CCandidateWindow candidates;
         candidates.Create(); candidates.SetCandidates({L"勧めよう", L"進めよう"}); candidates.ShowAt({20, 20});
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->m_compositionConverted = true;
         service->m_docContext = L"直前の文章〔入力位置〕";
@@ -1998,7 +2100,7 @@ static int Run()
         ContinuationRanker::GetGlobal();
         CCandidateWindow candidates;
         candidates.Create(); candidates.SetCandidates({L"勧めよう", L"進めよう", L"薦めよう", L"すすめよう"}); candidates.ShowAt({20, 20});
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->InitMessageWindow();
         service->m_compositionConverted = true;
@@ -2032,7 +2134,7 @@ static int Run()
         composition.range = &range;
         CCandidateWindow candidates;
         candidates.Create();
-        auto* service = new CTextService();
+        auto* service = new CTextService(CTextService::CandidateUpdates::LivePreview);
         service->m_pCandWnd = &candidates;
         service->m_pComposition = &composition;
         service->InitMessageWindow();
@@ -2192,6 +2294,7 @@ static int Run()
             std::puts("");
         }
     }
+    TestFixedCandidates(total, failed);
     TestJoinedExclusion(total, failed);
     std::printf("Total: %d run, %d failed\n", total, failed);
     return failed ? 1 : 0;
