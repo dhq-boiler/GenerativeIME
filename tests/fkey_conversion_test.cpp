@@ -1143,6 +1143,38 @@ static int Run()
         ++total; failed += !ok;
         std::printf("%s shrinking with a remaining particle keeps noun learning\n", ok ? "PASS" : "FAIL");
 
+        for (bool grow : {true, false})
+        {
+            if (grow) service->EnterBunsetsuMode({{L"へんかんせいど", {L"変換精度"}}, {L"を", {L"を"}}}, nullptr);
+            else service->EnterBunsetsuMode({{L"へんかんせいどとは", {L"変換精度とは"}}}, nullptr);
+            service->ResizeFocusedBunsetsu(grow ? 1 : -1, nullptr);
+            const auto& compound = service->m_bunsetsuList.front();
+            const std::wstring suffix = grow ? L"を" : L"と";
+            ok = compound.Selected() == L"変換精度" + suffix &&
+                 std::find(compound.candidates.begin(), compound.candidates.end(), L"変換制度" + suffix) ==
+                    compound.candidates.end();
+            ++total; failed += !ok;
+            std::printf("%s compound keeps constituent exclusions on resize grow=%d\n", ok ? "PASS" : "FAIL", grow);
+        }
+        auto homophones = bunsetsu::SplitMecab(L"こうしょうを", *MecabAnalyzer::GetGlobal(), SkkDictionary::GetGlobal());
+        ok = homophones.size() == 2 && homophones.front().candidates.size() > 15;
+        if (ok)
+        {
+            const auto deep = homophones.front().candidates[15];
+            ok = SUCCEEDED(writer.Record(L"こうしょう", deep, editor));
+            service->EnterBunsetsuMode({homophones.front(), homophones.back()}, nullptr);
+            service->ResizeFocusedBunsetsu(+1, nullptr);
+            ok = ok && service->m_bunsetsuList.front().Selected() == deep + L"を";
+        }
+        ++total; failed += !ok;
+        std::printf("%s resize ranks learned homophones before truncation\n", ok ? "PASS" : "FAIL");
+        ok = SUCCEEDED(writer.Record(L"さんどろーね", L"サンドローネ", editor));
+        service->EnterBunsetsuMode({{L"さんどろーね", {L"サンドローネ"}}, {L"を", {L"を"}}}, nullptr);
+        service->ResizeFocusedBunsetsu(+1, nullptr);
+        ok = ok && service->m_bunsetsuList.front().Selected() == L"サンドローネを";
+        ++total; failed += !ok;
+        std::printf("%s resize preserves a learned multi-morpheme name\n", ok ? "PASS" : "FAIL");
+
         service->LeaveBunsetsuMode();
         ok = SUCCEEDED(candidates.Create()) && SUCCEEDED(writer.BlacklistBoundary(L"にもどすと", {1}));
         service->m_romajiBuffer = L"nimodosuto";
@@ -1205,6 +1237,35 @@ static int Run()
             std::find(alternatives.begin(), alternatives.end(), L"歩く") == alternatives.end();
         ++total; failed += !ok;
         std::printf("%s single verb respects another editor's exclusion\n", ok ? "PASS" : "FAIL");
+        const auto excludeWhole = [&](const std::wstring& reading, const std::wstring& keys,
+                                      const std::wstring& surface, const std::vector<size_t>& ends) {
+            service->LeaveBunsetsuMode();
+            if (FAILED(writer.Record(reading, surface, editor))) return false;
+            service->m_romajiBuffer = keys;
+            service->TryConvertAsync(&input);
+            BOOL handled = FALSE;
+            const bool removed = saved && !service->InBunsetsuMode() && candidates.GetSelected() == surface &&
+                SetKeyboardState(shift) && SUCCEEDED(service->OnKeyDown(&input, VK_DELETE, 0, &handled)) && handled;
+            if (saved) SetKeyboardState(original);
+            const bool boundary = writer.IsBoundaryBlacklisted(reading, ends);
+            service->m_romajiBuffer = keys;
+            service->TryConvertAsync(&input);
+            std::vector<size_t> actual;
+            size_t pos = 0;
+            for (const auto& part : service->m_bunsetsuList)
+            {
+                if (pos) actual.push_back(pos);
+                pos += part.reading.size();
+            }
+            return removed && writer.IsBlacklisted(reading, surface) && !boundary &&
+                pos == reading.size() && actual == ends && bunsetsu::JoinSelected(service->m_bunsetsuList) != surface;
+        };
+        ok = excludeWhole(L"せいどを", L"seidowo", L"制度を", {});
+        ++total; failed += !ok;
+        std::printf("%s excluding a whole spelling preserves the grouped particle\n", ok ? "PASS" : "FAIL");
+        ok = excludeWhole(L"かいぎのしりょう", L"kaiginosiryou", L"会議の死霊", {4});
+        ++total; failed += !ok;
+        std::printf("%s excluding a whole spelling leaves unseen boundaries alone\n", ok ? "PASS" : "FAIL");
         candidates.Destroy();
         service->UninitMessageWindow();
         service->m_pLearning = nullptr;

@@ -2117,27 +2117,34 @@ static void ApplyClauseLearning(Bunsetsu& part, LearningStore* store)
 }
 
 static Bunsetsu RebuildClause(const std::wstring& reading, MecabAnalyzer* analyzer,
-    SkkDictionary* skk, bool automatic = false)
+    SkkDictionary* skk, LearningStore* learning, bool automatic = false)
 {
-    auto result = bunsetsu::MakeBunsetsuFromReading(reading, analyzer, skk);
-    if (!analyzer || !analyzer->IsReady() || reading.size() < 2) return result;
+    const auto literal = [&] { return bunsetsu::MakeBunsetsuFromReading(reading, analyzer, skk); };
+    if (!analyzer || !analyzer->IsReady() || reading.size() < 2) return literal();
 
-    auto groups = bunsetsu::GroupIntoBunsetsu(
-        bunsetsu::SplitMecab(reading, *analyzer, skk), *analyzer, skk);
-    if (groups.empty()) return result;
+    // Grouping caps alternatives per morpheme, so learned picks must move up first.
+    auto groups = GroupForConversion(reading, bunsetsu::SplitMecab(reading, *analyzer, skk),
+                                     analyzer, skk, learning);
+    if (groups.empty()) return literal();
     std::wstring reconstructed;
     for (const auto& group : groups) reconstructed += group.reading;
-    if (reconstructed != reading) return result;
+    if (reconstructed != reading) return literal();
 
     // A manual resize may span several natural clauses. Keep its requested extent.
     if (groups.size() == 1 && groups.front().contentLength)
     {
         auto& grouped = groups.front();
-        for (const auto& word : result.candidates)
-            if (std::find(grouped.candidates.begin(), grouped.candidates.end(), word) == grouped.candidates.end())
+        // The unfiltered MeCab join can reintroduce an excluded constituent.
+        const auto append = [&](const std::wstring& word) {
+            if (!word.empty() && std::find(grouped.candidates.begin(), grouped.candidates.end(), word) == grouped.candidates.end())
                 grouped.candidates.push_back(word);
+        };
+        append(ToFullKatakana(reading));
+        if (skk && skk->HasDirectEntry(reading))
+            for (const auto& word : skk->Lookup(reading)) append(word);
         return std::move(grouped);
     }
+    auto result = literal();
     if (automatic)
     {
         const auto surface = bunsetsu::JoinSelected(groups);
@@ -2170,7 +2177,7 @@ static void AvoidExcludedBoundary(std::vector<Bunsetsu>& parts, LearningStore& s
         if (store.IsBoundaryBlacklisted(reading, alternative)) continue;
         const auto merged = parts[i - 1].reading + parts[i].reading;
         const auto surface = parts[i - 1].Selected() + parts[i].Selected();
-        auto replacement = RebuildClause(merged, analyzer, skk, true);
+        auto replacement = RebuildClause(merged, analyzer, skk, &store, true);
         if (!surface.empty() && surface != merged)
         {
             std::erase(replacement.candidates, surface);
@@ -2183,8 +2190,8 @@ static void AvoidExcludedBoundary(std::vector<Bunsetsu>& parts, LearningStore& s
     for (size_t split = reading.size() - 1; split > 0; --split)
     {
         if (store.IsBoundaryBlacklisted(reading, {split})) continue;
-        parts = {RebuildClause(reading.substr(0, split), analyzer, skk, true),
-                 RebuildClause(reading.substr(split), analyzer, skk, true)};
+        parts = {RebuildClause(reading.substr(0, split), analyzer, skk, &store, true),
+                 RebuildClause(reading.substr(split), analyzer, skk, &store, true)};
         return;
     }
     parts = {{reading, {reading}}};
@@ -3592,7 +3599,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
         std::wstring newCur = curReading + nxtReading.substr(0, 1);
         std::wstring newNxt = nxtReading.substr(1);
 
-        Bunsetsu newFocused = RebuildClause(newCur, mecab, skk);
+        Bunsetsu newFocused = RebuildClause(newCur, mecab, skk, m_pLearning);
         ApplyClauseLearning(newFocused, m_pLearning);
         if (newNxt.empty())
         {
@@ -3602,7 +3609,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
         }
         else
         {
-            auto rebuilt = RebuildClause(newNxt, mecab, skk);
+            auto rebuilt = RebuildClause(newNxt, mecab, skk, m_pLearning);
             ApplyClauseLearning(rebuilt, m_pLearning);
             m_bunsetsuList[m_focusedBunsetsu + 1] = std::move(rebuilt);
         }
@@ -3625,7 +3632,7 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
             newNxt.push_back(moved);
             newNxt += nxtReading;
             m_bunsetsuList[m_focusedBunsetsu + 1] =
-                RebuildClause(newNxt, mecab, skk);
+                RebuildClause(newNxt, mecab, skk, m_pLearning);
         }
         else
         {
@@ -3636,10 +3643,10 @@ void CTextService::ResizeFocusedBunsetsu(int delta, ITfContext* pContext)
             // very end instead of holding a reference across this call.
             Bunsetsu tail;
             tail.reading = std::wstring(1, moved);
-            tail = RebuildClause(tail.reading, mecab, skk);
+            tail = RebuildClause(tail.reading, mecab, skk, m_pLearning);
             m_bunsetsuList.push_back(std::move(tail));
         }
-        m_bunsetsuList[m_focusedBunsetsu] = RebuildClause(newCur, mecab, skk);
+        m_bunsetsuList[m_focusedBunsetsu] = RebuildClause(newCur, mecab, skk, m_pLearning);
         ApplyClauseLearning(m_bunsetsuList[m_focusedBunsetsu], m_pLearning);
         ApplyClauseLearning(m_bunsetsuList[m_focusedBunsetsu + 1], m_pLearning);
     }
@@ -5630,8 +5637,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         std::wstring headR = m_lastReading.substr(0, cut);
         std::wstring tailR = m_lastReading.substr(cut);
         std::vector<Bunsetsu> parts;
-        parts.push_back(RebuildClause(headR, mecab, skk));
-        parts.push_back(RebuildClause(tailR, mecab, skk));
+        parts.push_back(RebuildClause(headR, mecab, skk, m_pLearning));
+        parts.push_back(RebuildClause(tailR, mecab, skk, m_pLearning));
         if (m_pLearning)
         {
             for (auto& b : parts)
@@ -5763,6 +5770,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             {
                 const int sel = m_pCandWnd->GetSelectedIndex();
                 auto cur = m_pCandWnd->GetCandidates();
+                // Only the clause UI exposes a partition that the user can reject.
                 // Before navigation, a prediction has a full reading but m_lastReading is still empty.
                 const auto reading = m_predictionActive && sel >= 0 && sel < static_cast<int>(m_predictionReadings.size())
                     ? m_predictionReadings[sel] : m_lastReading;
@@ -5777,40 +5785,6 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                                    L"[GenerativeIME] Blacklist: reading=%s word=%s\n",
                                    reading.c_str(), victim.c_str());
                         OutputDebugStringW(logbuf);
-                    }
-                    // Raw morpheme offsets differ from displayed boundaries after particle grouping.
-                    if (m_pLearning && !m_predictionActive)
-                    {
-                        if (auto* mc = MecabAnalyzer::GetGlobal();
-                            mc && mc->IsReady())
-                        {
-                            auto* sk = SkkDictionary::GetGlobal();
-                            auto parts = bunsetsu::SplitMecab(reading, *mc, sk);
-                            if (parts.size() >= 2)
-                            {
-                                parts = GroupForConversion(reading, std::move(parts), mc, sk, m_pLearning);
-                                std::vector<size_t> endOffsets;
-                                size_t cum = 0;
-                                for (const auto& p : parts)
-                                {
-                                    cum += p.reading.size();
-                                    endOffsets.push_back(cum);
-                                }
-                                if (!endOffsets.empty()) endOffsets.pop_back();
-                                m_pLearning->BlacklistBoundary(reading, endOffsets);
-                                wchar_t logbuf[260];
-                                std::wstring joined;
-                                for (size_t i = 0; i < endOffsets.size(); ++i)
-                                {
-                                    if (i) joined.push_back(L',');
-                                    joined += std::to_wstring(endOffsets[i]);
-                                }
-                                swprintf_s(logbuf,
-                                           L"[GenerativeIME] BlacklistBoundary (single): reading=%s ends=[%s]\n",
-                                           reading.c_str(), joined.c_str());
-                                OutputDebugStringW(logbuf);
-                            }
-                        }
                     }
                     cur.erase(cur.begin() + sel);
                     const bool prediction = m_predictionActive;
