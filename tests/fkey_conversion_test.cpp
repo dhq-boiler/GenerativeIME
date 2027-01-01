@@ -698,6 +698,77 @@ static void TestKankenOrder(int& total, int& failed)
     service->Release();
 }
 
+static void TestPredictionExclusion(int& total, int& failed)
+{
+    enum class Next { Enter, Continue, Select };
+    BYTE original[256]{};
+    const bool saved = GetKeyboardState(original) != FALSE;
+    for (bool multiple : {false, true})
+    for (bool adopted : {false, true})
+    for (auto next : {Next::Enter, Next::Continue, Next::Select})
+    {
+        if (!multiple && next == Next::Select) continue;
+        InputContext input;
+        input.executeEdits = true;
+        RecoveryRange range;
+        Composition composition;
+        composition.range = &range;
+        CCandidateWindow candidates;
+        LearningStore store, observer;
+        auto* service = new CTextService();
+        service->m_pComposition = &composition;
+        service->m_pCandWnd = &candidates;
+        service->m_pLearning = &store;
+        service->TrackPredictionContext(&input);
+        service->m_imeMode = ImeMode::Hiragana;
+        service->m_romajiBuffer = L"kai";
+        range.text = L"かい";
+        const auto id = std::to_wstring(total);
+        const auto firstReading = L"かいぎ" + id;
+        const auto secondReading = L"かいしゃ" + id;
+        service->m_predictionActive = true;
+        service->m_predictionReadings = {firstReading};
+        service->m_predictionWords = {L"会議"};
+        if (multiple)
+        {
+            service->m_predictionReadings.push_back(secondReading);
+            service->m_predictionWords.push_back(L"会社");
+        }
+        bool ok = SUCCEEDED(candidates.Create());
+        candidates.SetCandidates(service->m_predictionWords);
+        candidates.SetPredictionLabel(false);
+        candidates.ShowAt({20, 20});
+        auto press = [&](WPARAM key, bool shift = false) {
+            BYTE state[256]{};
+            if (shift) state[VK_SHIFT] = state[VK_LSHIFT] = 0x80;
+            BOOL eaten = FALSE;
+            return saved && SetKeyboardState(state) &&
+                SUCCEEDED(service->OnKeyDown(&input, key, 0, &eaten)) && eaten;
+        };
+        if (adopted) ok = ok && press(VK_DOWN) && range.text == L"会議";
+        ok = ok && press(VK_DELETE, true) && observer.IsBlacklisted(firstReading, L"会議") &&
+            range.text == L"かい" && !service->m_compositionConverted && service->m_lastReading.empty() &&
+            candidates.IsVisible() == multiple && service->m_predictionActive == multiple &&
+            candidates.GetCandidates().size() == (multiple ? 1u : 0u) && composition.endCount == 0;
+        if (next == Next::Continue)
+            ok = ok && press('A') && range.text == L"かいあ" && composition.endCount == 0;
+        if (next == Next::Select)
+            ok = ok && press(VK_DOWN) && range.text == L"会社" && service->m_lastReading == secondReading;
+        const std::wstring expected = next == Next::Select ? L"会社" : next == Next::Continue ? L"かいあ" : L"かい";
+        ok = ok && press(VK_RETURN) && range.text == expected && service->m_lastCommittedText == expected &&
+            composition.endCount == 1 && observer.GetFav(secondReading) == (next == Next::Select ? L"会社" : L"");
+        if (saved) SetKeyboardState(original);
+        ++total;
+        failed += !ok;
+        std::printf("%s prediction exclusion multiple=%d adopted=%d next=%d\n",
+                    ok ? "PASS" : "FAIL", multiple, adopted, static_cast<int>(next));
+        service->m_pLearning = nullptr;
+        service->m_pComposition = nullptr;
+        service->m_pCandWnd = nullptr;
+        service->Release();
+    }
+}
+
 static void TestResizeCommit(int& total, int& failed)
 {
     BYTE original[256]{};
@@ -907,6 +978,7 @@ static int Run()
     TestCandidatePlacement(total, failed);
     TestKankenOrder(total, failed);
     TestResizeCommit(total, failed);
+    TestPredictionExclusion(total, failed);
     // EQ: raw input, whole-reading candidate, and multi-clause candidates.
     // ST: each F6-F10 form followed by Enter or the implicit commit handler.
     for (int mode = 0; mode < 3; ++mode)

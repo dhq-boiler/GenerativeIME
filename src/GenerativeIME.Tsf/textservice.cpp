@@ -5812,29 +5812,39 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                             }
                         }
                     }
-                    if (m_predictionActive)
+                    cur.erase(cur.begin() + sel);
+                    const bool prediction = m_predictionActive;
+                    if (prediction)
                     {
                         ++m_predictionSeq;
-                        m_predictionWords.clear();
+                        if (m_hwndMsg) KillTimer(m_hwndMsg, kPredictionTimer);
                         m_predictionContextCount = 0;
+                        m_predictionWords.clear();
+                        m_predictionBuffer.clear();
+                        if (sel < static_cast<int>(m_predictionReadings.size()))
+                            m_predictionReadings.erase(m_predictionReadings.begin() + sel);
+                        if (m_predictionReadings.size() > cur.size())
+                            m_predictionReadings.resize(cur.size());
+                        m_predictionActive = !cur.empty();
                     }
-                    cur.erase(cur.begin() + sel);
-                    // Keep the prediction reading list parallel to the shown
-                    // candidates, or later navigation would map the wrong
-                    // full reading to a pick.
-                    if (m_predictionActive && sel < static_cast<int>(m_predictionReadings.size()))
-                        m_predictionReadings.erase(m_predictionReadings.begin() + sel);
-                    if (cur.empty())
+                    if (cur.empty()) m_pCandWnd->Hide();
+                    m_pCandWnd->SetCandidates(cur);
+                    if (prediction || cur.empty())
                     {
-                        m_pCandWnd->Hide();
-                        m_predictionActive = false;
-                        m_predictionReadings.clear();
+                        // Hiding the popup leaves its selection readable by both commit paths.
+                        // Navigating here would adopt a replacement the user never chose.
+                        const bool restore = m_compositionConverted;
+                        m_compositionConverted = FALSE;
+                        m_lastReading.clear();
+                        m_fkeyConvertedText.clear();
+                        if (m_predictionActive) m_pCandWnd->SetPredictionLabel(false);
+                        if (restore && pic)
+                            RequestEditSession(pic, EditAction::Update, DisplayForMode(m_romajiBuffer, m_imeMode));
                     }
                     else
                     {
-                        m_pCandWnd->SetCandidates(cur);
-                        if (m_predictionActive) NavigatePrediction(0, pic);
-                        else { m_conversionEvents.Action(L"candidate_select"); ApplyCandidateSelection(pic); }
+                        m_conversionEvents.Action(L"candidate_select");
+                        ApplyCandidateSelection(pic);
                     }
                 }
             }
