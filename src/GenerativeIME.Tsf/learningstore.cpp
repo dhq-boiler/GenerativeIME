@@ -198,6 +198,8 @@ namespace
 {
     std::wstring JoinBoundary(const std::vector<size_t>& endOffsets)
     {
+        // Empty TSV fields are ignored on reload. A single clause has no internal offsets.
+        if (endOffsets.empty()) return L"-";
         std::wstring s;
         for (size_t i = 0; i < endOffsets.size(); ++i)
         {
@@ -455,6 +457,14 @@ bool LearningStore::IsBoundaryBlacklisted(const std::wstring& reading,
     return it->second.contains(JoinBoundary(endOffsets));
 }
 
+bool LearningStore::IsBlacklisted(const std::wstring& reading, const std::wstring& word) const
+{
+    StoreLock lock(StorePath(), 0);
+    if (lock) RefreshUnlocked();
+    const auto it = m_blacklist.find(reading);
+    return it != m_blacklist.end() && it->second.contains(word);
+}
+
 std::wstring LearningStore::GetFav(const std::wstring& reading, const AppContext& ctx) const
 {
     (void)ctx; // All learning is shared across apps, windows, and processes.
@@ -469,16 +479,12 @@ std::wstring LearningStore::GetFav(const std::wstring& reading, const AppContext
 
 std::vector<std::wstring> LearningStore::Reorder(
     const std::wstring& reading,
-    const std::vector<std::wstring>& candidates) const
+    const std::vector<std::wstring>& candidates, bool fallbackToReading) const
 {
     if (candidates.empty()) return candidates;
     StoreLock lock(StorePath(), 0);
     if (lock) RefreshUnlocked();
 
-    // Blacklist filter first. If the reading has no blacklist entry,
-    // the original list passes through unchanged. If filtering would
-    // drop EVERY candidate, fall back to the original — better to show
-    // a blacklisted choice than nothing.
     std::vector<std::wstring> filtered;
     auto blIt = m_blacklist.find(reading);
     if (blIt == m_blacklist.end())
@@ -492,7 +498,8 @@ std::vector<std::wstring> LearningStore::Reorder(
         {
             if (!blIt->second.contains(c)) filtered.push_back(c);
         }
-        if (filtered.empty()) filtered = candidates;
+        if (filtered.empty())
+            return fallbackToReading ? std::vector<std::wstring>{reading} : candidates;
     }
 
     auto it = m_lastPicked.find(reading);

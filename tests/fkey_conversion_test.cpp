@@ -1056,8 +1056,23 @@ static int Run()
         ++total; failed += !ok;
         std::printf("%s shrinking a clause respects another editor's selection and exclusion\n", ok ? "PASS" : "FAIL");
 
+        service->ResizeFocusedBunsetsu(+1, nullptr);
+        const auto learnedParticle = [&](const std::wstring& suffix) {
+            const auto& clause = service->m_bunsetsuList.front();
+            return clause.contentLength == 3 && clause.Selected() == L"精度" + suffix &&
+                std::find(clause.candidates.begin(), clause.candidates.end(), L"制度" + suffix) == clause.candidates.end();
+        };
+        ok = learnedParticle(L"を");
+        ++total; failed += !ok;
+        std::printf("%s growing a clause restores noun learning with a particle\n", ok ? "PASS" : "FAIL");
+        service->EnterBunsetsuMode({{L"せいどとは", {L"制度とは"}}}, nullptr);
+        service->ResizeFocusedBunsetsu(-1, nullptr);
+        ok = learnedParticle(L"と");
+        ++total; failed += !ok;
+        std::printf("%s shrinking with a remaining particle keeps noun learning\n", ok ? "PASS" : "FAIL");
+
         service->LeaveBunsetsuMode();
-        ok = SUCCEEDED(writer.BlacklistBoundary(L"にもどすと", {1}));
+        ok = SUCCEEDED(candidates.Create()) && SUCCEEDED(writer.BlacklistBoundary(L"にもどすと", {1}));
         service->m_romajiBuffer = L"nimodosuto";
         service->TryConvertAsync(&input);
         std::wstring joined;
@@ -1065,6 +1080,60 @@ static int Run()
         ok = ok && joined == L"にもどすと" && service->m_bunsetsuList.front().reading != L"に";
         ++total; failed += !ok;
         std::printf("%s rejected particle boundary stays out on reentry\n", ok ? "PASS" : "FAIL");
+        ok = service->m_bunsetsuList.size() == 1 && bunsetsu::JoinSelected(service->m_bunsetsuList) == L"に戻すと";
+        ++total; failed += !ok;
+        std::printf("%s merging rejected clauses retains converted spelling\n", ok ? "PASS" : "FAIL");
+
+        BYTE original[256]{}, shift[256]{};
+        shift[VK_SHIFT] = shift[VK_LSHIFT] = 0x80;
+        BOOL eaten = FALSE;
+        const bool saved = GetKeyboardState(original) != FALSE;
+        ok = saved && SetKeyboardState(shift) && SUCCEEDED(service->OnKeyDown(&input, VK_DELETE, 0, &eaten)) && eaten;
+        if (saved) SetKeyboardState(original);
+        LearningStore reopened;
+        ok = ok && !service->InBunsetsuMode() && reopened.IsBoundaryBlacklisted(L"にもどすと", {}) &&
+            reopened.IsBoundaryBlacklisted(L"にもどすと", {1});
+        service->m_romajiBuffer = L"nimodosuto";
+        service->TryConvertAsync(&input);
+        ok = ok && service->m_bunsetsuList.size() == 2 && service->m_bunsetsuList.front().reading != L"に" &&
+            service->m_bunsetsuList.front().reading + service->m_bunsetsuList.back().reading == L"にもどすと";
+        ++total; failed += !ok;
+        std::printf("%s Shift+Delete on a merged clause persists and finds another split\n", ok ? "PASS" : "FAIL");
+
+        service->LeaveBunsetsuMode();
+        service->m_docVocab[L"にもどすと"] = L"除外語";
+        service->m_imeMode = ImeMode::Hiragana;
+        service->m_romajiBuffer = L"nimodo";
+        service->UpdatePrediction(&input);
+        eaten = FALSE;
+        ok = service->m_predictionActive && candidates.GetSelected() == L"除外語" &&
+            saved && SetKeyboardState(shift) && SUCCEEDED(service->OnKeyDown(&input, VK_DELETE, 0, &eaten)) && eaten;
+        if (saved) SetKeyboardState(original);
+        ok = ok && writer.IsBlacklisted(L"にもどすと", L"除外語");
+        ++total; failed += !ok;
+        std::printf("%s unvisited prediction stores the full reading on Shift+Delete\n", ok ? "PASS" : "FAIL");
+        service->UpdatePrediction(&input);
+        const auto& words = service->m_predictionWords;
+        ok = std::find(words.begin(), words.end(), L"除外語") == words.end();
+        service->m_romajiBuffer = L"nimodosuto";
+        service->TryConvertAsync(&input);
+        ok = ok && service->InBunsetsuMode() && bunsetsu::JoinSelected(service->m_bunsetsuList) != L"除外語";
+        ++total; failed += !ok;
+        std::printf("%s excluded document-only word yields to ordinary conversion\n", ok ? "PASS" : "FAIL");
+        service->LeaveBunsetsuMode();
+        service->m_romajiBuffer = L"aruku";
+        service->TryConvertAsync(&input);
+        const auto beforeExclusion = candidates.GetCandidates();
+        ok = std::find(beforeExclusion.begin(), beforeExclusion.end(), L"歩く") != beforeExclusion.end() &&
+             SUCCEEDED(writer.Blacklist(L"あるく", L"歩く"));
+        service->m_romajiBuffer = L"aruku";
+        service->TryConvertAsync(&input);
+        const auto alternatives = candidates.GetCandidates();
+        ok = ok && !alternatives.empty() &&
+            std::find(alternatives.begin(), alternatives.end(), L"歩く") == alternatives.end();
+        ++total; failed += !ok;
+        std::printf("%s single verb respects another editor's exclusion\n", ok ? "PASS" : "FAIL");
+        candidates.Destroy();
         service->UninitMessageWindow();
         service->m_pLearning = nullptr;
         service->m_pCandWnd = nullptr;

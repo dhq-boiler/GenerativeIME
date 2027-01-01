@@ -58,10 +58,11 @@ public:
 
     // Reorder `candidates` so the most-recently-picked one for `reading`
     // (if present) is at index 0; blacklisted entries get dropped
-    // entirely. If the blacklist would empty the list the original is
-    // returned unchanged (better to surface something than nothing).
+    // entirely. Conversion can fall back to literal input if no spelling survives.
     std::vector<std::wstring> Reorder(const std::wstring& reading,
-                                      const std::vector<std::wstring>& candidates) const;
+                                      const std::vector<std::wstring>& candidates,
+                                      bool fallbackToReading = false) const;
+    bool IsBlacklisted(const std::wstring& reading, const std::wstring& word) const;
 
     // Latest shared pick, independent of ctx. Candidate exclusions win.
     std::wstring GetFav(const std::wstring& reading, const AppContext& ctx) const;
@@ -90,9 +91,6 @@ public:
     // bunsetsu partition (Shift+Delete in Phase B), the offending
     // boundary array — END character indices of every bunsetsu except
     // the last — is recorded as forbidden for that composite reading.
-    // Next time TryConvertAsync sees SplitMecab produce the same
-    // boundaries, it skips Phase B entirely so the SKK / MeCab pipeline
-    // gets a chance to try an alternative segmentation.
     HRESULT BlacklistBoundary(const std::wstring& reading,
                               const std::vector<size_t>& endOffsets);
     bool IsBoundaryBlacklisted(const std::wstring& reading,
